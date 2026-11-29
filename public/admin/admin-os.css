@@ -1288,6 +1288,67 @@ a { color: var(--os-accent); text-decoration: none; }
   border-radius: 99px;
 }
 
+/* ─── Global Loading Bar & Button Spinners ─── */
+@keyframes os-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes os-progress-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(320%); }
+}
+
+.os-top-progress {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2.5px;
+  z-index: 400;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+  overflow: hidden;
+  background: rgba(200, 243, 29, 0.12);
+}
+
+.os-top-progress.active {
+  opacity: 1;
+}
+
+.os-top-progress::after {
+  content: '';
+  display: block;
+  width: 35%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--os-accent), transparent);
+  animation: os-progress-slide 1.05s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.os-spinner {
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  display: inline-block;
+  flex-shrink: 0;
+  animation: os-spin 0.65s linear infinite;
+}
+
+.os-btn.is-loading,
+.os-chip.is-loading,
+.os-icon-action.is-loading,
+.gtask-check.is-loading {
+  pointer-events: none;
+  opacity: 0.78;
+  cursor: wait;
+}
+
+.os-icon-action.is-loading .os-svg {
+  animation: os-spin 0.7s linear infinite;
+}
+
 /* ─── Responsive ─── */
 @media (max-width: 960px) {
   .os-sidebar {

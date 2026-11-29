@@ -1,6 +1,6 @@
 // Admin OS Main Application Shell (Sidebar, Auth, Home Dashboard, Command Palette Ctrl+K)
 
-import { api, esc, toast, fmtDateTime } from './api.js';
+import { api, esc, toast, fmtDateTime, withLoading } from './api.js';
 import { icon, renderPageIcon } from './icons.js';
 import { renderWorkspacePageView } from './editor.js';
 import { renderCalendarView } from './calendar.js';
@@ -42,17 +42,16 @@ function openModal({ title, body, confirmText = 'Guardar', confirmDanger = false
   document.getElementById('os-modal-cancel').onclick = close;
   backdrop.onclick = (e) => { if (e.target === backdrop) close(); };
 
-  document.getElementById('os-modal-ok').onclick = async () => {
+  document.getElementById('os-modal-ok').onclick = () => {
     const btn = document.getElementById('os-modal-ok');
-    btn.disabled = true;
-    try {
-      const ok = onConfirm ? await onConfirm() : true;
-      if (ok !== false) close();
-    } catch (err) {
-      toast(err.message, 'err');
-    } finally {
-      btn.disabled = false;
-    }
+    withLoading(btn, async () => {
+      try {
+        const ok = onConfirm ? await onConfirm() : true;
+        if (ok !== false) close();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    }, 'Procesando…');
   };
 
   if (onOpen) onOpen();
@@ -444,17 +443,20 @@ async function unlockWorkspace() {
 
 document.addEventListener('DOMContentLoaded', async () => {
   // Bind login form
-  document.getElementById('os-login-form').onsubmit = async (e) => {
+  document.getElementById('os-login-form').onsubmit = (e) => {
     e.preventDefault();
+    const btn = e.target.querySelector('button[type="submit"]');
     const pwd = document.getElementById('os-login-pwd').value;
     const errEl = document.getElementById('os-login-err');
     errEl.textContent = '';
-    try {
-      await api('/api/admin/login', { method: 'POST', body: { password: pwd } });
-      await unlockWorkspace();
-    } catch (err) {
-      errEl.textContent = err.message || 'Contraseña incorrecta.';
-    }
+    withLoading(btn, async () => {
+      try {
+        await api('/api/admin/login', { method: 'POST', body: { password: pwd } });
+        await unlockWorkspace();
+      } catch (err) {
+        errEl.textContent = err.message || 'Contraseña incorrecta.';
+      }
+    }, 'Ingresando…');
   };
 
   // Bind navigation

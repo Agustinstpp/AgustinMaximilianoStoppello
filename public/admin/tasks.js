@@ -1,6 +1,6 @@
 // Tasks View (Google Tasks List + Kanban Board + Full GitHub Issues Filters)
 
-import { api, esc, toast, fmtDate, fmtDateTime } from './api.js';
+import { api, esc, toast, fmtDate, fmtDateTime, withLoading } from './api.js';
 import { icon } from './icons.js';
 
 const COLUMNS = [
@@ -436,34 +436,36 @@ export async function renderTasksView(container, topbarRight, openModal) {
 
     // Bind task actions
     container.querySelectorAll('[data-toggle-done]').forEach((btn) => {
-      btn.onclick = async () => {
-        const nextDone = btn.dataset.nextDone === '1';
-        try {
-          await api(`/api/todos/${btn.dataset.toggleDone}`, {
-            method: 'PUT',
-            body: { is_completed: nextDone, status: nextDone ? 'done' : 'todo' },
-          });
-          toast(nextDone ? 'Tarea completada' : 'Tarea reabierta');
-          await fetchTodos();
-        } catch (err) {
-          toast(err.message, 'err');
-        }
-      };
+      btn.onclick = () =>
+        withLoading(btn, async () => {
+          const nextDone = btn.dataset.nextDone === '1';
+          try {
+            await api(`/api/todos/${btn.dataset.toggleDone}`, {
+              method: 'PUT',
+              body: { is_completed: nextDone, status: nextDone ? 'done' : 'todo' },
+            });
+            toast(nextDone ? 'Tarea completada' : 'Tarea reabierta');
+            await fetchTodos();
+          } catch (err) {
+            toast(err.message, 'err');
+          }
+        });
     });
 
     container.querySelectorAll('[data-move-todo]').forEach((btn) => {
-      btn.onclick = async () => {
-        const status = btn.dataset.status;
-        try {
-          await api(`/api/todos/${btn.dataset.moveTodo}`, {
-            method: 'PUT',
-            body: { status, is_completed: status === 'done' },
-          });
-          await fetchTodos();
-        } catch (err) {
-          toast(err.message, 'err');
-        }
-      };
+      btn.onclick = () =>
+        withLoading(btn, async () => {
+          const status = btn.dataset.status;
+          try {
+            await api(`/api/todos/${btn.dataset.moveTodo}`, {
+              method: 'PUT',
+              body: { status, is_completed: status === 'done' },
+            });
+            await fetchTodos();
+          } catch (err) {
+            toast(err.message, 'err');
+          }
+        });
     });
 
     container.querySelectorAll('[data-open-detail]').forEach((el) => {
@@ -474,11 +476,12 @@ export async function renderTasksView(container, topbarRight, openModal) {
     });
 
     container.querySelectorAll('[data-del-todo]').forEach((btn) => {
-      btn.onclick = async () => {
-        await api(`/api/todos/${btn.dataset.delTodo}`, { method: 'DELETE' });
-        toast('Tarea eliminada');
-        await fetchTodos();
-      };
+      btn.onclick = () =>
+        withLoading(btn, async () => {
+          await api(`/api/todos/${btn.dataset.delTodo}`, { method: 'DELETE' });
+          toast('Tarea eliminada');
+          await fetchTodos();
+        });
     });
   }
 
@@ -700,55 +703,9 @@ export async function renderTasksView(container, topbarRight, openModal) {
           loadIssueModalContent();
         };
 
-        document.getElementById('ghi-save-edit')?.addEventListener('click', async () => {
+        document.getElementById('ghi-save-edit')?.addEventListener('click', () => {
           const btn = document.getElementById('ghi-save-edit');
-          btn.disabled = true;
-          try {
-            await api('/api/github/issue', {
-              method: 'PATCH',
-              body: {
-                repo: todo.github_repo,
-                number: todo.github_issue_number,
-                todo_id: todo.id,
-                title: document.getElementById('ghi-edit-title').value,
-                description: document.getElementById('ghi-edit-body').value,
-              },
-            });
-            isEditingIssue = false;
-            toast('Issue actualizado en GitHub');
-            await fetchTodos();
-            await loadIssueModalContent();
-          } catch (err) {
-            toast(err.message, 'err');
-            btn.disabled = false;
-          }
-        });
-
-        document.getElementById('ghi-toggle-state').onclick = async () => {
-          const nextState = iss.state === 'closed' ? 'open' : 'closed';
-          try {
-            await api('/api/github/issue', {
-              method: 'PATCH',
-              body: {
-                repo: todo.github_repo,
-                number: todo.github_issue_number,
-                todo_id: todo.id,
-                state: nextState,
-              },
-            });
-            toast(nextState === 'closed' ? 'Issue cerrado en GitHub' : 'Issue reabierto en GitHub');
-            await fetchTodos();
-            await loadIssueModalContent();
-          } catch (err) {
-            toast(err.message, 'err');
-          }
-        };
-
-        root.querySelectorAll('[data-ghi-label]').forEach((btn) => {
-          btn.onclick = async () => {
-            const lb = btn.dataset.ghiLabel;
-            if (currentLabelNames.has(lb)) currentLabelNames.delete(lb);
-            else currentLabelNames.add(lb);
+          withLoading(btn, async () => {
             try {
               await api('/api/github/issue', {
                 method: 'PATCH',
@@ -756,45 +713,96 @@ export async function renderTasksView(container, topbarRight, openModal) {
                   repo: todo.github_repo,
                   number: todo.github_issue_number,
                   todo_id: todo.id,
-                  labels: Array.from(currentLabelNames),
+                  title: document.getElementById('ghi-edit-title').value,
+                  description: document.getElementById('ghi-edit-body').value,
                 },
               });
-              toast('Labels actualizados');
+              isEditingIssue = false;
+              toast('Issue actualizado en GitHub');
               await fetchTodos();
               await loadIssueModalContent();
             } catch (err) {
               toast(err.message, 'err');
             }
-          };
+          }, 'Guardando…');
         });
 
-        document.getElementById('ghi-save-local').onclick = async () => {
-          const due_date = document.getElementById('ghi-due').value || null;
-          const priority = document.getElementById('ghi-prio').value;
-          await api(`/api/todos/${todo.id}`, { method: 'PUT', body: { due_date, priority } });
-          todo.due_date = due_date;
-          todo.priority = priority;
-          toast('Planificación guardada');
-          await fetchTodos();
+        document.getElementById('ghi-toggle-state').onclick = () => {
+          const btn = document.getElementById('ghi-toggle-state');
+          const nextState = iss.state === 'closed' ? 'open' : 'closed';
+          withLoading(btn, async () => {
+            try {
+              await api('/api/github/issue', {
+                method: 'PATCH',
+                body: {
+                  repo: todo.github_repo,
+                  number: todo.github_issue_number,
+                  todo_id: todo.id,
+                  state: nextState,
+                },
+              });
+              toast(nextState === 'closed' ? 'Issue cerrado en GitHub' : 'Issue reabierto en GitHub');
+              await fetchTodos();
+              await loadIssueModalContent();
+            } catch (err) {
+              toast(err.message, 'err');
+            }
+          }, nextState === 'closed' ? 'Cerrando…' : 'Reabriendo…');
         };
 
-        document.getElementById('ghi-post-comment').onclick = async () => {
+        root.querySelectorAll('[data-ghi-label]').forEach((btn) => {
+          btn.onclick = () =>
+            withLoading(btn, async () => {
+              const lb = btn.dataset.ghiLabel;
+              if (currentLabelNames.has(lb)) currentLabelNames.delete(lb);
+              else currentLabelNames.add(lb);
+              try {
+                await api('/api/github/issue', {
+                  method: 'PATCH',
+                  body: {
+                    repo: todo.github_repo,
+                    number: todo.github_issue_number,
+                    todo_id: todo.id,
+                    labels: Array.from(currentLabelNames),
+                  },
+                });
+                toast('Labels actualizados');
+                await fetchTodos();
+                await loadIssueModalContent();
+              } catch (err) {
+                toast(err.message, 'err');
+              }
+            });
+        });
+
+        document.getElementById('ghi-save-local').onclick = () =>
+          withLoading(document.getElementById('ghi-save-local'), async () => {
+            const due_date = document.getElementById('ghi-due').value || null;
+            const priority = document.getElementById('ghi-prio').value;
+            await api(`/api/todos/${todo.id}`, { method: 'PUT', body: { due_date, priority } });
+            todo.due_date = due_date;
+            todo.priority = priority;
+            toast('Planificación guardada');
+            await fetchTodos();
+          });
+
+        document.getElementById('ghi-post-comment').onclick = () => {
           const ta = document.getElementById('ghi-new-comment');
           const text = ta.value.trim();
           if (!text) return toast('Escribí un comentario primero', 'err');
           const btn = document.getElementById('ghi-post-comment');
-          btn.disabled = true;
-          try {
-            await api('/api/github/issue/comment', {
-              method: 'POST',
-              body: { repo: todo.github_repo, number: todo.github_issue_number, text },
-            });
-            toast('Comentario publicado en GitHub');
-            await loadIssueModalContent();
-          } catch (err) {
-            toast(err.message, 'err');
-            btn.disabled = false;
-          }
+          withLoading(btn, async () => {
+            try {
+              await api('/api/github/issue/comment', {
+                method: 'POST',
+                body: { repo: todo.github_repo, number: todo.github_issue_number, text },
+              });
+              toast('Comentario publicado en GitHub');
+              await loadIssueModalContent();
+            } catch (err) {
+              toast(err.message, 'err');
+            }
+          }, 'Publicando…');
         };
       } catch (err) {
         root.innerHTML = `<div style="color:#ff8a8a;">Error cargando el issue: ${esc(err.message)}</div>`;
@@ -819,26 +827,24 @@ export async function renderTasksView(container, topbarRight, openModal) {
     showNewTaskForm = !showNewTaskForm;
     render();
   };
-  document.getElementById('btn-gh-sync').onclick = async () => {
+  document.getElementById('btn-gh-sync').onclick = () => {
     if (!githubConfigured) {
       toast('GITHUB_TOKEN no está configurado', 'err');
       return;
     }
     const btn = document.getElementById('btn-gh-sync');
-    btn.disabled = true;
-    toast('Sincronizando issues desde GitHub…');
-    try {
-      const res = await api('/api/github/sync', {
-        method: 'POST',
-        body: { repo: selectedSyncRepo },
-      });
-      toast(`Sincronizados: ${res.created} nuevos, ${res.updated} actualizados`);
-      await fetchTodos();
-    } catch (err) {
-      toast(err.message, 'err');
-    } finally {
-      btn.disabled = false;
-    }
+    withLoading(btn, async () => {
+      try {
+        const res = await api('/api/github/sync', {
+          method: 'POST',
+          body: { repo: selectedSyncRepo },
+        });
+        toast(`Sincronizados: ${res.openCount ?? 0} abiertos, ${res.closedCount ?? 0} cerrados (${res.created} nuevos)`);
+        await fetchTodos();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    }, 'Sincronizando…');
   };
 
   await loadRepos();

@@ -1,6 +1,6 @@
 // Unified Calendar View (Local D1 Events + Todos with due dates + Google Calendar Personal/Empresa)
 
-import { api, esc, toast, fmtDateTime } from './api.js';
+import { api, esc, toast, fmtDateTime, withLoading } from './api.js';
 import { icon } from './icons.js';
 
 const MONTHS = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
@@ -278,7 +278,8 @@ export async function renderCalendarView(container, topbarRight, openModal) {
     });
   }
 
-  document.getElementById('btn-cal-refresh').onclick = loadAndDraw;
+  document.getElementById('btn-cal-refresh').onclick = () =>
+    withLoading(document.getElementById('btn-cal-refresh'), loadAndDraw, 'Sincronizando…');
   document.getElementById('btn-cal-new').onclick = () => openEventFormModal();
 
   await loadAndDraw();

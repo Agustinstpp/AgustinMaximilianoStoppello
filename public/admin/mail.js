@@ -1,6 +1,6 @@
 // Dual-Account Gmail Client (Gmail-inspired UX in agustinst.code aesthetic)
 
-import { api, esc, toast } from './api.js';
+import { api, esc, toast, withLoading } from './api.js';
 import { icon } from './icons.js';
 
 const FOLDERS = [
@@ -436,36 +436,38 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
       document.getElementById('mr-trash').onclick = () =>
         quickModify(message.accountId, message.id, 'trash', 'Movido a la papelera');
 
-      document.getElementById('mr-to-note').onclick = async () => {
-        const plain = (message.text || message.snippet || '').slice(0, 4000);
-        const { page } = await api('/api/workspace/pages', {
-          method: 'POST',
-          body: {
-            title: `Mail: ${message.subject}`,
-            icon: 'mail',
-            tags: ['Correo', message.accountLabel],
-            blocks: [
-              { id: 'm1', type: 'callout', icon: 'info', content: `De: ${message.from} | Fecha: ${message.date}` },
-              { id: 'm2', type: 'paragraph', content: plain },
-            ],
-          },
-        });
-        toast('Guardado como nota');
-        if (onOpenPage) onOpenPage(page.id);
-      };
+      document.getElementById('mr-to-note').onclick = () =>
+        withLoading(document.getElementById('mr-to-note'), async () => {
+          const plain = (message.text || message.snippet || '').slice(0, 4000);
+          const { page } = await api('/api/workspace/pages', {
+            method: 'POST',
+            body: {
+              title: `Mail: ${message.subject}`,
+              icon: 'mail',
+              tags: ['Correo', message.accountLabel],
+              blocks: [
+                { id: 'm1', type: 'callout', icon: 'info', content: `De: ${message.from} | Fecha: ${message.date}` },
+                { id: 'm2', type: 'paragraph', content: plain },
+              ],
+            },
+          });
+          toast('Guardado como nota');
+          if (onOpenPage) onOpenPage(page.id);
+        }, 'Guardando…');
 
-      document.getElementById('mr-to-task').onclick = async () => {
-        await api('/api/todos', {
-          method: 'POST',
-          body: {
-            task: `Responder / revisar: ${message.subject}`,
-            priority: 'high',
-            category: message.accountLabel,
-            notes: `De: ${message.from}`,
-          },
-        });
-        toast('Tarea creada en tu tablero');
-      };
+      document.getElementById('mr-to-task').onclick = () =>
+        withLoading(document.getElementById('mr-to-task'), async () => {
+          await api('/api/todos', {
+            method: 'POST',
+            body: {
+              task: `Responder / revisar: ${message.subject}`,
+              priority: 'high',
+              category: message.accountLabel,
+              notes: `De: ${message.from}`,
+            },
+          });
+          toast('Tarea creada en tu tablero');
+        }, 'Creando…');
     } catch (err) {
       reader.innerHTML = `<div style="padding:28px;color:#ff8a8a;">${esc(err.message)}</div>`;
     }
@@ -555,7 +557,8 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
   }
 
   document.getElementById('btn-mail-accounts').onclick = openAccountsModal;
-  document.getElementById('btn-mail-refresh').onclick = () => loadMessages(false);
+  document.getElementById('btn-mail-refresh').onclick = () =>
+    withLoading(document.getElementById('btn-mail-refresh'), () => loadMessages(false));
   document.getElementById('btn-mail-compose').onclick = () => openComposeModal();
 
   await loadAccounts();

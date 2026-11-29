@@ -163,8 +163,13 @@ export async function syncGithubIssues(request, env) {
     };
 
     if (selectedRepo) {
-      const raw = await ghFetchAny(env, `/repos/${selectedRepo}/issues?state=all&per_page=100`);
-      addIssues(raw, selectedRepo);
+      // Fetch both open and closed issues explicitly so nothing is cut off by pagination
+      const [openRaw, closedRaw] = await Promise.all([
+        ghFetchAny(env, `/repos/${selectedRepo}/issues?state=open&per_page=100`).catch(() => []),
+        ghFetchAny(env, `/repos/${selectedRepo}/issues?state=closed&per_page=100`).catch(() => []),
+      ]);
+      addIssues(openRaw, selectedRepo);
+      addIssues(closedRaw, selectedRepo);
     } else {
       // 1) Direct cross-repo issues (open + closed across all orgs/teams)
       await Promise.all(
@@ -174,9 +179,9 @@ export async function syncGithubIssues(request, env) {
         })
       );
 
-      // 2) All recently updated repos (personal + orgs) — fetch both open AND closed issues
+      // 2) All recently updated repos (personal + orgs) — fetch open + closed issues
       const allRepos = await collectAllRepos(env);
-      const topRepos = allRepos.slice(0, 15);
+      const topRepos = allRepos.slice(0, 18);
 
       await Promise.all(
         topRepos.map(async (r) => {
@@ -191,6 +196,14 @@ export async function syncGithubIssues(request, env) {
     const issues = Array.from(issueMap.values());
     let created = 0;
     let updated = 0;
+    let openCount = 0;
+    let closedCount = 0;
+
+    const isInProgressLabel = (labels) =>
+      labels.some((l) => {
+        const s = String(l).toLowerCase();
+        return s.includes('progress') || s.includes('progreso') || s === 'wip' || s === 'doing' || s.includes('curso');
+      });
 
     for (const iss of issues) {
       const repoName = iss._repo;
@@ -198,6 +211,8 @@ export async function syncGithubIssues(request, env) {
       const labels = (iss.labels || []).map((l) => (typeof l === 'string' ? l : l.name)).filter(Boolean);
       const labelsJson = JSON.stringify(labels);
       const isClosed = iss.state === 'closed';
+      if (isClosed) closedCount++;
+      else openCount++;
 
       const existing = await env.DB.prepare(
         'SELECT id, status, is_completed FROM todos WHERE github_repo = ? AND github_issue_number = ?'
@@ -205,11 +220,13 @@ export async function syncGithubIssues(request, env) {
         .bind(repoName, iss.number)
         .first();
 
+      const derivedOpenStatus = isInProgressLabel(labels) ? 'in_progress' : 'todo';
+
       if (existing) {
         const nextCompleted = isClosed ? 1 : 0;
         const nextStatus = isClosed
           ? 'done'
-          : existing.status === 'in_progress'
+          : derivedOpenStatus === 'in_progress' || existing.status === 'in_progress'
             ? 'in_progress'
             : 'todo';
 
@@ -239,7 +256,7 @@ export async function syncGithubIssues(request, env) {
           .bind(
             iss.title,
             isClosed ? 1 : 0,
-            isClosed ? 'done' : 'todo',
+            isClosed ? 'done' : derivedOpenStatus,
             inferPriority(labels),
             shortRepo,
             iss.body ? String(iss.body).slice(0, 1000) : null,
@@ -254,7 +271,7 @@ export async function syncGithubIssues(request, env) {
       }
     }
 
-    return json({ ok: true, synced: issues.length, created, updated });
+    return json({ ok: true, synced: issues.length, created, updated, openCount, closedCount });
   } catch (err) {
     return json({ error: err.message }, 502);
   }

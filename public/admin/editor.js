@@ -1,6 +1,6 @@
 // Notion-style Block Editor with / slash command menu, drag-and-drop, image upload & Publish to Blog
 
-import { api, esc, toast, uploadImageR2, pickImage, fmtDateTime } from './api.js';
+import { api, esc, toast, uploadImageR2, pickImage, fmtDateTime, withLoading } from './api.js';
 import { icon, renderPageIcon, PAGE_ICON_KEYS } from './icons.js';
 
 const BLOCK_TYPES = [
@@ -523,41 +523,42 @@ export async function renderWorkspacePageView(container, topbarRight, pageId, ca
     if (callbacks.onCreateSubpage) callbacks.onCreateSubpage(activePage.id);
   };
 
-  document.getElementById('btn-page-publish').onclick = async () => {
-    try {
-      // Save latest blocks first
-      await api(`/api/workspace/pages/${activePage.id}`, {
-        method: 'PUT',
-        body: {
-          title: activePage.title,
-          icon: activePage.icon,
-          cover_url: activePage.cover_url,
-          blocks: activePage.blocks,
-          tags: activePage.tags,
-          is_favorite: activePage.is_favorite,
-        },
-      });
-      const res = await api(`/api/workspace/pages/${activePage.id}/publish`, {
-        method: 'POST',
-        body: { is_visible: true },
-      });
-      activePage.published_post_id = res.published_post_id;
-      document.getElementById('btn-page-publish').textContent = '↻ Actualizar en Blog';
-      toast('¡Página publicada en tu Blog!');
-      renderDocShell();
-    } catch (err) {
-      toast(err.message, 'err');
-    }
-  };
+  document.getElementById('btn-page-publish').onclick = () =>
+    withLoading(document.getElementById('btn-page-publish'), async () => {
+      try {
+        await api(`/api/workspace/pages/${activePage.id}`, {
+          method: 'PUT',
+          body: {
+            title: activePage.title,
+            icon: activePage.icon,
+            cover_url: activePage.cover_url,
+            blocks: activePage.blocks,
+            tags: activePage.tags,
+            is_favorite: activePage.is_favorite,
+          },
+        });
+        const res = await api(`/api/workspace/pages/${activePage.id}/publish`, {
+          method: 'POST',
+          body: { is_visible: true },
+        });
+        activePage.published_post_id = res.published_post_id;
+        toast('Página publicada en el Blog');
+        renderDocShell();
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    }, 'Publicando…');
 
-  document.getElementById('btn-page-del').onclick = async () => {
+  document.getElementById('btn-page-del').onclick = () => {
     if (!confirm(`¿Eliminar permanentemente "${activePage.title}"?`)) return;
-    try {
-      await api(`/api/workspace/pages/${activePage.id}`, { method: 'DELETE' });
-      toast('Página eliminada');
-      if (callbacks.onDeleted) callbacks.onDeleted(activePage.id);
-    } catch (err) {
-      toast(err.message, 'err');
-    }
+    withLoading(document.getElementById('btn-page-del'), async () => {
+      try {
+        await api(`/api/workspace/pages/${activePage.id}`, { method: 'DELETE' });
+        toast('Página eliminada');
+        if (callbacks.onDeleted) callbacks.onDeleted(activePage.id);
+      } catch (err) {
+        toast(err.message, 'err');
+      }
+    });
   };
 }
