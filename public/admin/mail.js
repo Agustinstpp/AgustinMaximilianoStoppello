@@ -366,13 +366,18 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
         if (isMe) r.classList.remove('unread');
       });
 
+      document.querySelector('.mail-layout')?.classList.add('mobile-reading');
+
       reader.innerHTML = `
         <div class="mail-reader-toolbar">
-          <div class="os-toolbar-group">
-            <button type="button" class="os-icon-action" id="mr-archive" title="Archivar">${icon('archive', 15)}</button>
-            <button type="button" class="os-icon-action is-danger" id="mr-trash" title="Mover a papelera">${icon('trash', 15)}</button>
-            <button type="button" class="os-icon-action ${message.starred ? 'is-active' : ''}" id="mr-star" title="Destacar">${message.starred ? icon('starFilled', 15) : icon('star', 15)}</button>
-            <button type="button" class="os-icon-action" id="mr-unread" title="Marcar como no leído">${icon('mail', 15)}</button>
+          <div style="display:flex;align-items:center;gap:6px;">
+            <button type="button" class="os-btn os-btn-sm os-btn-pill mail-mobile-back" id="mr-mobile-back">← Volver</button>
+            <div class="os-toolbar-group">
+              <button type="button" class="os-icon-action" id="mr-archive" title="Archivar">${icon('archive', 15)}</button>
+              <button type="button" class="os-icon-action is-danger" id="mr-trash" title="Mover a papelera">${icon('trash', 15)}</button>
+              <button type="button" class="os-icon-action ${message.starred ? 'is-active' : ''}" id="mr-star" title="Destacar">${message.starred ? icon('starFilled', 15) : icon('star', 15)}</button>
+              <button type="button" class="os-icon-action" id="mr-unread" title="Marcar como no leído">${icon('mail', 15)}</button>
+            </div>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <button type="button" class="os-btn os-btn-sm os-btn-pill" id="mr-to-note">${icon('fileText', 13)} Guardar en Notas</button>
@@ -420,6 +425,9 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
         bodyHost.appendChild(attBox);
       }
 
+      document.getElementById('mr-mobile-back')?.addEventListener('click', () => {
+        document.querySelector('.mail-layout')?.classList.remove('mobile-reading');
+      });
       document.getElementById('mr-reply').onclick = () => openComposeModal(message);
       document.getElementById('mr-star').onclick = () => {
         const nextAction = message.starred ? 'unstar' : 'star';

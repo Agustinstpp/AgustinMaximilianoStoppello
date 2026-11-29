@@ -287,13 +287,20 @@ async function navigateTo(view, pageId = null) {
   currentView = view;
   currentPageId = pageId;
 
-  // Close mobile sidebar if open
+  // Close mobile sidebar & More sheet if open
   document.getElementById('os-sidebar')?.classList.remove('mobile-open');
+  document.getElementById('os-sidebar-backdrop')?.classList.remove('open');
+  document.getElementById('os-more-backdrop')?.classList.remove('open');
 
-  // Update active nav item
+  // Update active nav item (desktop sidebar + mobile bottom nav)
   document.querySelectorAll('[data-nav-view]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.navView === view);
   });
+  const primaryMobileViews = new Set(['home', 'tasks', 'mail', 'calendar']);
+  document.querySelectorAll('[data-bnav-view]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.bnavView === view);
+  });
+  document.getElementById('btn-bnav-more')?.classList.toggle('active', !primaryMobileViews.has(view));
   renderSidebarTree();
 
   const container = document.getElementById('os-content');
@@ -410,6 +417,92 @@ function openCommandPalette() {
   render('');
 }
 
+// ─── Mobile "Más" Bottom Sheet ────────────────────────────────────────────────
+
+function openMoreSheet() {
+  const backdrop = document.getElementById('os-more-backdrop');
+  const body = document.getElementById('os-more-body');
+  if (!backdrop || !body) return;
+
+  body.innerHTML = `
+    <div class="os-sheet-grid">
+      <button type="button" class="os-sheet-tile" id="more-new-note">
+        ${icon('plus', 19)}
+        <span>Nueva nota</span>
+      </button>
+      <button type="button" class="os-sheet-tile" id="more-search">
+        ${icon('search', 19)}
+        <span>Buscar</span>
+      </button>
+      <button type="button" class="os-sheet-tile ${currentView === 'projects' ? 'active' : ''}" data-more-view="projects">
+        ${icon('layers', 19)}
+        <span>Proyectos</span>
+      </button>
+      <button type="button" class="os-sheet-tile ${currentView === 'brands' ? 'active' : ''}" data-more-view="brands">
+        ${icon('briefcase', 19)}
+        <span>Marcas</span>
+      </button>
+      <button type="button" class="os-sheet-tile ${currentView === 'posts' ? 'active' : ''}" data-more-view="posts">
+        ${icon('penTool', 19)}
+        <span>Blog</span>
+      </button>
+      <button type="button" class="os-sheet-tile ${currentView === 'stats' ? 'active' : ''}" data-more-view="stats">
+        ${icon('barChart', 19)}
+        <span>Estadísticas</span>
+      </button>
+      <a href="/" target="_blank" class="os-sheet-tile">
+        ${icon('globe', 19)}
+        <span>Ver sitio</span>
+      </a>
+      <button type="button" class="os-sheet-tile" id="more-logout" style="color:#ff8a8a;">
+        ${icon('logOut', 19)}
+        <span>Salir</span>
+      </button>
+    </div>
+
+    <div>
+      <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--os-text-3);margin-bottom:8px;">
+        Mis Notas (${pagesCache.length})
+      </div>
+      <div style="display:flex;flex-direction:column;gap:4px;">
+        ${
+          pagesCache
+            .slice(0, 12)
+            .map(
+              (p) => `
+              <button type="button" class="os-nav-item ${currentView === 'page' && currentPageId === p.id ? 'active' : ''}" data-more-page="${esc(p.id)}" style="background:var(--os-bg);border:1px solid var(--os-border);padding:9px 12px;">
+                <span class="os-nav-icon">${renderPageIcon(p.icon, 15)}</span>
+                <span class="os-nav-title">${esc(p.title)}</span>
+              </button>`
+            )
+            .join('') || `<p style="margin:0;font-size:12.5px;color:var(--os-text-3);">Sin notas aún.</p>`
+        }
+      </div>
+    </div>
+  `;
+
+  backdrop.classList.add('open');
+
+  document.getElementById('more-new-note').onclick = () => {
+    backdrop.classList.remove('open');
+    createNewPage();
+  };
+  document.getElementById('more-search').onclick = () => {
+    backdrop.classList.remove('open');
+    openCommandPalette();
+  };
+  document.getElementById('more-logout').onclick = async () => {
+    await api('/api/admin/logout', { method: 'POST' }).catch(() => {});
+    window.location.reload();
+  };
+  body.querySelectorAll('[data-more-view]').forEach((btn) => {
+    btn.onclick = () => navigateTo(btn.dataset.moreView);
+  });
+  body.querySelectorAll('[data-more-page]').forEach((btn) => {
+    btn.onclick = () => navigateTo('page', btn.dataset.morePage);
+  });
+}
+
 // ─── Auth & Bootstrap ─────────────────────────────────────────────────────────
 
 async function unlockWorkspace() {
@@ -459,18 +552,36 @@ document.addEventListener('DOMContentLoaded', async () => {
     }, 'Ingresando…');
   };
 
-  // Bind navigation
+  // Bind navigation (sidebar + mobile bottom nav)
   document.querySelectorAll('[data-nav-view]').forEach((btn) => {
     btn.onclick = () => navigateTo(btn.dataset.navView);
+  });
+  document.querySelectorAll('[data-bnav-view]').forEach((btn) => {
+    btn.onclick = () => navigateTo(btn.dataset.bnavView);
+  });
+
+  document.getElementById('btn-bnav-more')?.addEventListener('click', openMoreSheet);
+  const moreBackdrop = document.getElementById('os-more-backdrop');
+  document.getElementById('btn-more-close')?.addEventListener('click', () => moreBackdrop?.classList.remove('open'));
+  moreBackdrop?.addEventListener('click', (e) => {
+    if (e.target === moreBackdrop) moreBackdrop.classList.remove('open');
   });
 
   document.getElementById('btn-sidebar-new-page').onclick = () => createNewPage();
   document.getElementById('btn-cmd-trigger').onclick = openCommandPalette;
 
+  const sidebarBackdrop = document.getElementById('os-sidebar-backdrop');
+  sidebarBackdrop?.addEventListener('click', () => {
+    document.getElementById('os-sidebar')?.classList.remove('mobile-open');
+    sidebarBackdrop.classList.remove('open');
+  });
+
   document.getElementById('btn-toggle-sidebar').onclick = () => {
     const sb = document.getElementById('os-sidebar');
     if (window.innerWidth <= 960) {
-      sb.classList.toggle('mobile-open');
+      const opening = !sb.classList.contains('mobile-open');
+      sb.classList.toggle('mobile-open', opening);
+      sidebarBackdrop?.classList.toggle('open', opening);
     } else {
       sb.classList.toggle('collapsed');
     }
