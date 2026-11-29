@@ -1,23 +1,22 @@
-// Notion-style Block Editor with / slash command menu, drag-and-drop, R2 image upload & Publish to Blog
+// Notion-style Block Editor with / slash command menu, drag-and-drop, image upload & Publish to Blog
 
 import { api, esc, toast, uploadImageR2, pickImage, fmtDateTime } from './api.js';
+import { icon, renderPageIcon, PAGE_ICON_KEYS } from './icons.js';
 
 const BLOCK_TYPES = [
-  { type: 'paragraph', icon: '¶', title: 'Texto', desc: 'Párrafo de texto normal' },
-  { type: 'h1', icon: 'H1', title: 'Título 1', desc: 'Encabezado principal grande' },
-  { type: 'h2', icon: 'H2', title: 'Título 2', desc: 'Sección intermedia' },
-  { type: 'h3', icon: 'H3', title: 'Título 3', desc: 'Subsección' },
-  { type: 'todo', icon: '☑', title: 'Lista de tareas', desc: 'Checkbox interactivo' },
-  { type: 'bullet', icon: '•', title: 'Lista con viñetas', desc: 'Ítem con punto' },
-  { type: 'numbered', icon: '1.', title: 'Lista numerada', desc: 'Ítem ordenado' },
-  { type: 'callout', icon: '💡', title: 'Callout', desc: 'Bloque destacado con ícono' },
-  { type: 'quote', icon: '❝', title: 'Cita', desc: 'Texto citado destacado' },
-  { type: 'code', icon: '</>', title: 'Código', desc: 'Bloque de código monoespaciado' },
-  { type: 'image', icon: '🖼', title: 'Imagen (R2)', desc: 'Subir imagen a Cloudflare R2' },
-  { type: 'divider', icon: '―', title: 'Separador', desc: 'Línea horizontal divisoria' },
+  { type: 'paragraph', iconHtml: icon('type', 14), title: 'Texto', desc: 'Párrafo de texto normal' },
+  { type: 'h1', iconHtml: '<strong>H1</strong>', title: 'Título 1', desc: 'Encabezado principal grande' },
+  { type: 'h2', iconHtml: '<strong>H2</strong>', title: 'Título 2', desc: 'Sección intermedia' },
+  { type: 'h3', iconHtml: '<strong>H3</strong>', title: 'Título 3', desc: 'Subsección' },
+  { type: 'todo', iconHtml: icon('checkSquare', 14), title: 'Lista de tareas', desc: 'Checkbox interactivo' },
+  { type: 'bullet', iconHtml: icon('list', 14), title: 'Lista con viñetas', desc: 'Ítem con punto' },
+  { type: 'numbered', iconHtml: icon('listOrdered', 14), title: 'Lista numerada', desc: 'Ítem ordenado' },
+  { type: 'callout', iconHtml: icon('info', 14), title: 'Callout', desc: 'Bloque destacado con ícono' },
+  { type: 'quote', iconHtml: icon('quote', 14), title: 'Cita', desc: 'Texto citado destacado' },
+  { type: 'code', iconHtml: icon('code', 14), title: 'Código', desc: 'Bloque de código monoespaciado' },
+  { type: 'image', iconHtml: icon('image', 14), title: 'Imagen', desc: 'Subir imagen desde tu equipo' },
+  { type: 'divider', iconHtml: icon('minus', 14), title: 'Separador', desc: 'Línea horizontal divisoria' },
 ];
-
-const QUICK_EMOJIS = ['📄', '⚡', '🧠', '🚀', '✍️', '📌', '💡', '🔥', '📊', '🎨', '🛠️', '📁', '✅', '💼', '🗓️', '🌐'];
 
 let activePage = null;
 let saveTimer = null;
@@ -96,7 +95,7 @@ function renderSlashMenu(anchorEl) {
     .map(
       (b, i) => `
       <button type="button" class="slash-item ${i === slashState.selectedIdx ? 'active' : ''}" data-slash-type="${b.type}">
-        <span class="slash-item-icon">${b.icon}</span>
+        <span class="slash-item-icon">${b.iconHtml}</span>
         <span>
           <span class="slash-item-title">${b.title}</span>
           <span class="slash-item-desc">${b.desc}</span>
@@ -131,7 +130,7 @@ function applyBlockType(blockId, newType) {
 
   if (newType === 'image') {
     pickImage(async (file) => {
-      toast('Subiendo imagen a Cloudflare R2…');
+      toast('Subiendo imagen…');
       try {
         const url = await uploadImageR2(file);
         blk.type = 'image';
@@ -151,7 +150,7 @@ function applyBlockType(blockId, newType) {
   blk.type = newType;
   if (blk.content && blk.content.startsWith('/')) blk.content = '';
   if (newType === 'todo' && blk.checked === undefined) blk.checked = false;
-  if (newType === 'callout' && !blk.icon) blk.icon = '💡';
+  if (newType === 'callout' && !blk.icon) blk.icon = 'info';
   if (newType === 'divider') {
     blk.content = '';
     activePage.blocks.splice(idx + 1, 0, { id: uid(), type: 'paragraph', content: '' });
@@ -198,7 +197,7 @@ function renderBlocks(focusId = null) {
           <textarea rows="1" class="notion-input" data-block-input="${b.id}" placeholder="Elemento numerado…">${esc(b.content || '')}</textarea>`;
       } else if (b.type === 'callout') {
         bodyHtml = `
-          <span style="font-size:18px;line-height:1.4;">${esc(b.icon || '💡')}</span>
+          <span style="margin-top:4px;color:var(--os-accent);display:inline-flex;">${icon('info', 16)}</span>
           <textarea rows="1" class="notion-input" data-block-input="${b.id}" placeholder="Escribí una nota destacada…">${esc(b.content || '')}</textarea>`;
       } else {
         const placeholders = {
@@ -410,11 +409,11 @@ export async function renderWorkspacePageView(container, topbarRight, pageId, ca
   activePage = page;
 
   topbarRight.innerHTML = `
-    <span id="notion-save-status" style="font-size:12px;color:var(--os-text-3);margin-right:6px;">Guardado ✓</span>
-    <button type="button" class="os-btn os-btn-sm" id="btn-page-fav">${page.is_favorite ? '★ Favorito' : '☆ Favorito'}</button>
-    <button type="button" class="os-btn os-btn-sm" id="btn-page-sub">+ Subpágina</button>
-    <button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-page-publish">${page.published_post_id ? '↻ Actualizar en Blog' : '↗ Publicar al Blog'}</button>
-    <button type="button" class="os-btn os-btn-danger os-btn-sm" id="btn-page-del" title="Eliminar página">Eliminar</button>
+    <span id="notion-save-status" style="font-size:12px;color:var(--os-text-3);margin-right:6px;">Guardado</span>
+    <button type="button" class="os-btn os-btn-sm" id="btn-page-fav">${page.is_favorite ? `${icon('starFilled', 13)} Favorito` : `${icon('star', 13)} Favorito`}</button>
+    <button type="button" class="os-btn os-btn-sm" id="btn-page-sub">${icon('plus', 13)} Subpágina</button>
+    <button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-page-publish">${page.published_post_id ? `${icon('refresh', 13)} Actualizar en Blog` : `${icon('external', 13)} Publicar al Blog`}</button>
+    <button type="button" class="os-btn os-btn-danger os-btn-sm" id="btn-page-del" title="Eliminar página">${icon('trash', 13)}</button>
   `;
 
   const renderDocShell = () => {
@@ -430,12 +429,12 @@ export async function renderWorkspacePageView(container, topbarRight, pageId, ca
                  </div>
                </div>`
             : `<div class="notion-header-tools">
-                 <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="btn-add-cover">🖼 Agregar portada (R2)</button>
+                 <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="btn-add-cover">${icon('image', 14)} Agregar portada</button>
                </div>`
         }
 
         <div class="notion-title-row">
-          <button type="button" class="notion-icon-btn" id="btn-pick-emoji" title="Cambiar ícono">${esc(activePage.icon || '📄')}</button>
+          <button type="button" class="notion-icon-btn" id="btn-pick-emoji" title="Cambiar ícono">${renderPageIcon(activePage.icon, 20)}</button>
           <input type="text" class="notion-title-input" id="notion-title-input" value="${esc(activePage.title)}" placeholder="Sin título">
         </div>
 
@@ -448,8 +447,8 @@ export async function renderWorkspacePageView(container, topbarRight, pageId, ca
         <div id="notion-blocks-root" class="notion-blocks"></div>
 
         <div style="margin-top:18px;display:flex;gap:8px;flex-wrap:wrap;">
-          <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="btn-append-block">+ Agregar bloque</button>
-          <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="btn-append-img">🖼 Subir imagen R2</button>
+          <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="btn-append-block">${icon('plus', 14)} Agregar bloque</button>
+          <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="btn-append-img">${icon('image', 14)} Subir imagen</button>
         </div>
       </div>
     `;
@@ -469,15 +468,15 @@ export async function renderWorkspacePageView(container, topbarRight, pageId, ca
     };
 
     document.getElementById('btn-pick-emoji').onclick = () => {
-      const currentIdx = QUICK_EMOJIS.indexOf(activePage.icon);
-      activePage.icon = QUICK_EMOJIS[(currentIdx + 1) % QUICK_EMOJIS.length];
-      document.getElementById('btn-pick-emoji').textContent = activePage.icon;
+      const currentIdx = PAGE_ICON_KEYS.indexOf(activePage.icon);
+      activePage.icon = PAGE_ICON_KEYS[(currentIdx + 1) % PAGE_ICON_KEYS.length];
+      document.getElementById('btn-pick-emoji').innerHTML = renderPageIcon(activePage.icon, 20);
       scheduleSave();
     };
 
     const uploadCover = () => {
       pickImage(async (file) => {
-        toast('Subiendo portada a R2…');
+        toast('Subiendo portada…');
         try {
           activePage.cover_url = await uploadImageR2(file);
           renderDocShell();
@@ -516,7 +515,7 @@ export async function renderWorkspacePageView(container, topbarRight, pageId, ca
   // Topbar actions
   document.getElementById('btn-page-fav').onclick = () => {
     activePage.is_favorite = !activePage.is_favorite;
-    document.getElementById('btn-page-fav').textContent = activePage.is_favorite ? '★ Favorito' : '☆ Favorito';
+    document.getElementById('btn-page-fav').innerHTML = activePage.is_favorite ? `${icon('starFilled', 13)} Favorito` : `${icon('star', 13)} Favorito`;
     scheduleSave();
   };
 

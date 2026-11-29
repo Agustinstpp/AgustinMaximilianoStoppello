@@ -1,6 +1,7 @@
 // Dual-Account Gmail Client (Personal + Empresa) + Convert Email to Note / Task / Calendar Event
 
 import { api, esc, toast } from './api.js';
+import { icon } from './icons.js';
 
 let accounts = [];
 let googleConfigured = false;
@@ -31,9 +32,9 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
   container.classList.add('os-content--flush');
 
   topbarRight.innerHTML = `
-    <button type="button" class="os-btn os-btn-sm" id="btn-mail-accounts">⚙️ Cuentas Google</button>
-    <button type="button" class="os-btn os-btn-sm" id="btn-mail-refresh">↻ Actualizar</button>
-    <button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-mail-compose">✎ Redactar</button>
+    <button type="button" class="os-btn os-btn-sm" id="btn-mail-accounts">${icon('settings', 14)} Cuentas Google</button>
+    <button type="button" class="os-btn os-btn-sm" id="btn-mail-refresh">${icon('refresh', 14)} Actualizar</button>
+    <button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-mail-compose">${icon('penTool', 14)} Redactar</button>
   `;
 
   async function loadAccounts() {
@@ -66,7 +67,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
                     (a) => `
                   <div class="os-list-row" style="margin-bottom:8px;">
                     <div style="display:flex;align-items:center;gap:10px;">
-                      ${a.picture ? `<img src="${esc(a.picture)}" style="width:32px;height:32px;border-radius:99px;">` : '<span style="font-size:20px;">📧</span>'}
+                      ${a.picture ? `<img src="${esc(a.picture)}" style="width:32px;height:32px;border-radius:99px;">` : icon('mail', 18)}
                       <div>
                         <div style="font-weight:600;">${esc(a.name || a.email)} <span class="os-pill ${a.label === 'Empresa' ? 'os-pill--purple' : 'os-pill--blue'}">${esc(a.label)}</span></div>
                         <div style="font-size:12px;color:var(--os-text-3);">${esc(a.email)}</div>
@@ -87,7 +88,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
 
         <div class="os-card" style="background:var(--os-bg);font-size:12.5px;color:var(--os-text-2);line-height:1.6;">
           <div style="font-weight:700;color:var(--os-text);margin-bottom:8px;">
-            ${googleConfigured ? '✅ Credenciales OAuth configuradas en Cloudflare Workers' : '🔧 Cómo activar Google OAuth (solo se hace 1 vez, gratis)'}
+            ${googleConfigured ? 'Credenciales OAuth configuradas' : 'Cómo activar Google OAuth (solo se hace 1 vez, gratis)'}
           </div>
           <ol style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:5px;">
             <li>Entrá a <strong>Google Cloud Console</strong> → creá un proyecto → activá <strong>Gmail API</strong> y <strong>Google Calendar API</strong>.</li>
@@ -95,7 +96,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
             <li>En <strong>Credentials → Create OAuth Client ID (Web application)</strong> agregá este Redirect URI exacto:<br>
               <code style="color:var(--os-accent);word-break:break-all;">${esc(redirectUri)}</code>
             </li>
-            <li>Guardá el Client ID y Secret en tu Cloudflare Worker (o en <code>.dev.vars</code> para local):<br>
+            <li>Cargá las variables secretas del servidor:<br>
               <code>npx wrangler secret put GOOGLE_CLIENT_ID</code><br>
               <code>npx wrangler secret put GOOGLE_CLIENT_SECRET</code>
             </li>
@@ -264,12 +265,12 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
               <div style="font-size:12px;color:var(--os-text-3);"><strong>Para:</strong> ${esc(message.to)} &middot; ${esc(message.date)}</div>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button type="button" class="os-btn os-btn-accent os-btn-sm" id="mr-reply">↩ Responder</button>
-              <button type="button" class="os-btn os-btn-sm" id="mr-to-note" title="Guardar como página de notas">📝 A Nota</button>
-              <button type="button" class="os-btn os-btn-sm" id="mr-to-task" title="Crear tarea desde este correo">✅ A Tarea</button>
-              <button type="button" class="os-btn os-btn-sm" id="mr-star">${message.starred ? '★' : '☆'}</button>
-              <button type="button" class="os-btn os-btn-sm" id="mr-archive">Archivar</button>
-              <button type="button" class="os-btn os-btn-danger os-btn-sm" id="mr-trash">Borrar</button>
+              <button type="button" class="os-btn os-btn-accent os-btn-sm" id="mr-reply">${icon('reply', 13)} Responder</button>
+              <button type="button" class="os-btn os-btn-sm" id="mr-to-note" title="Guardar como página de notas">${icon('fileText', 13)} A Nota</button>
+              <button type="button" class="os-btn os-btn-sm" id="mr-to-task" title="Crear tarea desde este correo">${icon('checkSquare', 13)} A Tarea</button>
+              <button type="button" class="os-btn os-btn-sm" id="mr-star">${message.starred ? icon('starFilled', 13) : icon('star', 13)}</button>
+              <button type="button" class="os-btn os-btn-sm" id="mr-archive">${icon('archive', 13)} Archivar</button>
+              <button type="button" class="os-btn os-btn-danger os-btn-sm" id="mr-trash">${icon('trash', 13)}</button>
             </div>
           </div>
         </div>
@@ -290,10 +291,10 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
           method: 'POST',
           body: {
             title: `Mail: ${message.subject}`,
-            icon: '✉️',
+            icon: 'mail',
             tags: ['Correo', message.accountLabel],
             blocks: [
-              { id: 'm1', type: 'callout', icon: '📧', content: `De: ${message.from} | Fecha: ${message.date}` },
+              { id: 'm1', type: 'callout', icon: 'info', content: `De: ${message.from} | Fecha: ${message.date}` },
               { id: 'm2', type: 'paragraph', content: plain },
             ],
           },
@@ -369,7 +370,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
             ${
               !googleConfigured
                 ? `<div style="padding:12px 14px;border-radius:8px;background:rgba(251,191,36,0.08);border:1px solid rgba(251,191,36,0.3);font-size:12.5px;color:#fcd34d;">
-                     Falta cargar <code>GOOGLE_CLIENT_ID</code> y <code>GOOGLE_CLIENT_SECRET</code> en tus secrets de Cloudflare Worker. Hacé clic en <strong>Ver guía de configuración OAuth</strong> para ver los 4 pasos exactos.
+                     Falta cargar <code>GOOGLE_CLIENT_ID</code> y <code>GOOGLE_CLIENT_SECRET</code>. Hacé clic en <strong>Ver guía de configuración OAuth</strong> para ver los pasos.
                    </div>`
                 : ''
             }
@@ -389,7 +390,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
           <div class="mail-list-head">
             <div style="display:flex;gap:6px;">
               <select class="os-select" id="mail-acc-filter" style="padding:6px 8px;font-size:12px;">
-                <option value="all" ${selectedAccountId === 'all' ? 'selected' : ''}>📥 Todas las cuentas (${accounts.length})</option>
+                <option value="all" ${selectedAccountId === 'all' ? 'selected' : ''}>Todas las cuentas (${accounts.length})</option>
                 ${accounts
                   .map(
                     (a) => `<option value="${esc(a.id)}" ${selectedAccountId === a.id ? 'selected' : ''}>${esc(a.label)} — ${esc(a.email)}</option>`

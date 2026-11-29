@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Admin OS — agustinst.code</title>
+  <title>Admin — agustinst.code</title>
   <meta name="robots" content="noindex, nofollow">
   <link rel="icon" href="imag/IMG_0259.PNG" type="image/png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -16,19 +16,19 @@
   <!-- ─── Login Screen ─── -->
   <div id="os-login-screen" class="os-login-screen">
     <div class="os-login-card">
-      <span class="os-login-badge">⚡ Admin OS &middot; Cloudflare D1 + R2</span>
+      <span class="os-login-badge">Admin OS</span>
       <h1>agustinst.code</h1>
-      <p>Tu espacio de trabajo propio: notas estilo Notion, calendario, Gmail personal y empresa, portfolio y estadísticas.</p>
+      <p>Espacio de trabajo personal: notas, calendario, correos, tareas, portfolio y estadísticas.</p>
       <form id="os-login-form">
         <div class="os-field">
           <label for="os-login-pwd">Contraseña de administrador</label>
           <input type="password" id="os-login-pwd" class="os-input" placeholder="••••••••" autocomplete="current-password" required autofocus>
         </div>
         <div id="os-login-err" style="color:#ff8080;font-size:12.5px;min-height:18px;margin-bottom:10px;"></div>
-        <button type="submit" class="os-btn os-btn-accent" style="width:100%;padding:10px;">Entrar al Workspace</button>
+        <button type="submit" class="os-btn os-btn-accent" style="width:100%;padding:10px;">Entrar al espacio</button>
       </form>
       <div style="margin-top:16px;text-align:center;">
-        <a href="/" style="font-size:12.5px;color:var(--os-text-3);">← Volver al portfolio público</a>
+        <a href="/" style="font-size:12.5px;color:var(--os-text-3);">← Volver al sitio público</a>
       </div>
     </div>
   </div>
@@ -39,32 +39,34 @@
       <div class="os-sidebar-head">
         <div class="os-brand">
           <span class="os-brand-dot">A</span>
-          <span>agustinst OS</span>
+          <span>agustinst.code</span>
         </div>
-        <span class="os-pill os-pill--accent" style="font-size:10px;">v3</span>
       </div>
 
       <div class="os-sidebar-scroll">
         <button type="button" class="os-search-trigger" id="btn-cmd-trigger">
-          <span>🔍 Buscar o ir a…</span>
+          <span style="display:inline-flex;align-items:center;gap:7px;">
+            <svg class="os-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35"/></svg>
+            Buscar o ir a…
+          </span>
           <span class="os-kbd">Ctrl K</span>
         </button>
 
         <button type="button" class="os-nav-item active" data-nav-view="home">
-          <span class="os-nav-icon">🏠</span>
+          <span class="os-nav-icon"><svg class="os-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/><path d="M9 21v-6h6v6"/></svg></span>
           <span class="os-nav-title">Inicio</span>
         </button>
         <button type="button" class="os-nav-item" data-nav-view="calendar">
-          <span class="os-nav-icon">📅</span>
+          <span class="os-nav-icon"><svg class="os-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg></span>
           <span class="os-nav-title">Calendario</span>
         </button>
         <button type="button" class="os-nav-item" data-nav-view="mail">
-          <span class="os-nav-icon">✉️</span>
+          <span class="os-nav-icon"><svg class="os-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg></span>
           <span class="os-nav-title">Correo</span>
           <span id="nav-mail-badge" class="os-nav-badge">…</span>
         </button>
         <button type="button" class="os-nav-item" data-nav-view="tasks">
-          <span class="os-nav-icon">✅</span>
+          <span class="os-nav-icon"><svg class="os-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="m9 12 2 2 4-4"/></svg></span>
           <span class="os-nav-title">Tareas</span>
         </button>
 
@@ -79,21 +81,21 @@
         </div>
 
         <div class="os-nav-section">
-          <div class="os-nav-label"><span>Portfolio &amp; CMS</span></div>
+          <div class="os-nav-label"><span>Portfolio &amp; Contenido</span></div>
           <button type="button" class="os-nav-item" data-nav-view="projects">
-            <span class="os-nav-icon">🚀</span>
+            <span class="os-nav-icon"><svg class="os-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 5-9 5-9-5 9-5z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/></svg></span>
             <span class="os-nav-title">Proyectos</span>
           </button>
           <button type="button" class="os-nav-item" data-nav-view="brands">
-            <span class="os-nav-icon">🏷️</span>
+            <span class="os-nav-icon"><svg class="os-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></span>
             <span class="os-nav-title">Trabajos por Marca</span>
           </button>
           <button type="button" class="os-nav-item" data-nav-view="posts">
-            <span class="os-nav-icon">✍️</span>
+            <span class="os-nav-icon"><svg class="os-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></span>
             <span class="os-nav-title">Blog</span>
           </button>
           <button type="button" class="os-nav-item" data-nav-view="stats">
-            <span class="os-nav-icon">📊</span>
+            <span class="os-nav-icon"><svg class="os-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 20V10M12 20V4M6 20v-6"/></svg></span>
             <span class="os-nav-title">Estadísticas</span>
           </button>
         </div>
@@ -101,11 +103,11 @@
 
       <div class="os-sidebar-foot">
         <a href="/" target="_blank" class="os-nav-item" style="color:var(--os-text-2);">
-          <span class="os-nav-icon">🌐</span>
-          <span class="os-nav-title">Ver sitio público ↗</span>
+          <span class="os-nav-icon"><svg class="os-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14.5 14.5 0 0 0 0 18 14.5 14.5 0 0 0 0-18"/></svg></span>
+          <span class="os-nav-title">Ver sitio público</span>
         </a>
         <button type="button" class="os-nav-item" id="btn-logout">
-          <span class="os-nav-icon">🚪</span>
+          <span class="os-nav-icon"><svg class="os-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></svg></span>
           <span class="os-nav-title">Cerrar sesión</span>
         </button>
       </div>
@@ -114,7 +116,9 @@
     <div class="os-main">
       <header class="os-topbar">
         <div class="os-topbar-left">
-          <button type="button" class="os-btn os-btn-ghost os-btn-icon" id="btn-toggle-sidebar" title="Mostrar / ocultar barra lateral">☰</button>
+          <button type="button" class="os-btn os-btn-ghost os-btn-icon" id="btn-toggle-sidebar" title="Mostrar / ocultar barra lateral">
+            <svg class="os-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          </button>
           <div id="os-breadcrumb" class="os-breadcrumb"><strong>Inicio</strong></div>
         </div>
         <div id="os-topbar-right" class="os-topbar-right"></div>

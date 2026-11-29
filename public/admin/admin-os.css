@@ -246,9 +246,18 @@ a { color: var(--os-accent); text-decoration: none; }
 
 .os-nav-item .os-nav-icon {
   width: 18px;
-  text-align: center;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
-  font-size: 14px;
+  color: inherit;
+}
+
+.os-svg {
+  display: inline-block;
+  vertical-align: middle;
+  flex-shrink: 0;
 }
 
 .os-nav-item .os-nav-title {
@@ -530,15 +539,19 @@ a { color: var(--os-accent); text-decoration: none; }
 }
 
 .notion-icon-btn {
-  font-size: 36px;
-  line-height: 1.1;
-  background: none;
-  border: none;
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--os-surface);
+  border: 1px solid var(--os-border);
+  color: var(--os-accent);
   cursor: pointer;
-  padding: 2px 4px;
-  border-radius: 8px;
+  border-radius: 10px;
+  flex-shrink: 0;
 }
-.notion-icon-btn:hover { background: var(--os-hover); }
+.notion-icon-btn:hover { background: var(--os-surface-2); border-color: var(--os-border-strong); }
 
 .notion-title-input {
   flex: 1;

@@ -1,6 +1,7 @@
 // Portfolio CMS (Projects, Brand Works, Blog Posts) + Site Analytics
 
 import { api, esc, toast, uploadImageR2, pickImage, fmtDate } from './api.js';
+import { icon } from './icons.js';
 
 // ─── Projects ─────────────────────────────────────────────────────────────────
 
@@ -79,10 +80,10 @@ export async function renderProjectsView(container, topbarRight, openModal) {
         <div class="os-grid-2">
           <div class="os-field"><label>Tecnologías (coma)</label><input class="os-input" id="pf-tech" value="${esc((p?.technologies || []).join(', '))}"></div>
           <div class="os-field">
-            <label>Portada (URL o R2)</label>
+            <label>Portada (URL o subir imagen)</label>
             <div style="display:flex;gap:6px;">
               <input class="os-input" id="pf-img" value="${esc(p?.image_url || '')}">
-              <button type="button" class="os-btn os-btn-sm" id="pf-upload">Subir R2</button>
+              <button type="button" class="os-btn os-btn-sm" id="pf-upload">${icon('upload', 13)} Subir</button>
             </div>
           </div>
         </div>
@@ -101,7 +102,7 @@ export async function renderProjectsView(container, topbarRight, openModal) {
       onOpen: () => {
         document.getElementById('pf-upload').onclick = () =>
           pickImage(async (file) => {
-            toast('Subiendo a R2…');
+            toast('Subiendo imagen…');
             const url = await uploadImageR2(file);
             document.getElementById('pf-img').value = url;
             toast('Imagen subida');
@@ -198,10 +199,10 @@ export async function renderBrandsView(container, topbarRight, openModal) {
         <div class="os-field"><label>Rol</label><input class="os-input" id="bf-role" value="${esc(b?.role || '')}" placeholder="Diseño UX/UI"></div>
         <div class="os-field"><label>Descripción</label><textarea class="os-textarea" id="bf-desc" rows="3">${esc(b?.description || '')}</textarea></div>
         <div class="os-field">
-          <label>Imagen (URL o R2)</label>
+          <label>Imagen (URL o subir)</label>
           <div style="display:flex;gap:6px;">
             <input class="os-input" id="bf-img" value="${esc(b?.image_url || '')}">
-            <button type="button" class="os-btn os-btn-sm" id="bf-upload">Subir R2</button>
+            <button type="button" class="os-btn os-btn-sm" id="bf-upload">${icon('upload', 13)} Subir</button>
           </div>
         </div>
         <div class="os-field"><label>Link externo</label><input class="os-input" id="bf-link" value="${esc(b?.link_url || '')}"></div>
@@ -212,7 +213,7 @@ export async function renderBrandsView(container, topbarRight, openModal) {
           pickImage(async (file) => {
             const url = await uploadImageR2(file);
             document.getElementById('bf-img').value = url;
-            toast('Imagen subida a R2');
+            toast('Imagen subida');
           });
       },
       onConfirm: async () => {
@@ -313,10 +314,10 @@ export async function renderPostsView(container, topbarRight, openModal) {
           <div class="os-field"><label>Tags (coma)</label><input class="os-input" id="bo-tags" value="${esc((p?.tags || []).join(', '))}"></div>
         </div>
         <div class="os-field">
-          <label>Portada (URL o R2)</label>
+          <label>Portada (URL o subir)</label>
           <div style="display:flex;gap:6px;">
             <input class="os-input" id="bo-cover" value="${esc(p?.cover_url || '')}">
-            <button type="button" class="os-btn os-btn-sm" id="bo-upload">Subir R2</button>
+            <button type="button" class="os-btn os-btn-sm" id="bo-upload">${icon('upload', 13)} Subir</button>
           </div>
         </div>
         <div class="os-field"><label>Resumen</label><textarea class="os-textarea" id="bo-summary" rows="2">${esc(p?.summary || '')}</textarea></div>
@@ -329,7 +330,7 @@ export async function renderPostsView(container, topbarRight, openModal) {
           pickImage(async (file) => {
             const url = await uploadImageR2(file);
             document.getElementById('bo-cover').value = url;
-            toast('Portada subida a R2');
+            toast('Portada subida');
           });
       },
       onConfirm: async () => {
@@ -382,7 +383,7 @@ export async function renderAnalyticsView(container, topbarRight) {
   }
 
   async function load() {
-    container.innerHTML = `<p style="color:var(--os-text-3);">Cargando estadísticas desde Cloudflare D1…</p>`;
+    container.innerHTML = `<p style="color:var(--os-text-3);">Cargando estadísticas…</p>`;
     const d = await api(`/api/analytics?days=${days}`);
     const s = d.summary || {};
     const maxDaily = Math.max(1, ...(d.daily || []).map((x) => Number(x.pageviews || 0)));

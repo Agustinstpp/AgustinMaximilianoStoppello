@@ -1,6 +1,7 @@
 // Unified Calendar View (Local D1 Events + Todos with due dates + Google Calendar Personal/Empresa)
 
 import { api, esc, toast, fmtDateTime } from './api.js';
+import { icon } from './icons.js';
 
 const MONTHS = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
 const WEEKDAYS = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'];
@@ -193,7 +194,7 @@ export async function renderCalendarView(container, topbarRight, openModal) {
           <div class="os-field">
             <label>Guardar en</label>
             <select class="os-select" id="ev-dest">
-              <option value="">Calendario Local (Admin OS / D1)</option>
+              <option value="">Calendario local</option>
               ${accountOptions}
             </select>
           </div>

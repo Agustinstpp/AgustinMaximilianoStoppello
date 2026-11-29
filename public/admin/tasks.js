@@ -1,6 +1,7 @@
 // Tasks Board (Kanban + Due Dates synced with Calendar)
 
 import { api, esc, toast, fmtDate } from './api.js';
+import { icon } from './icons.js';
 
 const COLUMNS = [
   { key: 'todo', label: 'Por hacer', badge: 'os-pill' },
@@ -27,11 +28,11 @@ export async function renderTasksView(container, topbarRight) {
           <input type="date" class="os-input" id="qt-due" title="Fecha límite (aparece en Calendario)">
           <select class="os-select" id="qt-prio">
             <option value="medium">Prioridad Media</option>
-            <option value="high">🔴 Alta</option>
-            <option value="low">🟢 Baja</option>
+            <option value="high">Prioridad Alta</option>
+            <option value="low">Prioridad Baja</option>
           </select>
           <input type="text" class="os-input" id="qt-cat" placeholder="Área (ej: Empresa)" value="General">
-          <button type="submit" class="os-btn os-btn-accent">+ Agregar</button>
+          <button type="submit" class="os-btn os-btn-accent">${icon('plus', 14)} Agregar</button>
         </form>
       </div>
 
@@ -57,12 +58,12 @@ export async function renderTasksView(container, topbarRight) {
                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px;">
                           <span class="os-pill ${t.priority === 'high' ? 'os-pill--danger' : t.priority === 'low' ? 'os-pill--accent' : ''}">${esc(t.priority || 'medium')}</span>
                           ${t.category ? `<span class="os-pill">${esc(t.category)}</span>` : ''}
-                          ${t.due_date ? `<span class="os-pill os-pill--blue">📅 ${fmtDate(t.due_date)}</span>` : ''}
+                          ${t.due_date ? `<span class="os-pill os-pill--blue">${icon('calendar', 11)} ${fmtDate(t.due_date)}</span>` : ''}
                         </div>
                         <div style="display:flex;gap:5px;margin-top:10px;">
                           ${col.key !== 'todo' ? `<button type="button" class="os-btn os-btn-ghost os-btn-sm" data-move-todo="${t.id}" data-status="todo">← Por hacer</button>` : ''}
-                          ${col.key !== 'in_progress' ? `<button type="button" class="os-btn os-btn-ghost os-btn-sm" data-move-todo="${t.id}" data-status="in_progress">⚡ En curso</button>` : ''}
-                          ${col.key !== 'done' ? `<button type="button" class="os-btn os-btn-ghost os-btn-sm" data-move-todo="${t.id}" data-status="done">✓ Listo</button>` : ''}
+                          ${col.key !== 'in_progress' ? `<button type="button" class="os-btn os-btn-ghost os-btn-sm" data-move-todo="${t.id}" data-status="in_progress">En curso</button>` : ''}
+                          ${col.key !== 'done' ? `<button type="button" class="os-btn os-btn-ghost os-btn-sm" data-move-todo="${t.id}" data-status="done">Listo</button>` : ''}
                         </div>
                       </div>`
                       )
