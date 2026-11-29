@@ -58,6 +58,29 @@ import {
 
 const APP_VERSION = '3.2.0';
 
+const SECURITY_HEADERS = {
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self'; frame-src 'self' data: blob:; frame-ancestors 'self'; base-uri 'self'; form-action 'self' https://accounts.google.com; object-src 'none'; upgrade-insecure-requests",
+  'X-Frame-Options': 'SAMEORIGIN',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()',
+};
+
+function withSecurityHeaders(response) {
+  if (!response) return response;
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+    if (!headers.has(k)) headers.set(k, v);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'Content-Type',
@@ -1273,11 +1296,11 @@ export default {
         if (request.method === 'OPTIONS') {
           return new Response(null, { status: 204, headers: CORS_HEADERS });
         }
-        return handleHealth(env);
+        return withSecurityHeaders(await handleHealth(env));
       }
 
       if (url.pathname.startsWith('/api/')) {
-        return handleApi(request, url, env);
+        return withSecurityHeaders(await handleApi(request, url, env));
       }
 
       if (url.pathname.startsWith('/media/')) {
@@ -1287,7 +1310,8 @@ export default {
       // Root route serves Index.html
       if (url.pathname === '/') {
         const indexUrl = new URL('/Index.html', url.origin);
-        return env.ASSETS.fetch(new Request(indexUrl, request));
+        const res = await env.ASSETS.fetch(new Request(indexUrl, request));
+        return withSecurityHeaders(res);
       }
 
       // Serve static assets from ./public
@@ -1297,14 +1321,16 @@ export default {
         if (accept.includes('text/html')) {
           const notFoundUrl = new URL('/404.html', url.origin);
           const notFoundResponse = await env.ASSETS.fetch(new Request(notFoundUrl, request));
-          return new Response(notFoundResponse.body, {
-            status: 404,
-            headers: notFoundResponse.headers,
-          });
+          return withSecurityHeaders(
+            new Response(notFoundResponse.body, {
+              status: 404,
+              headers: notFoundResponse.headers,
+            })
+          );
         }
       }
 
-      return assetResponse;
+      return withSecurityHeaders(assetResponse);
     } catch (error) {
       console.error('Worker error:', error);
       return jsonResponse({ error: 'Internal server error' }, 500);
