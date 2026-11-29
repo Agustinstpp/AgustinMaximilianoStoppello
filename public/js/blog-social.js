@@ -457,10 +457,11 @@
                </div>`
             : `<form id="bs-comment-form" class="bs-comment-form">
                  <div class="bs-form-top">
-                   <div style="display:flex;align-items:center;gap:8px;">
+                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                      ${currentUser.is_admin && currentUser.picture ? `<img src="${esc(currentUser.picture)}" class="bs-avatar" alt="">` : hackerAvatarHtml()}
                      <span class="bs-alias-pill">${esc(currentUser.alias_tag || '@anonimo')}</span>
                      ${currentUser.is_admin ? `<span class="bs-admin-pill">Admin</span>` : ''}
+                     <button type="button" class="bs-act-btn" id="bs-inline-logout" title="Cerrar sesión">Cerrar sesión</button>
                    </div>
                    <select id="bs-comment-kind" class="bs-select">
                      <option value="duda">Duda</option>
@@ -524,6 +525,7 @@
     };
 
     document.getElementById('bs-gate-login')?.addEventListener('click', startGoogleLogin);
+    document.getElementById('bs-inline-logout')?.addEventListener('click', logout);
 
     document.getElementById('bs-comment-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();

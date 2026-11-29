@@ -1,7 +1,14 @@
 // Blog Google-only Auth, Admin Google Auth (restricted to agustinst.code@gmail.com),
 // Comments, Likes & Community Analytics
 
-import { signToken, verifyToken, isAdminAuthenticated, createAdminCookieHeader } from './auth.js';
+import {
+  signToken,
+  verifyToken,
+  isAdminAuthenticated,
+  createAdminCookieHeader,
+  clearAdminCookieHeader,
+  getAdminEmail,
+} from './auth.js';
 import { moderateUserContent } from './moderation.js';
 
 const BLOG_SESSION_COOKIE = 'blog_user_session';
@@ -82,10 +89,6 @@ async function readJson(request) {
   } catch {
     return {};
   }
-}
-
-function getAdminEmail(env) {
-  return String(env.ADMIN_EMAIL || DEFAULT_ADMIN_EMAIL).trim().toLowerCase();
 }
 
 function getRedirectUri(url, env) {
@@ -213,14 +216,17 @@ export async function handleOAuthIdentityCallback(url, env, stateData, userInfo)
 
   if (stateData.purpose === 'admin_login') {
     if (!isAdminEmail) {
-      return Response.redirect(
-        `${url.origin}/admin.html?auth_error=${encodeURIComponent(`Acceso exclusivo para ${adminEmail}. Tu cuenta (${email}) no tiene permisos de administrador.`)}`,
-        302
+      const headers = new Headers();
+      headers.set(
+        'Location',
+        `${url.origin}/admin.html?auth_error=${encodeURIComponent('Acceso denegado. Esta cuenta no tiene permisos de administrador.')}`
       );
+      headers.append('Set-Cookie', clearAdminCookieHeader(url));
+      return new Response(null, { status: 302, headers });
     }
 
     const userRow = await upsertBlogUser(env, userInfo, true);
-    const adminCookie = await createAdminCookieHeader(url, env);
+    const adminCookie = await createAdminCookieHeader(url, env, email);
     const blogToken = await signToken(
       { uid: userRow.id, email: userRow.email, is_admin: true, exp: Date.now() + BLOG_SESSION_TTL_MS },
       env
@@ -246,6 +252,10 @@ export async function handleOAuthIdentityCallback(url, env, stateData, userInfo)
   const headers = new Headers();
   headers.set('Location', `${url.origin}${target}`);
   headers.append('Set-Cookie', blogCookie);
+  // Always clear any stale admin cookie when a guest logs in via Blog
+  if (!isAdminEmail) {
+    headers.append('Set-Cookie', clearAdminCookieHeader(url));
+  }
   return new Response(null, { status: 302, headers });
 }
 

@@ -2,6 +2,11 @@
 
 const SESSION_COOKIE = 'admin_os_session';
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 14; // 14 days
+const DEFAULT_ADMIN_EMAIL = 'agustinst.code@gmail.com';
+
+export function getAdminEmail(env) {
+  return String(env.ADMIN_EMAIL || DEFAULT_ADMIN_EMAIL).trim().toLowerCase();
+}
 
 function getSecret(env) {
   return env.ADMIN_SESSION_SECRET || env.ADMIN_PASSWORD || 'admin2025-local-dev-secret';
@@ -91,7 +96,12 @@ export async function isAdminAuthenticated(request, env) {
   const token = cookies[SESSION_COOKIE];
   if (!token) return false;
   const data = await verifyToken(token, env);
-  return Boolean(data && data.role === 'admin');
+  const expectedEmail = getAdminEmail(env);
+  return Boolean(
+    data &&
+      data.role === 'admin' &&
+      String(data.email || '').trim().toLowerCase() === expectedEmail
+  );
 }
 
 export async function requireAdmin(request, env) {
@@ -118,42 +128,28 @@ function buildCookieHeader(value, url, maxAgeSec) {
   return parts.join('; ');
 }
 
-export async function createAdminCookieHeader(url, env) {
+export async function createAdminCookieHeader(url, env, email) {
+  const adminEmail = getAdminEmail(env);
+  if (String(email || '').trim().toLowerCase() !== adminEmail) {
+    throw new Error('Unauthorized admin email');
+  }
   const token = await signToken(
-    { role: 'admin', iat: Date.now(), exp: Date.now() + SESSION_TTL_MS },
+    { role: 'admin', email: adminEmail, iat: Date.now(), exp: Date.now() + SESSION_TTL_MS },
     env
   );
   return buildCookieHeader(token, url, Math.floor(SESSION_TTL_MS / 1000));
 }
 
-export async function handleAdminLogin(request, url, env) {
-  let body = {};
-  try {
-    body = await request.json();
-  } catch {
-    body = {};
-  }
+export function clearAdminCookieHeader(url) {
+  return buildCookieHeader('', url, 0);
+}
 
-  const provided = String(body.password || '');
-  const expected = getExpectedPassword(env);
-
-  if (!timingSafeEqual(provided, expected)) {
-    return new Response(JSON.stringify({ error: 'Contraseña incorrecta.' }), {
-      status: 401,
-      headers: { 'Content-Type': 'application/json; charset=utf-8' },
-    });
-  }
-
-  const cookieHeader = await createAdminCookieHeader(url, env);
-
+export async function handleAdminLogin() {
   return new Response(
-    JSON.stringify({ ok: true, authenticated: true }),
+    JSON.stringify({ error: 'El acceso por contraseña está deshabilitado. Iniciá sesión con Google.' }),
     {
-      status: 200,
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Set-Cookie': cookieHeader,
-      },
+      status: 403,
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
     }
   );
 }

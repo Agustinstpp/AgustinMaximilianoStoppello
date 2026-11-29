@@ -1171,6 +1171,23 @@ async function handleApi(request, url, env) {
   }
 
   // Legacy RPC-style routes used by admin.html, blog.html, and js/*-client.js
+  // Protect all administrative / mutation / private endpoints with requireAdmin
+  const ADMIN_ONLY_ROUTES = new Set([
+    'create-project', 'update-project', 'delete-project', 'toggle-project-visibility',
+    'create-post', 'update-post', 'delete-post', 'toggle-post-visibility',
+    'get-todos', 'add-todo', 'update-todo', 'delete-todo', 'todos',
+    'create-brand-work', 'update-brand-work', 'delete-brand-work',
+    'upload-image', 'analytics',
+  ]);
+  const isAdminWriteRest =
+    (route === 'projects' || route === 'posts' || route.startsWith('projects/') || route.startsWith('posts/') || route.startsWith('todos/')) &&
+    (method !== 'GET' || route.startsWith('todos/'));
+
+  if (ADMIN_ONLY_ROUTES.has(route) || isAdminWriteRest) {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+  }
+
   switch (route) {
     case 'get-projects':
       return method === 'GET' ? getProjects(url, env, false) : methodNotAllowed();
