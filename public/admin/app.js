@@ -339,7 +339,7 @@ async function navigateTo(view, pageId = null) {
       },
     });
   }
-  if (view === 'tasks') return renderTasksView(container, topbarRight);
+  if (view === 'tasks') return renderTasksView(container, topbarRight, openModal);
   if (view === 'projects') return renderProjectsView(container, topbarRight, openModal);
   if (view === 'brands') return renderBrandsView(container, topbarRight, openModal);
   if (view === 'posts') return renderPostsView(container, topbarRight, openModal);

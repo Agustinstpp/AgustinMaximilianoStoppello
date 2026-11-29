@@ -163,24 +163,24 @@ export async function syncGithubIssues(request, env) {
     };
 
     if (selectedRepo) {
-      const raw = await ghFetchAny(env, `/repos/${selectedRepo}/issues?state=open&per_page=100`);
+      const raw = await ghFetchAny(env, `/repos/${selectedRepo}/issues?state=all&per_page=100`);
       addIssues(raw, selectedRepo);
     } else {
-      // 1) Direct cross-repo issues (assigned, created, mentioned, subscribed across all orgs/teams)
+      // 1) Direct cross-repo issues (open + closed across all orgs/teams)
       await Promise.all(
         tokens.map(async (tok) => {
-          const direct = await ghFetchWithToken(tok, '/issues?filter=all&state=open&per_page=100').catch(() => []);
+          const direct = await ghFetchWithToken(tok, '/issues?filter=all&state=all&per_page=100').catch(() => []);
           addIssues(direct);
         })
       );
 
-      // 2) All repos (personal + orgs) that have open issues (capped to stay under Worker subrequest limits)
+      // 2) All recently updated repos (personal + orgs) — fetch both open AND closed issues
       const allRepos = await collectAllRepos(env);
-      const reposWithIssues = allRepos.filter((r) => r.open_issues_count > 0).slice(0, 15);
+      const topRepos = allRepos.slice(0, 15);
 
       await Promise.all(
-        reposWithIssues.map(async (r) => {
-          const raw = await ghFetchWithToken(r._token, `/repos/${r.full_name}/issues?state=open&per_page=50`).catch(
+        topRepos.map(async (r) => {
+          const raw = await ghFetchWithToken(r._token, `/repos/${r.full_name}/issues?state=all&per_page=100`).catch(
             () => []
           );
           addIssues(raw, r.full_name);
@@ -283,4 +283,141 @@ export async function updateGithubIssueState(env, repo, issueNumber, isCompleted
     method: 'PATCH',
     body: JSON.stringify({ state: isCompleted ? 'closed' : 'open' }),
   });
+}
+
+export async function getGithubIssueDetail(url, env) {
+  const repo = (url.searchParams.get('repo') || '').trim();
+  const number = (url.searchParams.get('number') || '').trim();
+  if (!repo || !number) return json({ error: 'repo y number son obligatorios' }, 400);
+
+  try {
+    const [issue, comments, events, repoLabels] = await Promise.all([
+      ghFetchAny(env, `/repos/${repo}/issues/${number}`),
+      ghFetchAny(env, `/repos/${repo}/issues/${number}/comments?per_page=100`).catch(() => []),
+      ghFetchAny(env, `/repos/${repo}/issues/${number}/events?per_page=30`).catch(() => []),
+      ghFetchAny(env, `/repos/${repo}/labels?per_page=100`).catch(() => []),
+    ]);
+
+    return json({
+      issue: {
+        number: issue.number,
+        repo,
+        title: issue.title,
+        body: issue.body || '',
+        state: issue.state,
+        html_url: issue.html_url,
+        created_at: issue.created_at,
+        updated_at: issue.updated_at,
+        closed_at: issue.closed_at,
+        author: issue.user ? { login: issue.user.login, avatar: issue.user.avatar_url } : null,
+        assignees: (issue.assignees || []).map((a) => ({ login: a.login, avatar: a.avatar_url })),
+        labels: (issue.labels || []).map((l) => ({
+          name: typeof l === 'string' ? l : l.name,
+          color: typeof l === 'string' ? '' : l.color || '',
+        })),
+      },
+      comments: (Array.isArray(comments) ? comments : []).map((c) => ({
+        id: c.id,
+        body: c.body || '',
+        created_at: c.created_at,
+        updated_at: c.updated_at,
+        author: c.user ? { login: c.user.login, avatar: c.user.avatar_url } : null,
+      })),
+      events: (Array.isArray(events) ? events : [])
+        .filter((e) => ['closed', 'reopened', 'assigned', 'labeled', 'referenced', 'merged'].includes(e.event))
+        .map((e) => ({
+          id: e.id,
+          event: e.event,
+          created_at: e.created_at,
+          actor: e.actor?.login || '',
+          commit_id: e.commit_id ? e.commit_id.slice(0, 7) : null,
+          label: e.label?.name || null,
+          assignee: e.assignee?.login || null,
+        })),
+      availableLabels: (Array.isArray(repoLabels) ? repoLabels : []).map((l) => ({
+        name: l.name,
+        color: l.color || '',
+      })),
+    });
+  } catch (err) {
+    return json({ error: err.message }, 502);
+  }
+}
+
+export async function addGithubIssueComment(request, env) {
+  const body = await readJson(request);
+  const { repo, number, text } = body;
+  if (!repo || !number || !String(text || '').trim()) {
+    return json({ error: 'repo, number y comentario son obligatorios' }, 400);
+  }
+
+  try {
+    const c = await ghFetchAny(env, `/repos/${repo}/issues/${number}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({ body: String(text).trim() }),
+    });
+    return json(
+      {
+        ok: true,
+        comment: {
+          id: c.id,
+          body: c.body || '',
+          created_at: c.created_at,
+          author: c.user ? { login: c.user.login, avatar: c.user.avatar_url } : null,
+        },
+      },
+      201
+    );
+  } catch (err) {
+    return json({ error: err.message }, 502);
+  }
+}
+
+export async function editGithubIssue(request, env) {
+  const body = await readJson(request);
+  const { repo, number, title, description, state, labels, todo_id } = body;
+  if (!repo || !number) return json({ error: 'repo y number son obligatorios' }, 400);
+
+  const patch = {};
+  if (title !== undefined) patch.title = String(title).trim();
+  if (description !== undefined) patch.body = String(description);
+  if (state === 'open' || state === 'closed') patch.state = state;
+  if (Array.isArray(labels)) patch.labels = labels;
+
+  try {
+    const updated = await ghFetchAny(env, `/repos/${repo}/issues/${number}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+
+    // Mirror changes into local todos table
+    const nextCompleted = updated.state === 'closed' ? 1 : 0;
+    const nextStatus = nextCompleted ? 'done' : 'todo';
+    const nextLabels = JSON.stringify((updated.labels || []).map((l) => (typeof l === 'string' ? l : l.name)));
+
+    if (todo_id) {
+      await env.DB.prepare(
+        `UPDATE todos
+         SET task = ?, notes = ?, github_state = ?, github_labels = ?,
+             is_completed = ?, status = CASE WHEN ? = 1 THEN 'done' WHEN status = 'done' THEN 'todo' ELSE status END,
+             updated_at = datetime('now')
+         WHERE id = ?`
+      )
+        .bind(updated.title, updated.body || null, updated.state, nextLabels, nextCompleted, nextCompleted, todo_id)
+        .run();
+    } else {
+      await env.DB.prepare(
+        `UPDATE todos
+         SET task = ?, notes = ?, github_state = ?, github_labels = ?,
+             is_completed = ?, status = ?, updated_at = datetime('now')
+         WHERE github_repo = ? AND github_issue_number = ?`
+      )
+        .bind(updated.title, updated.body || null, updated.state, nextLabels, nextCompleted, nextStatus, repo, number)
+        .run();
+    }
+
+    return json({ ok: true, issue: updated });
+  } catch (err) {
+    return json({ error: err.message }, 502);
+  }
 }

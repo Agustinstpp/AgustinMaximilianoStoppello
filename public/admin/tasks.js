@@ -1,6 +1,6 @@
 // Tasks View (Google Tasks List + Kanban Board + Full GitHub Issues Filters)
 
-import { api, esc, toast, fmtDate } from './api.js';
+import { api, esc, toast, fmtDate, fmtDateTime } from './api.js';
 import { icon } from './icons.js';
 
 const COLUMNS = [
@@ -66,7 +66,7 @@ function getRepoShort(full) {
   return full.split('/').pop();
 }
 
-export async function renderTasksView(container, topbarRight) {
+export async function renderTasksView(container, topbarRight, openModal) {
   topbarRight.innerHTML = `
     <div class="os-toolbar-group" title="Cambiar vista">
       <button type="button" class="os-icon-action ${viewMode === 'list' ? 'is-active' : ''}" id="btn-view-list" title="Vista Lista (Google Tasks)">${icon('list', 15)}</button>
@@ -159,12 +159,12 @@ export async function renderTasksView(container, topbarRight) {
         <button type="button" class="gtask-check ${isDone ? 'checked' : ''}" data-toggle-done="${t.id}" data-next-done="${isDone ? '0' : '1'}" title="${isDone ? 'Reabrir tarea / issue' : 'Completar (y cerrar en GitHub)'}">
           ${isDone ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>' : ''}
         </button>
-        <div class="gtask-row-body">
+        <div class="gtask-row-body" data-open-detail="${t.id}" style="cursor:pointer;">
           <div class="gtask-row-title">${esc(t.task)}</div>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px;">
             ${
               t.github_repo
-                ? `<a href="${esc(t.github_issue_url || '#')}" target="_blank" rel="noopener" class="os-pill os-pill--purple" style="text-decoration:none;">${icon('github', 11)} ${esc(t.github_repo)} #${t.github_issue_number}</a>`
+                ? `<span class="os-pill os-pill--purple">${icon('github', 11)} ${esc(t.github_repo)} #${t.github_issue_number}</span>`
                 : `<span class="os-pill">${esc(t.category || 'Local')}</span>`
             }
             ${isInProg ? `<span class="os-pill os-pill--blue">En progreso</span>` : ''}
@@ -253,11 +253,11 @@ export async function renderTasksView(container, topbarRight) {
                               ${t.is_completed ? '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>' : ''}
                             </button>
                             <div style="flex:1;min-width:0;">
-                              <div style="font-weight:600;font-size:13px;${t.is_completed ? 'text-decoration:line-through;opacity:.55;' : ''}">${esc(t.task)}</div>
-                              <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:7px;">
+                              <div data-open-detail="${t.id}" style="cursor:pointer;font-weight:600;font-size:13px;${t.is_completed ? 'text-decoration:line-through;opacity:.55;' : ''}">${esc(t.task)}</div>
+                              <div data-open-detail="${t.id}" style="cursor:pointer;display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:7px;">
                                 ${
                                   t.github_repo
-                                    ? `<a href="${esc(t.github_issue_url || '#')}" target="_blank" rel="noopener" class="os-pill os-pill--purple" style="text-decoration:none;">${icon('github', 10)} ${esc(getRepoShort(t.github_repo))} #${t.github_issue_number}</a>`
+                                    ? `<span class="os-pill os-pill--purple">${icon('github', 10)} ${esc(getRepoShort(t.github_repo))} #${t.github_issue_number}</span>`
                                     : ''
                                 }
                                 <span class="os-pill ${t.priority === 'high' ? 'os-pill--danger' : t.priority === 'low' ? 'os-pill--accent' : ''}">${t.priority === 'high' ? 'Alta' : t.priority === 'low' ? 'Baja' : 'Media'}</span>
@@ -466,6 +466,13 @@ export async function renderTasksView(container, topbarRight) {
       };
     });
 
+    container.querySelectorAll('[data-open-detail]').forEach((el) => {
+      el.onclick = () => {
+        const todo = todosCache.find((x) => String(x.id) === String(el.dataset.openDetail));
+        if (todo && openModal) openTaskDetailModal(todo);
+      };
+    });
+
     container.querySelectorAll('[data-del-todo]').forEach((btn) => {
       btn.onclick = async () => {
         await api(`/api/todos/${btn.dataset.delTodo}`, { method: 'DELETE' });
@@ -473,6 +480,326 @@ export async function renderTasksView(container, topbarRight) {
         await fetchTodos();
       };
     });
+  }
+
+  function openTaskDetailModal(todo) {
+    if (!todo.github_repo) {
+      // Local task full detail & edit modal
+      openModal({
+        title: 'Detalle de tarea',
+        body: `
+          <div class="os-field">
+            <label>Título</label>
+            <input class="os-input" id="td-title" value="${esc(todo.task)}">
+          </div>
+          <div class="os-grid-3">
+            <div class="os-field">
+              <label>Estado</label>
+              <select class="os-select" id="td-status">
+                <option value="todo" ${!todo.is_completed && todo.status !== 'in_progress' ? 'selected' : ''}>Por hacer</option>
+                <option value="in_progress" ${!todo.is_completed && todo.status === 'in_progress' ? 'selected' : ''}>En progreso</option>
+                <option value="done" ${todo.is_completed ? 'selected' : ''}>Completada</option>
+              </select>
+            </div>
+            <div class="os-field">
+              <label>Prioridad</label>
+              <select class="os-select" id="td-prio">
+                <option value="high" ${todo.priority === 'high' ? 'selected' : ''}>Alta</option>
+                <option value="medium" ${(todo.priority || 'medium') === 'medium' ? 'selected' : ''}>Media</option>
+                <option value="low" ${todo.priority === 'low' ? 'selected' : ''}>Baja</option>
+              </select>
+            </div>
+            <div class="os-field">
+              <label>Fecha límite</label>
+              <input type="date" class="os-input" id="td-due" value="${esc((todo.due_date || '').slice(0, 10))}">
+            </div>
+          </div>
+          <div class="os-field">
+            <label>Notas / Avances</label>
+            <textarea class="os-textarea" id="td-notes" rows="6" placeholder="Detalles, avances o enlaces…">${esc(todo.notes || '')}</textarea>
+          </div>
+        `,
+        confirmText: 'Guardar cambios',
+        onConfirm: async () => {
+          const status = document.getElementById('td-status').value;
+          await api(`/api/todos/${todo.id}`, {
+            method: 'PUT',
+            body: {
+              task: document.getElementById('td-title').value.trim() || todo.task,
+              status,
+              is_completed: status === 'done',
+              priority: document.getElementById('td-prio').value,
+              due_date: document.getElementById('td-due').value || null,
+              notes: document.getElementById('td-notes').value,
+            },
+          });
+          toast('Tarea actualizada');
+          await fetchTodos();
+          return true;
+        },
+      });
+      return;
+    }
+
+    // GitHub Issue Full Studio Modal (Description, Edit, Labels, Timeline, Comments, Close/Reopen)
+    let isEditingIssue = false;
+
+    openModal({
+      title: `${todo.github_repo} #${todo.github_issue_number}`,
+      wide: true,
+      body: `<div id="gh-issue-modal-root" style="min-height:240px;color:var(--os-text-3);">Cargando detalles, avances y comentarios desde GitHub…</div>`,
+      confirmText: 'Cerrar',
+      onConfirm: async () => true,
+      onOpen: () => loadIssueModalContent(),
+    });
+
+    async function loadIssueModalContent() {
+      const root = document.getElementById('gh-issue-modal-root');
+      if (!root) return;
+      try {
+        const data = await api(
+          `/api/github/issue?repo=${encodeURIComponent(todo.github_repo)}&number=${encodeURIComponent(todo.github_issue_number)}`
+        );
+        const iss = data.issue;
+        const comments = data.comments || [];
+        const events = data.events || [];
+        const availLabels = data.availableLabels || [];
+        const currentLabelNames = new Set((iss.labels || []).map((l) => l.name));
+
+        const eventLabelMap = {
+          closed: 'cerró el issue',
+          reopened: 'reabrió el issue',
+          assigned: 'asignó el issue',
+          labeled: 'agregó una etiqueta',
+          referenced: 'referenció un commit',
+          merged: 'mergeó un cambio',
+        };
+
+        root.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--os-border);">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="os-pill ${iss.state === 'closed' ? 'os-pill--purple' : 'os-pill--accent'}">${iss.state === 'closed' ? 'Cerrado' : 'Abierto'}</span>
+              ${iss.author ? `<span style="font-size:12px;color:var(--os-text-3);">por <strong>${esc(iss.author.login)}</strong> · ${fmtDateTime(iss.created_at)}</span>` : ''}
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="os-btn os-btn-sm os-btn-pill" id="ghi-toggle-edit">${icon('penTool', 13)} ${isEditingIssue ? 'Cancelar edición' : 'Editar'}</button>
+              <button type="button" class="os-btn os-btn-sm os-btn-pill ${iss.state === 'closed' ? 'os-btn-accent' : ''}" id="ghi-toggle-state">
+                ${iss.state === 'closed' ? 'Reabrir Issue' : 'Cerrar Issue'}
+              </button>
+              <a href="${esc(iss.html_url)}" target="_blank" rel="noopener" class="os-btn os-btn-ghost os-btn-sm os-btn-pill">${icon('external', 13)} GitHub</a>
+            </div>
+          </div>
+
+          ${
+            isEditingIssue
+              ? `<div class="os-card" style="margin-bottom:16px;background:var(--os-bg);">
+                   <div class="os-field">
+                     <label>Título del Issue</label>
+                     <input class="os-input" id="ghi-edit-title" value="${esc(iss.title)}">
+                   </div>
+                   <div class="os-field">
+                     <label>Descripción (Markdown)</label>
+                     <textarea class="os-textarea" id="ghi-edit-body" rows="6">${esc(iss.body || '')}</textarea>
+                   </div>
+                   <div style="display:flex;justify-content:flex-end;gap:8px;">
+                     <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="ghi-save-edit">Guardar en GitHub</button>
+                   </div>
+                 </div>`
+              : `<h2 style="margin:0 0 10px;font-size:18px;font-weight:700;color:var(--os-text);">${esc(iss.title)}</h2>
+                 <div class="os-card" style="background:var(--os-bg);margin-bottom:14px;white-space:pre-wrap;font-size:13.5px;line-height:1.6;color:var(--os-text-2);">
+                   ${iss.body ? esc(iss.body) : '<span style="color:var(--os-text-3);">Sin descripción. Tocá Editar para agregar detalles.</span>'}
+                 </div>`
+          }
+
+          <div class="os-grid-2" style="margin-bottom:14px;">
+            <div class="os-card" style="background:var(--os-bg);padding:12px;">
+              <div style="font-size:11.5px;font-weight:600;color:var(--os-text-3);text-transform:uppercase;margin-bottom:8px;">Labels del Issue (clic para activar/quitar)</div>
+              <div class="os-chip-row">
+                ${
+                  availLabels.length
+                    ? availLabels
+                        .map(
+                          (lb) =>
+                            `<button type="button" class="os-chip ${currentLabelNames.has(lb.name) ? 'active' : ''}" data-ghi-label="${esc(lb.name)}">${esc(lb.name)}</button>`
+                        )
+                        .join('')
+                    : `<span style="font-size:12px;color:var(--os-text-3);">Sin labels en este repo</span>`
+                }
+              </div>
+            </div>
+
+            <div class="os-card" style="background:var(--os-bg);padding:12px;">
+              <div style="font-size:11.5px;font-weight:600;color:var(--os-text-3);text-transform:uppercase;margin-bottom:8px;">Planificación local (Calendario &amp; Prioridad)</div>
+              <div style="display:flex;gap:8px;align-items:center;">
+                <input type="date" class="os-input" id="ghi-due" value="${esc((todo.due_date || '').slice(0, 10))}" style="padding:6px 8px;font-size:12.5px;">
+                <select class="os-select" id="ghi-prio" style="padding:6px 8px;font-size:12.5px;">
+                  <option value="high" ${todo.priority === 'high' ? 'selected' : ''}>Alta</option>
+                  <option value="medium" ${(todo.priority || 'medium') === 'medium' ? 'selected' : ''}>Media</option>
+                  <option value="low" ${todo.priority === 'low' ? 'selected' : ''}>Baja</option>
+                </select>
+                <button type="button" class="os-btn os-btn-sm" id="ghi-save-local">OK</button>
+              </div>
+            </div>
+          </div>
+
+          ${
+            events.length
+              ? `<div style="margin-bottom:14px;">
+                   <div style="font-size:11.5px;font-weight:600;color:var(--os-text-3);text-transform:uppercase;margin-bottom:6px;">Actividad y avances (${events.length})</div>
+                   <div style="display:flex;flex-direction:column;gap:4px;max-height:130px;overflow-y:auto;padding:8px 10px;background:var(--os-bg);border:1px solid var(--os-border);border-radius:8px;font-size:12px;color:var(--os-text-2);">
+                     ${events
+                       .map(
+                         (ev) => `
+                         <div>
+                           <strong>${esc(ev.actor || 'Sistema')}</strong> ${eventLabelMap[ev.event] || esc(ev.event)}
+                           ${ev.commit_id ? `<code style="color:var(--os-accent);">${esc(ev.commit_id)}</code>` : ''}
+                           ${ev.label ? `<span class="os-pill">${esc(ev.label)}</span>` : ''}
+                           <span style="color:var(--os-text-3);margin-left:6px;">${fmtDateTime(ev.created_at)}</span>
+                         </div>`
+                       )
+                       .join('')}
+                   </div>
+                 </div>`
+              : ''
+          }
+
+          <div style="margin-bottom:14px;">
+            <div style="font-size:12px;font-weight:700;color:var(--os-text);margin-bottom:8px;">Comentarios (${comments.length})</div>
+            <div style="display:flex;flex-direction:column;gap:8px;max-height:260px;overflow-y:auto;margin-bottom:12px;">
+              ${
+                comments.length
+                  ? comments
+                      .map(
+                        (c) => `
+                      <div class="os-card" style="background:var(--os-bg);padding:12px 14px;">
+                        <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
+                          ${c.author?.avatar ? `<img src="${esc(c.author.avatar)}" style="width:20px;height:20px;border-radius:99px;">` : ''}
+                          <strong style="font-size:12.5px;color:var(--os-text);">${esc(c.author?.login || 'Usuario')}</strong>
+                          <span style="font-size:11.5px;color:var(--os-text-3);">${fmtDateTime(c.created_at)}</span>
+                        </div>
+                        <div style="white-space:pre-wrap;font-size:13px;line-height:1.55;color:var(--os-text-2);">${esc(c.body)}</div>
+                      </div>`
+                      )
+                      .join('')
+                  : `<p style="color:var(--os-text-3);font-size:12.5px;margin:0;">Todavía no hay comentarios en este issue.</p>`
+              }
+            </div>
+
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <textarea class="os-textarea" id="ghi-new-comment" rows="3" placeholder="Escribí un avance o comentario para publicar en GitHub…"></textarea>
+              <div style="display:flex;justify-content:flex-end;">
+                <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="ghi-post-comment">${icon('send', 13)} Publicar comentario</button>
+              </div>
+            </div>
+          </div>
+        `;
+
+        // Bind modal interactions
+        document.getElementById('ghi-toggle-edit').onclick = () => {
+          isEditingIssue = !isEditingIssue;
+          loadIssueModalContent();
+        };
+
+        document.getElementById('ghi-save-edit')?.addEventListener('click', async () => {
+          const btn = document.getElementById('ghi-save-edit');
+          btn.disabled = true;
+          try {
+            await api('/api/github/issue', {
+              method: 'PATCH',
+              body: {
+                repo: todo.github_repo,
+                number: todo.github_issue_number,
+                todo_id: todo.id,
+                title: document.getElementById('ghi-edit-title').value,
+                description: document.getElementById('ghi-edit-body').value,
+              },
+            });
+            isEditingIssue = false;
+            toast('Issue actualizado en GitHub');
+            await fetchTodos();
+            await loadIssueModalContent();
+          } catch (err) {
+            toast(err.message, 'err');
+            btn.disabled = false;
+          }
+        });
+
+        document.getElementById('ghi-toggle-state').onclick = async () => {
+          const nextState = iss.state === 'closed' ? 'open' : 'closed';
+          try {
+            await api('/api/github/issue', {
+              method: 'PATCH',
+              body: {
+                repo: todo.github_repo,
+                number: todo.github_issue_number,
+                todo_id: todo.id,
+                state: nextState,
+              },
+            });
+            toast(nextState === 'closed' ? 'Issue cerrado en GitHub' : 'Issue reabierto en GitHub');
+            await fetchTodos();
+            await loadIssueModalContent();
+          } catch (err) {
+            toast(err.message, 'err');
+          }
+        };
+
+        root.querySelectorAll('[data-ghi-label]').forEach((btn) => {
+          btn.onclick = async () => {
+            const lb = btn.dataset.ghiLabel;
+            if (currentLabelNames.has(lb)) currentLabelNames.delete(lb);
+            else currentLabelNames.add(lb);
+            try {
+              await api('/api/github/issue', {
+                method: 'PATCH',
+                body: {
+                  repo: todo.github_repo,
+                  number: todo.github_issue_number,
+                  todo_id: todo.id,
+                  labels: Array.from(currentLabelNames),
+                },
+              });
+              toast('Labels actualizados');
+              await fetchTodos();
+              await loadIssueModalContent();
+            } catch (err) {
+              toast(err.message, 'err');
+            }
+          };
+        });
+
+        document.getElementById('ghi-save-local').onclick = async () => {
+          const due_date = document.getElementById('ghi-due').value || null;
+          const priority = document.getElementById('ghi-prio').value;
+          await api(`/api/todos/${todo.id}`, { method: 'PUT', body: { due_date, priority } });
+          todo.due_date = due_date;
+          todo.priority = priority;
+          toast('Planificación guardada');
+          await fetchTodos();
+        };
+
+        document.getElementById('ghi-post-comment').onclick = async () => {
+          const ta = document.getElementById('ghi-new-comment');
+          const text = ta.value.trim();
+          if (!text) return toast('Escribí un comentario primero', 'err');
+          const btn = document.getElementById('ghi-post-comment');
+          btn.disabled = true;
+          try {
+            await api('/api/github/issue/comment', {
+              method: 'POST',
+              body: { repo: todo.github_repo, number: todo.github_issue_number, text },
+            });
+            toast('Comentario publicado en GitHub');
+            await loadIssueModalContent();
+          } catch (err) {
+            toast(err.message, 'err');
+            btn.disabled = false;
+          }
+        };
+      } catch (err) {
+        root.innerHTML = `<div style="color:#ff8a8a;">Error cargando el issue: ${esc(err.message)}</div>`;
+      }
+    }
   }
 
   // Bind topbar buttons

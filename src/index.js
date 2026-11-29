@@ -34,6 +34,9 @@ import {
   syncGithubIssues,
   createGithubIssue,
   updateGithubIssueState,
+  getGithubIssueDetail,
+  addGithubIssueComment,
+  editGithubIssue,
 } from './github.js';
 
 const APP_VERSION = '3.1.0';
@@ -1007,6 +1010,14 @@ async function handleApi(request, url, env) {
     }
     if (route === 'github/sync') {
       return method === 'POST' ? syncGithubIssues(request, env) : methodNotAllowed();
+    }
+    if (route === 'github/issue') {
+      if (method === 'GET') return getGithubIssueDetail(url, env);
+      if (method === 'PATCH' || method === 'PUT') return editGithubIssue(request, env);
+      return methodNotAllowed();
+    }
+    if (route === 'github/issue/comment') {
+      return method === 'POST' ? addGithubIssueComment(request, env) : methodNotAllowed();
     }
 
     if (route === 'workspace/pages') {
