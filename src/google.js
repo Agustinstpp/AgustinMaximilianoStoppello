@@ -1,6 +1,7 @@
 // Multi-account Google OAuth 2.0 + Gmail API + Google Calendar API for Cloudflare Workers
 
 import { signToken, verifyToken } from './auth.js';
+import { handleOAuthIdentityCallback } from './blog-auth.js';
 
 const GOOGLE_SCOPES = [
   'openid',
@@ -132,6 +133,11 @@ export async function handleGoogleCallback(url, env) {
   const userInfo = await userRes.json();
   if (!userInfo.email) {
     return Response.redirect(`${url.origin}/admin.html?google_error=no_email#mail`, 302);
+  }
+
+  // Delegate Admin Login & Blog Reader Login to blog-auth.js
+  if (stateData.purpose === 'admin_login' || stateData.purpose === 'blog_login') {
+    return handleOAuthIdentityCallback(url, env, stateData, userInfo);
   }
 
   const expiresAt = Date.now() + (Number(tokenData.expires_in) || 3600) * 1000;

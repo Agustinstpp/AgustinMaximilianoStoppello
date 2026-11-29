@@ -455,8 +455,13 @@ export async function renderAnalyticsView(container, topbarRight) {
 
   async function load() {
     container.innerHTML = `<p style="color:var(--os-text-3);">Cargando estadísticas…</p>`;
-    const d = await api(`/api/analytics?days=${days}`);
+    const [d, community] = await Promise.all([
+      api(`/api/analytics?days=${days}`),
+      api('/api/admin/community-stats').catch(() => ({ users: [], totals: {} })),
+    ]);
     const s = d.summary || {};
+    const communityUsers = community.users || [];
+    const communityTotals = community.totals || {};
     const daily = d.daily || [];
     const devices = d.devices || [];
     const referrers = d.referrers || [];
@@ -624,6 +629,63 @@ export async function renderAnalyticsView(container, topbarRight) {
                 <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${Math.round((r.clicks / maxClick) * 100)}%;background:var(--os-blue);"></div></div>
               </div>`).join('') : '<p style="color:var(--os-text-3);font-size:13px;">Sin datos.</p>'}
           </div>
+        </div>
+
+        <!-- Blog Community Accounts & Engagement -->
+        <div class="os-card" style="margin-bottom:16px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+            <div>
+              <h3 style="margin:0;font-size:15px;">Comunidad &amp; Cuentas del Blog</h3>
+              <span style="font-size:12px;color:var(--os-text-3);">Usuarios registrados con Google · ingresos, tiempo estimado en página y actividad</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <span class="os-pill os-pill--accent">${communityTotals.totalUsers || 0} cuentas</span>
+              <span class="os-pill os-pill--blue">${communityTotals.totalLogins || 0} ingresos</span>
+              <span class="os-pill">${communityTotals.totalComments || 0} comentarios</span>
+              <span class="os-pill">${fmtDur(communityTotals.totalTimeSec || 0)} total</span>
+            </div>
+          </div>
+          ${
+            communityUsers.length
+              ? `<div class="dash-table-wrap">
+                   <table class="dash-table">
+                     <thead>
+                       <tr>
+                         <th>Nombre completo</th>
+                         <th>Tag / Alias</th>
+                         <th>Correo</th>
+                         <th>Ingresos</th>
+                         <th>Tiempo estimado</th>
+                         <th>Comentarios</th>
+                         <th>Última visita</th>
+                       </tr>
+                     </thead>
+                     <tbody>
+                       ${communityUsers
+                         .map(
+                           (u) => `
+                         <tr>
+                           <td>
+                             <div style="display:flex;align-items:center;gap:8px;">
+                               ${u.picture ? `<img src="${esc(u.picture)}" style="width:24px;height:24px;border-radius:99px;object-fit:cover;">` : ''}
+                               <strong style="color:var(--os-text);">${esc(u.full_name)}</strong>
+                               ${u.is_admin ? `<span class="os-pill os-pill--accent" style="font-size:10px;">Admin</span>` : ''}
+                             </div>
+                           </td>
+                           <td><span class="os-pill os-pill--purple">${esc(u.alias_tag || 'Sin alias')}</span></td>
+                           <td style="font-family:var(--font-mono);font-size:11.5px;">${esc(u.email)}</td>
+                           <td><strong>${u.login_count}</strong></td>
+                           <td><strong>${fmtDur(u.total_time_sec)}</strong></td>
+                           <td>${u.comments_count}</td>
+                           <td style="white-space:nowrap;color:var(--os-text-3);">${fmtDateTime(u.last_seen_at)}</td>
+                         </tr>`
+                         )
+                         .join('')}
+                     </tbody>
+                   </table>
+                 </div>`
+              : `<p style="color:var(--os-text-3);font-size:13px;margin:0;">Todavía no hay lectores registrados en el blog.</p>`
+          }
         </div>
 
         <!-- Recent Activity Feed -->

@@ -863,6 +863,29 @@ async function unlockWorkspace() {
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
+  // Show OAuth admin rejection error if redirected back with ?auth_error=...
+  const initParams = new URLSearchParams(window.location.search);
+  if (initParams.get('auth_error')) {
+    const errEl = document.getElementById('os-login-err');
+    if (errEl) errEl.textContent = initParams.get('auth_error');
+    window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+  }
+
+  // Bind Admin Google Login button (restricted to agustinst.code@gmail.com)
+  document.getElementById('btn-admin-google-login')?.addEventListener('click', () => {
+    const btn = document.getElementById('btn-admin-google-login');
+    const errEl = document.getElementById('os-login-err');
+    if (errEl) errEl.textContent = '';
+    withLoading(btn, async () => {
+      try {
+        const { url } = await api('/api/admin/google-login-url');
+        window.location.href = url;
+      } catch (err) {
+        if (errEl) errEl.textContent = err.message || 'No se pudo iniciar con Google.';
+      }
+    }, 'Conectando con Google…');
+  });
+
   // Bind login form
   document.getElementById('os-login-form').onsubmit = (e) => {
     e.preventDefault();

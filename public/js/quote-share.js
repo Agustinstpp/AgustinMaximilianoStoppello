@@ -512,5 +512,14 @@
     }
   }
 
+  function openQuoteShareCard(quoteText, meta) {
+    ensureUI();
+    currentQuote = String(quoteText || meta?.title || '').trim().slice(0, 1200);
+    currentMeta = meta || (activeGetMeta ? activeGetMeta() : null);
+    if (!currentQuote || !currentMeta) return;
+    openModal();
+  }
+
   global.initQuoteShare = initQuoteShare;
+  global.openQuoteShareCard = openQuoteShareCard;
 })(window);

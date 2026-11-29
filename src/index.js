@@ -39,7 +39,22 @@ import {
   editGithubIssue,
 } from './github.js';
 
-const APP_VERSION = '3.1.0';
+import {
+  handleAdminGoogleLoginUrl,
+  handleBlogGoogleLoginUrl,
+  handleBlogMe,
+  handleBlogLogout,
+  handleBlogProfileUpdate,
+  handleBlogHeartbeat,
+  handleGetPostSocial,
+  handleTogglePostLike,
+  handleCreateBlogComment,
+  handleToggleCommentLike,
+  handleDeleteBlogComment,
+  handleAdminCommunityStats,
+} from './blog-auth.js';
+
+const APP_VERSION = '3.2.0';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -982,11 +997,52 @@ async function handleApi(request, url, env) {
   if (route === 'admin/login') {
     return method === 'POST' ? handleAdminLogin(request, url, env) : methodNotAllowed();
   }
+  if (route === 'admin/google-login-url') {
+    return method === 'GET' ? handleAdminGoogleLoginUrl(url, env) : methodNotAllowed();
+  }
   if (route === 'admin/logout') {
     return method === 'POST' ? handleAdminLogout(url) : methodNotAllowed();
   }
   if (route === 'admin/session') {
     return method === 'GET' ? handleAdminSession(request, env) : methodNotAllowed();
+  }
+  if (route === 'admin/community-stats') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    return method === 'GET' ? handleAdminCommunityStats(env) : methodNotAllowed();
+  }
+
+  // ─── Blog Reader Auth, Comments & Likes Routes ────────────────────────────
+  if (route === 'blog/auth-url') {
+    return method === 'GET' ? handleBlogGoogleLoginUrl(url, env) : methodNotAllowed();
+  }
+  if (route === 'blog/me') {
+    return method === 'GET' ? handleBlogMe(request, env) : methodNotAllowed();
+  }
+  if (route === 'blog/logout') {
+    return method === 'POST' ? handleBlogLogout(url) : methodNotAllowed();
+  }
+  if (route === 'blog/profile') {
+    return method === 'POST' || method === 'PUT' ? handleBlogProfileUpdate(request, env) : methodNotAllowed();
+  }
+  if (route === 'blog/heartbeat') {
+    return method === 'POST' ? handleBlogHeartbeat(request, env) : methodNotAllowed();
+  }
+  if (route === 'blog/post-social') {
+    return method === 'GET' ? handleGetPostSocial(url, request, env) : methodNotAllowed();
+  }
+  if (route === 'blog/post-like') {
+    return method === 'POST' ? handleTogglePostLike(request, env) : methodNotAllowed();
+  }
+  if (route === 'blog/comments') {
+    return method === 'POST' ? handleCreateBlogComment(request, env) : methodNotAllowed();
+  }
+  if (route.startsWith('blog/comments/')) {
+    const cid = route.slice('blog/comments/'.length);
+    return method === 'DELETE' ? handleDeleteBlogComment(cid, request, env) : methodNotAllowed();
+  }
+  if (route === 'blog/comment-like') {
+    return method === 'POST' ? handleToggleCommentLike(request, env) : methodNotAllowed();
   }
 
   // Google OAuth callback (verified by HMAC state)

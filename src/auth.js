@@ -118,6 +118,14 @@ function buildCookieHeader(value, url, maxAgeSec) {
   return parts.join('; ');
 }
 
+export async function createAdminCookieHeader(url, env) {
+  const token = await signToken(
+    { role: 'admin', iat: Date.now(), exp: Date.now() + SESSION_TTL_MS },
+    env
+  );
+  return buildCookieHeader(token, url, Math.floor(SESSION_TTL_MS / 1000));
+}
+
 export async function handleAdminLogin(request, url, env) {
   let body = {};
   try {
@@ -136,10 +144,7 @@ export async function handleAdminLogin(request, url, env) {
     });
   }
 
-  const token = await signToken(
-    { role: 'admin', iat: Date.now(), exp: Date.now() + SESSION_TTL_MS },
-    env
-  );
+  const cookieHeader = await createAdminCookieHeader(url, env);
 
   return new Response(
     JSON.stringify({ ok: true, authenticated: true }),
@@ -147,7 +152,7 @@ export async function handleAdminLogin(request, url, env) {
       status: 200,
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
-        'Set-Cookie': buildCookieHeader(token, url, Math.floor(SESSION_TTL_MS / 1000)),
+        'Set-Cookie': cookieHeader,
       },
     }
   );

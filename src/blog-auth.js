@@ -1,0 +1,492 @@
+// Blog Google-only Auth, Admin Google Auth (restricted to agustinst.code@gmail.com),
+// Comments, Likes & Community Analytics
+
+import { signToken, verifyToken, isAdminAuthenticated, createAdminCookieHeader } from './auth.js';
+
+const BLOG_SESSION_COOKIE = 'blog_user_session';
+const BLOG_SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
+const BASIC_GOOGLE_SCOPES = 'openid email profile';
+const DEFAULT_ADMIN_EMAIL = 'agustinst.code@gmail.com';
+
+function json(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...extraHeaders,
+    },
+  });
+}
+
+async function readJson(request) {
+  try {
+    const text = await request.text();
+    return text ? JSON.parse(text) : {};
+  } catch {
+    return {};
+  }
+}
+
+function getAdminEmail(env) {
+  return String(env.ADMIN_EMAIL || DEFAULT_ADMIN_EMAIL).trim().toLowerCase();
+}
+
+function getRedirectUri(url, env) {
+  if (env.GOOGLE_REDIRECT_URI) return env.GOOGLE_REDIRECT_URI;
+  return `${url.origin}/api/google/callback`;
+}
+
+function parseCookies(request) {
+  const header = request.headers.get('Cookie') || '';
+  const map = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) map[k] = decodeURIComponent(v);
+  }
+  return map;
+}
+
+function buildBlogCookieHeader(value, url, maxAgeSec) {
+  const isHttps = url.protocol === 'https:';
+  const parts = [
+    `${BLOG_SESSION_COOKIE}=${encodeURIComponent(value)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isHttps) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function cleanAlias(raw) {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/^@+/, '')
+    .replace(/[^a-zA-Z0-9._-]/g, '')
+    .slice(0, 28);
+  return cleaned ? `@${cleaned}` : '';
+}
+
+// ─── Google OAuth URL Generators (Admin & Blog) ───────────────────────────────
+
+export async function handleAdminGoogleLoginUrl(url, env) {
+  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
+    return json({ error: 'Google OAuth no está configurado.' }, 400);
+  }
+  const state = await signToken(
+    { purpose: 'admin_login', nonce: crypto.randomUUID(), exp: Date.now() + 1000 * 60 * 15 },
+    env
+  );
+  const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+  authUrl.searchParams.set('client_id', env.GOOGLE_CLIENT_ID);
+  authUrl.searchParams.set('redirect_uri', getRedirectUri(url, env));
+  authUrl.searchParams.set('response_type', 'code');
+  authUrl.searchParams.set('scope', BASIC_GOOGLE_SCOPES);
+  authUrl.searchParams.set('prompt', 'select_account');
+  authUrl.searchParams.set('state', state);
+  return json({ url: authUrl.toString() });
+}
+
+export async function handleBlogGoogleLoginUrl(url, env) {
+  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
+    return json({ error: 'Inicio de sesión con Google no disponible.' }, 400);
+  }
+  const rawReturn = url.searchParams.get('return_to') || '/blog.html';
+  const returnTo = rawReturn.startsWith('/') && !rawReturn.startsWith('//') ? rawReturn : '/blog.html';
+
+  const state = await signToken(
+    { purpose: 'blog_login', return_to: returnTo, nonce: crypto.randomUUID(), exp: Date.now() + 1000 * 60 * 15 },
+    env
+  );
+  const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+  authUrl.searchParams.set('client_id', env.GOOGLE_CLIENT_ID);
+  authUrl.searchParams.set('redirect_uri', getRedirectUri(url, env));
+  authUrl.searchParams.set('response_type', 'code');
+  authUrl.searchParams.set('scope', BASIC_GOOGLE_SCOPES);
+  authUrl.searchParams.set('prompt', 'select_account');
+  authUrl.searchParams.set('state', state);
+  return json({ url: authUrl.toString() });
+}
+
+async function upsertBlogUser(env, userInfo, isAdminEmail) {
+  const email = String(userInfo.email || '').trim().toLowerCase();
+  const fullName = String(userInfo.name || email.split('@')[0] || 'Usuario').trim().slice(0, 80);
+  const picture = userInfo.picture || null;
+
+  const existing = await env.DB.prepare('SELECT * FROM blog_users WHERE email = ?').bind(email).first();
+  if (existing) {
+    const row = await env.DB.prepare(
+      `UPDATE blog_users
+       SET picture = COALESCE(?, picture),
+           is_admin = ?,
+           login_count = login_count + 1,
+           last_seen_at = datetime('now')
+       WHERE id = ?
+       RETURNING *`
+    )
+      .bind(picture, isAdminEmail ? 1 : existing.is_admin, existing.id)
+      .first();
+    return row;
+  }
+
+  const id = crypto.randomUUID();
+  const defaultAlias = isAdminEmail ? '@agustinst.code' : null;
+  const row = await env.DB.prepare(
+    `INSERT INTO blog_users (id, email, full_name, alias_tag, picture, is_admin, login_count)
+     VALUES (?, ?, ?, ?, ?, ?, 1)
+     RETURNING *`
+  )
+    .bind(id, email, fullName, defaultAlias, picture, isAdminEmail ? 1 : 0)
+    .first();
+  return row;
+}
+
+export async function handleOAuthIdentityCallback(url, env, stateData, userInfo) {
+  const email = String(userInfo.email || '').trim().toLowerCase();
+  const adminEmail = getAdminEmail(env);
+  const isAdminEmail = email === adminEmail;
+
+  if (stateData.purpose === 'admin_login') {
+    if (!isAdminEmail) {
+      return Response.redirect(
+        `${url.origin}/admin.html?auth_error=${encodeURIComponent(`Acceso exclusivo para ${adminEmail}. Tu cuenta (${email}) no tiene permisos de administrador.`)}`,
+        302
+      );
+    }
+
+    const userRow = await upsertBlogUser(env, userInfo, true);
+    const adminCookie = await createAdminCookieHeader(url, env);
+    const blogToken = await signToken(
+      { uid: userRow.id, email: userRow.email, is_admin: true, exp: Date.now() + BLOG_SESSION_TTL_MS },
+      env
+    );
+    const blogCookie = buildBlogCookieHeader(blogToken, url, Math.floor(BLOG_SESSION_TTL_MS / 1000));
+
+    const headers = new Headers();
+    headers.set('Location', `${url.origin}/admin.html`);
+    headers.append('Set-Cookie', adminCookie);
+    headers.append('Set-Cookie', blogCookie);
+    return new Response(null, { status: 302, headers });
+  }
+
+  // purpose === 'blog_login'
+  const userRow = await upsertBlogUser(env, userInfo, isAdminEmail);
+  const blogToken = await signToken(
+    { uid: userRow.id, email: userRow.email, is_admin: isAdminEmail, exp: Date.now() + BLOG_SESSION_TTL_MS },
+    env
+  );
+  const blogCookie = buildBlogCookieHeader(blogToken, url, Math.floor(BLOG_SESSION_TTL_MS / 1000));
+  const target = stateData.return_to || '/blog.html';
+
+  const headers = new Headers();
+  headers.set('Location', `${url.origin}${target}`);
+  headers.append('Set-Cookie', blogCookie);
+  return new Response(null, { status: 302, headers });
+}
+
+// ─── Session Resolution ───────────────────────────────────────────────────────
+
+async function ensureAdminBlogProfile(env) {
+  const adminEmail = getAdminEmail(env);
+  let row = await env.DB.prepare('SELECT * FROM blog_users WHERE email = ?').bind(adminEmail).first();
+  if (!row) {
+    const id = crypto.randomUUID();
+    row = await env.DB.prepare(
+      `INSERT INTO blog_users (id, email, full_name, alias_tag, is_admin, login_count)
+       VALUES (?, ?, 'Agustín Stoppello', '@agustinst.code', 1, 1)
+       RETURNING *`
+    )
+      .bind(id, adminEmail)
+      .first();
+  }
+  return row;
+}
+
+export async function getCurrentBlogUser(request, env) {
+  const cookies = parseCookies(request);
+  const token = cookies[BLOG_SESSION_COOKIE];
+  if (token) {
+    const payload = await verifyToken(token, env);
+    if (payload?.uid) {
+      const row = await env.DB.prepare('SELECT * FROM blog_users WHERE id = ?').bind(payload.uid).first();
+      if (row) return row;
+    }
+  }
+  // If authenticated in Admin OS, seamlessly allow commenting/liking as Admin
+  if (await isAdminAuthenticated(request, env)) {
+    return ensureAdminBlogProfile(env);
+  }
+  return null;
+}
+
+function serializeUser(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    email: row.email,
+    full_name: row.full_name,
+    alias_tag: row.alias_tag || '',
+    picture: row.picture || null,
+    is_admin: Boolean(row.is_admin),
+    needs_profile: !row.alias_tag || !row.full_name || row.full_name.trim().length < 2,
+  };
+}
+
+// ─── Blog User Endpoints ──────────────────────────────────────────────────────
+
+export async function handleBlogMe(request, env) {
+  const user = await getCurrentBlogUser(request, env);
+  return json({ user: serializeUser(user) });
+}
+
+export async function handleBlogLogout(url) {
+  return json(
+    { ok: true },
+    200,
+    { 'Set-Cookie': buildBlogCookieHeader('', url, 0) }
+  );
+}
+
+export async function handleBlogProfileUpdate(request, env) {
+  const user = await getCurrentBlogUser(request, env);
+  if (!user) return json({ error: 'Iniciá sesión con Google primero.' }, 401);
+
+  const body = await readJson(request);
+  const fullName = String(body.full_name || '').trim().slice(0, 80);
+  const aliasTag = cleanAlias(body.alias_tag);
+
+  if (fullName.length < 2) {
+    return json({ error: 'Ingresá tu nombre y apellido.' }, 400);
+  }
+  if (!aliasTag || aliasTag.length < 3) {
+    return json({ error: 'Ingresá un tag de alias válido (ej: @tunombre).' }, 400);
+  }
+
+  const updated = await env.DB.prepare(
+    `UPDATE blog_users
+     SET full_name = ?, alias_tag = ?, last_seen_at = datetime('now')
+     WHERE id = ?
+     RETURNING *`
+  )
+    .bind(fullName, aliasTag, user.id)
+    .first();
+
+  return json({ ok: true, user: serializeUser(updated) });
+}
+
+export async function handleBlogHeartbeat(request, env) {
+  const user = await getCurrentBlogUser(request, env);
+  if (!user) return json({ ok: true, tracked: false });
+
+  const body = await readJson(request);
+  const sec = Math.max(1, Math.min(120, parseInt(body.seconds, 10) || 15));
+
+  await env.DB.prepare(
+    `UPDATE blog_users
+     SET total_time_sec = total_time_sec + ?, last_seen_at = datetime('now')
+     WHERE id = ?`
+  )
+    .bind(sec, user.id)
+    .run();
+
+  return json({ ok: true, tracked: true });
+}
+
+// ─── Blog Comments & Likes ────────────────────────────────────────────────────
+
+export async function handleGetPostSocial(url, request, env) {
+  const postId = parseInt(url.searchParams.get('post_id'), 10);
+  if (!postId) return json({ error: 'post_id requerido' }, 400);
+
+  const user = await getCurrentBlogUser(request, env);
+  const uid = user ? user.id : '';
+
+  const [postLikesRow, myPostLikeRow, commentsRes] = await Promise.all([
+    env.DB.prepare('SELECT COUNT(*) AS cnt FROM blog_post_likes WHERE post_id = ?').bind(postId).first(),
+    uid
+      ? env.DB.prepare('SELECT 1 AS ok FROM blog_post_likes WHERE post_id = ? AND user_id = ?')
+          .bind(postId, uid)
+          .first()
+      : Promise.resolve(null),
+    env.DB.prepare(
+      `SELECT c.id, c.post_id, c.user_id, c.parent_id, c.kind, c.content, c.created_at,
+              u.full_name, u.alias_tag, u.picture, u.is_admin,
+              (SELECT COUNT(*) FROM blog_comment_likes cl WHERE cl.comment_id = c.id) AS likes_count,
+              (SELECT COUNT(*) FROM blog_comment_likes cl WHERE cl.comment_id = c.id AND cl.user_id = ?) AS liked_by_me
+       FROM blog_comments c
+       JOIN blog_users u ON u.id = c.user_id
+       WHERE c.post_id = ?
+       ORDER BY c.created_at ASC, c.id ASC`
+    )
+      .bind(uid, postId)
+      .all(),
+  ]);
+
+  const comments = (commentsRes.results || []).map((c) => ({
+    id: c.id,
+    post_id: c.post_id,
+    parent_id: c.parent_id || null,
+    kind: c.kind || 'general',
+    content: c.content,
+    created_at: c.created_at,
+    likes_count: Number(c.likes_count || 0),
+    liked_by_me: Boolean(c.liked_by_me),
+    can_delete: Boolean(user && (user.is_admin || user.id === c.user_id)),
+    author: {
+      full_name: c.full_name,
+      alias_tag: c.alias_tag || '@lector',
+      picture: c.picture || null,
+      is_admin: Boolean(c.is_admin),
+    },
+  }));
+
+  return json({
+    likesCount: Number(postLikesRow?.cnt || 0),
+    likedByMe: Boolean(myPostLikeRow),
+    comments,
+  });
+}
+
+export async function handleTogglePostLike(request, env) {
+  const user = await getCurrentBlogUser(request, env);
+  if (!user) return json({ error: 'Iniciá sesión con Google para dar Me gusta.' }, 401);
+
+  const body = await readJson(request);
+  const postId = parseInt(body.post_id, 10);
+  if (!postId) return json({ error: 'post_id requerido' }, 400);
+
+  const existing = await env.DB.prepare('SELECT 1 FROM blog_post_likes WHERE post_id = ? AND user_id = ?')
+    .bind(postId, user.id)
+    .first();
+
+  let liked = false;
+  if (existing) {
+    await env.DB.prepare('DELETE FROM blog_post_likes WHERE post_id = ? AND user_id = ?')
+      .bind(postId, user.id)
+      .run();
+    liked = false;
+  } else {
+    await env.DB.prepare('INSERT INTO blog_post_likes (post_id, user_id) VALUES (?, ?)')
+      .bind(postId, user.id)
+      .run();
+    liked = true;
+  }
+
+  const row = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM blog_post_likes WHERE post_id = ?')
+    .bind(postId)
+    .first();
+
+  return json({ ok: true, liked, likesCount: Number(row?.cnt || 0) });
+}
+
+export async function handleCreateBlogComment(request, env) {
+  const user = await getCurrentBlogUser(request, env);
+  if (!user) return json({ error: 'Iniciá sesión con Google para comentar.' }, 401);
+  if (!user.alias_tag && !user.is_admin) {
+    return json({ error: 'Completá tu nombre y tag de alias antes de comentar.', needs_profile: true }, 400);
+  }
+
+  const body = await readJson(request);
+  const postId = parseInt(body.post_id, 10);
+  const parentId = body.parent_id ? parseInt(body.parent_id, 10) : null;
+  const kind = ['duda', 'consulta', 'feedback', 'general'].includes(body.kind) ? body.kind : 'general';
+  const content = String(body.content || '').trim().slice(0, 2000);
+
+  if (!postId || !content) {
+    return json({ error: 'Escribí un comentario antes de publicar.' }, 400);
+  }
+
+  const inserted = await env.DB.prepare(
+    `INSERT INTO blog_comments (post_id, user_id, parent_id, kind, content)
+     VALUES (?, ?, ?, ?, ?)
+     RETURNING *`
+  )
+    .bind(postId, user.id, parentId, kind, content)
+    .first();
+
+  await env.DB.prepare(`UPDATE blog_users SET last_seen_at = datetime('now') WHERE id = ?`).bind(user.id).run();
+
+  return json({ ok: true, comment: inserted }, 201);
+}
+
+export async function handleToggleCommentLike(request, env) {
+  const user = await getCurrentBlogUser(request, env);
+  if (!user) return json({ error: 'Iniciá sesión con Google para dar Me gusta.' }, 401);
+
+  const body = await readJson(request);
+  const commentId = parseInt(body.comment_id, 10);
+  if (!commentId) return json({ error: 'comment_id requerido' }, 400);
+
+  const existing = await env.DB.prepare('SELECT 1 FROM blog_comment_likes WHERE comment_id = ? AND user_id = ?')
+    .bind(commentId, user.id)
+    .first();
+
+  let liked = false;
+  if (existing) {
+    await env.DB.prepare('DELETE FROM blog_comment_likes WHERE comment_id = ? AND user_id = ?')
+      .bind(commentId, user.id)
+      .run();
+    liked = false;
+  } else {
+    await env.DB.prepare('INSERT INTO blog_comment_likes (comment_id, user_id) VALUES (?, ?)')
+      .bind(commentId, user.id)
+      .run();
+    liked = true;
+  }
+
+  const row = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM blog_comment_likes WHERE comment_id = ?')
+    .bind(commentId)
+    .first();
+
+  return json({ ok: true, liked, likesCount: Number(row?.cnt || 0) });
+}
+
+export async function handleDeleteBlogComment(id, request, env) {
+  const user = await getCurrentBlogUser(request, env);
+  if (!user) return json({ error: 'No autorizado.' }, 401);
+
+  const existing = await env.DB.prepare('SELECT * FROM blog_comments WHERE id = ?').bind(id).first();
+  if (!existing) return json({ error: 'Comentario no encontrado.' }, 404);
+  if (!user.is_admin && existing.user_id !== user.id) {
+    return json({ error: 'No tenés permiso para eliminar este comentario.' }, 403);
+  }
+
+  await env.DB.prepare('DELETE FROM blog_comments WHERE id = ?').bind(id).run();
+  return json({ ok: true, id });
+}
+
+// ─── Admin Community Stats ────────────────────────────────────────────────────
+
+export async function handleAdminCommunityStats(env) {
+  const { results } = await env.DB.prepare(
+    `SELECT u.id, u.email, u.full_name, u.alias_tag, u.picture, u.is_admin,
+            u.login_count, u.total_time_sec, u.last_seen_at, u.created_at,
+            (SELECT COUNT(*) FROM blog_comments c WHERE c.user_id = u.id) AS comments_count,
+            (SELECT COUNT(*) FROM blog_post_likes l WHERE l.user_id = u.id) AS post_likes_count
+     FROM blog_users u
+     ORDER BY u.last_seen_at DESC`
+  ).all();
+
+  const users = (results || []).map((u) => ({
+    ...u,
+    is_admin: Boolean(u.is_admin),
+    login_count: Number(u.login_count || 0),
+    total_time_sec: Number(u.total_time_sec || 0),
+    comments_count: Number(u.comments_count || 0),
+    post_likes_count: Number(u.post_likes_count || 0),
+  }));
+
+  return json({
+    users,
+    totals: {
+      totalUsers: users.length,
+      totalLogins: users.reduce((a, u) => a + u.login_count, 0),
+      totalComments: users.reduce((a, u) => a + u.comments_count, 0),
+      totalTimeSec: users.reduce((a, u) => a + u.total_time_sec, 0),
+    },
+  });
+}

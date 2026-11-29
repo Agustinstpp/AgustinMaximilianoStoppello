@@ -141,6 +141,214 @@
       gap: 14px;
     }
 
+    /* ─── Blog Community Auth, Likes & Comments ─────────────────────── */
+    .blog-auth-bar {
+      margin-top: 18px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .bs-google-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      border-radius: 999px;
+    }
+    .bs-user-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 0.84rem;
+    }
+    .bs-user-pill img, .bs-avatar {
+      width: 24px;
+      height: 24px;
+      border-radius: 99px;
+      object-fit: cover;
+    }
+    .bs-avatar-fallback {
+      width: 24px;
+      height: 24px;
+      border-radius: 99px;
+      background: rgba(200, 243, 29, 0.16);
+      color: var(--accent);
+      display: inline-grid;
+      place-items: center;
+      font-size: 0.75rem;
+      font-weight: 700;
+    }
+    .bs-alias-pill {
+      font-size: 0.75rem;
+      color: #c4b5fd;
+      background: rgba(167, 139, 250, 0.14);
+      padding: 2px 8px;
+      border-radius: 99px;
+      font-weight: 600;
+    }
+    .bs-admin-pill {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #0a0a0a;
+      background: var(--accent);
+      padding: 2px 8px;
+      border-radius: 99px;
+      font-weight: 800;
+    }
+    .bs-kind-pill {
+      font-size: 0.7rem;
+      padding: 2px 8px;
+      border-radius: 99px;
+      background: rgba(255,255,255,0.08);
+      color: var(--text-secondary);
+      font-weight: 600;
+    }
+    .bs-kind--duda { background: rgba(96, 165, 250, 0.16); color: #93c5fd; }
+    .bs-kind--consulta { background: rgba(251, 191, 36, 0.16); color: #fcd34d; }
+    .bs-kind--feedback { background: rgba(52, 211, 153, 0.16); color: #6ee7b7; }
+    .bs-link-btn {
+      background: none;
+      border: none;
+      color: var(--text-muted);
+      font-size: 0.78rem;
+      cursor: pointer;
+      padding: 2px 5px;
+    }
+    .bs-link-btn:hover { color: var(--accent); }
+
+    .bs-action-strip {
+      max-width: 74ch;
+      margin-top: 38px;
+      padding-top: 22px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .bs-pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 8px 16px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+    .bs-pill-btn:hover { border-color: var(--border-hover); color: var(--text); }
+    .bs-pill-btn.is-liked {
+      border-color: rgba(200, 243, 29, 0.45);
+      background: rgba(200, 243, 29, 0.12);
+      color: var(--accent);
+    }
+
+    .bs-comments-box {
+      max-width: 74ch;
+      margin-top: 28px;
+      padding: 24px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+    }
+    .bs-comments-head h3 { margin: 0 0 4px; font-size: 1.15rem; }
+    .bs-comments-head p { margin: 0 0 18px; font-size: 0.86rem; color: var(--text-secondary); }
+    .bs-login-gate {
+      padding: 20px;
+      border-radius: var(--radius-sm);
+      background: rgba(255,255,255,0.03);
+      border: 1px dashed var(--border);
+      text-align: center;
+    }
+    .bs-login-gate p { margin: 0 0 14px; font-size: 0.9rem; color: var(--text-secondary); }
+    .bs-comment-form {
+      margin-bottom: 20px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+    }
+    .bs-form-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .bs-select, .bs-comment-form textarea, .bs-reply-form textarea, .bs-field input {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 0.9rem;
+      padding: 9px 12px;
+      outline: none;
+    }
+    .bs-comment-form textarea, .bs-reply-form textarea, .bs-field input { width: 100%; }
+    .bs-comment-form textarea:focus, .bs-reply-form textarea:focus, .bs-field input:focus { border-color: var(--accent); }
+    .bs-comments-list { display: flex; flex-direction: column; gap: 12px; margin-top: 14px; }
+    .bs-comment {
+      padding: 14px 16px;
+      border-radius: 10px;
+      background: rgba(255,255,255,0.025);
+      border: 1px solid var(--border);
+    }
+    .bs-comment--admin { border-color: rgba(200, 243, 29, 0.32); background: rgba(200, 243, 29, 0.04); }
+    .bs-comment--reply { margin-top: 10px; }
+    .bs-replies { margin-left: 20px; padding-left: 14px; border-left: 2px solid var(--border); margin-top: 10px; }
+    .bs-comment-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+    .bs-comment-body { font-size: 0.94rem; line-height: 1.62; color: var(--text-secondary); white-space: pre-wrap; }
+    .bs-comment-actions { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+    .bs-act-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: 99px;
+      padding: 4px 10px;
+      color: var(--text-muted);
+      font-size: 0.78rem;
+      cursor: pointer;
+    }
+    .bs-act-btn:hover { color: var(--text); border-color: var(--border-hover); }
+    .bs-act-btn.is-liked { color: var(--accent); border-color: rgba(200, 243, 29, 0.45); background: rgba(200, 243, 29, 0.1); }
+    .bs-act-danger:hover { color: #ff8a8a; border-color: rgba(255, 92, 92, 0.45); }
+    .bs-reply-form { margin-top: 12px; }
+    .bs-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.74);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      z-index: 300;
+    }
+    .bs-modal-backdrop.open { display: flex; }
+    .bs-modal {
+      width: 100%;
+      max-width: 420px;
+      background: var(--surface);
+      border: 1px solid var(--border-hover);
+      border-radius: 14px;
+      padding: 24px;
+    }
+    .bs-field { margin-bottom: 12px; }
+    .bs-field label { display: block; font-size: 0.8rem; color: var(--text-secondary); margin-bottom: 5px; }
+
     @media (max-width: 760px) {
       .blog-grid { grid-template-columns: 1fr; }
       .reader-view { padding: 24px 0 68px; }
@@ -183,6 +391,7 @@
           <span class="eyebrow">NOTAS &amp; ARTÍCULOS</span>
           <h1 class="hero-title" style="font-size: clamp(2.1rem, 5vw, 3.6rem);">Blog<span class="accent">.</span></h1>
           <p class="hero-subtitle" style="margin-bottom: 0;">Ideas sobre desarrollo de software, diseño UX/UI y automatización de procesos.</p>
+          <div id="blog-auth-bar" class="blog-auth-bar"></div>
         </div>
       </section>
 
@@ -216,6 +425,7 @@
             <div class="quote-hint-chip"><span>&#10022;</span> Seleccioná cualquier frase para compartirla como tarjeta</div>
             <div id="reader-tldr"></div>
             <div id="reader-body" class="prose"></div>
+            <div id="blog-social-root"></div>
             <div class="reader-footer-bar">
               <button type="button" class="reader-back-btn" onclick="closeReader()">&larr; Volver a todos los artículos</button>
               <button type="button" class="btn btn-ghost btn-sm" onclick="copyPostLink()">Compartir artículo</button>
@@ -245,6 +455,7 @@
   <script src="js/hacker-loader.js"></script>
   <script src="js/markdown.js"></script>
   <script src="js/quote-share.js"></script>
+  <script src="js/blog-social.js"></script>
   <script>
     const navToggle = document.getElementById('nav-toggle');
     const navLinks = document.getElementById('nav-links');
@@ -338,6 +549,10 @@
             type: 'blog',
           }),
         });
+      }
+
+      if (window.BlogSocial) {
+        window.BlogSocial.loadPost(post);
       }
     }
 
