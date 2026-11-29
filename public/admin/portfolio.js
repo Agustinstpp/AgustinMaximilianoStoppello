@@ -1,6 +1,6 @@
 // Portfolio CMS (Projects, Brand Works, Blog Posts) + Site Analytics
 
-import { api, esc, toast, uploadImageR2, pickImage, fmtDate } from './api.js';
+import { api, esc, toast, uploadImageR2, pickImage, fmtDate, fmtDateTime, withLoading } from './api.js';
 import { icon } from './icons.js';
 
 // ─── Projects ─────────────────────────────────────────────────────────────────
@@ -360,20 +360,91 @@ export async function renderPostsView(container, topbarRight, openModal) {
   await load();
 }
 
-// ─── Site Analytics ───────────────────────────────────────────────────────────
+// ─── Site Analytics Studio ────────────────────────────────────────────────────
+
+function buildAreaChartSvg(daily) {
+  if (!daily || !daily.length) {
+    return `<p style="color:var(--os-text-3);font-size:13px;margin:10px 0;">Sin datos diarios en este período.</p>`;
+  }
+
+  const w = 780;
+  const h = 200;
+  const padL = 34;
+  const padR = 16;
+  const padT = 16;
+  const padB = 28;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+
+  const views = daily.map((d) => Number(d.pageviews || 0));
+  const clicks = daily.map((d) => Number(d.clicks || 0));
+  const maxVal = Math.max(4, ...views, ...clicks);
+
+  const xAt = (i) => (daily.length === 1 ? padL + plotW / 2 : padL + (i / (daily.length - 1)) * plotW);
+  const yAt = (v) => padT + plotH - (v / maxVal) * plotH;
+
+  const viewPts = views.map((v, i) => `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
+  const clickPts = clicks.map((v, i) => `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
+  const areaPts = `${xAt(0).toFixed(1)},${(padT + plotH).toFixed(1)} ${viewPts} ${xAt(daily.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`;
+
+  const gridLines = [0, 0.25, 0.5, 0.75, 1]
+    .map((f) => {
+      const y = (padT + plotH * (1 - f)).toFixed(1);
+      const label = Math.round(maxVal * f);
+      return `<line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3 3" />
+              <text x="${padL - 8}" y="${Number(y) + 3}" text-anchor="end" fill="#6c6c75" font-size="10">${label}</text>`;
+    })
+    .join('');
+
+  const stepLabel = Math.max(1, Math.ceil(daily.length / 7));
+  const xLabels = daily
+    .map((d, i) => {
+      if (i % stepLabel !== 0 && i !== daily.length - 1) return '';
+      const short = String(d.day || '').slice(5);
+      return `<text x="${xAt(i).toFixed(1)}" y="${h - 6}" text-anchor="middle" fill="#6c6c75" font-size="10">${esc(short)}</text>`;
+    })
+    .join('');
+
+  const dots = daily
+    .map(
+      (d, i) =>
+        `<circle cx="${xAt(i).toFixed(1)}" cy="${yAt(views[i]).toFixed(1)}" r="3.2" fill="#c8f31d">
+           <title>${esc(d.day)}: ${views[i]} visitas · ${clicks[i]} clicks · ${d.sessions || 0} sesiones</title>
+         </circle>`
+    )
+    .join('');
+
+  return `
+    <div class="dash-chart-wrap">
+      <svg viewBox="0 0 ${w} ${h}" style="width:100%;min-width:460px;height:auto;display:block;">
+        <defs>
+          <linearGradient id="an-area-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#c8f31d" stop-opacity="0.32" />
+            <stop offset="100%" stop-color="#c8f31d" stop-opacity="0.01" />
+          </linearGradient>
+        </defs>
+        ${gridLines}
+        <polygon points="${areaPts}" fill="url(#an-area-grad)" />
+        <polyline points="${clickPts}" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-dasharray="4 3" stroke-linecap="round" stroke-linejoin="round" />
+        <polyline points="${viewPts}" fill="none" stroke="#c8f31d" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+        ${dots}
+        ${xLabels}
+      </svg>
+    </div>`;
+}
 
 export async function renderAnalyticsView(container, topbarRight) {
   let days = 30;
 
   topbarRight.innerHTML = `
-    <select class="os-select" id="an-days" style="width:120px;padding:5px 8px;font-size:12px;">
-      <option value="7">7 días</option>
-      <option value="30" selected>30 días</option>
-      <option value="90">90 días</option>
-      <option value="365">1 año</option>
+    <select class="gtask-filter-select" id="an-days" title="Período de análisis">
+      <option value="7">Últimos 7 días</option>
+      <option value="30" selected>Últimos 30 días</option>
+      <option value="90">Últimos 90 días</option>
+      <option value="365">Último año</option>
     </select>
-    <button type="button" class="os-btn os-btn-sm" id="an-refresh">↻ Actualizar</button>
-    <button type="button" class="os-btn os-btn-danger os-btn-sm" id="an-reset">Reiniciar</button>
+    <button type="button" class="os-btn os-btn-sm os-btn-pill" id="an-refresh">${icon('refresh', 14)} Actualizar</button>
+    <button type="button" class="os-btn os-btn-danger os-btn-sm os-btn-pill" id="an-reset">${icon('trash', 14)} Reiniciar</button>
   `;
 
   function fmtDur(sec) {
@@ -386,59 +457,209 @@ export async function renderAnalyticsView(container, topbarRight) {
     container.innerHTML = `<p style="color:var(--os-text-3);">Cargando estadísticas…</p>`;
     const d = await api(`/api/analytics?days=${days}`);
     const s = d.summary || {};
-    const maxDaily = Math.max(1, ...(d.daily || []).map((x) => Number(x.pageviews || 0)));
-    const maxSec = Math.max(1, ...(d.topSections || []).map((x) => Number(x.views || 0)));
-    const maxClick = Math.max(1, ...(d.topClicks || []).map((x) => Number(x.clicks || 0)));
+    const daily = d.daily || [];
+    const devices = d.devices || [];
+    const referrers = d.referrers || [];
+    const topPages = d.topPages || [];
+    const topSections = d.topSections || [];
+    const topClicks = d.topClicks || [];
+    const recentEvents = d.recentEvents || [];
+
+    const avgDailyViews = daily.length ? (Number(s.pageviews || 0) / daily.length).toFixed(1) : '0';
+    const pagesPerSession = s.uniqueSessions > 0 ? (Number(s.pageviews || 0) / s.uniqueSessions).toFixed(1) : '0';
+    const totalDevSessions = Math.max(1, devices.reduce((acc, x) => acc + Number(x.sessions || 0), 0));
+    const topDevice = devices[0] ? `${devices[0].device} (${Math.round((devices[0].sessions / totalDevSessions) * 100)}%)` : 'Sin datos';
+    const devColors = { desktop: '#c8f31d', mobile: '#60a5fa', tablet: '#a78bfa' };
+
+    const maxPage = Math.max(1, ...topPages.map((x) => Number(x.views || 0)));
+    const maxSec = Math.max(1, ...topSections.map((x) => Number(x.views || 0)));
+    const maxClick = Math.max(1, ...topClicks.map((x) => Number(x.clicks || 0)));
+    const maxRef = Math.max(1, ...referrers.map((x) => Number(x.sessions || 0)));
 
     const ignoreOn = localStorage.getItem('agustinst_ignore_analytics') !== '0';
 
     container.innerHTML = `
-      <div class="os-card" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;border-color:rgba(200,243,29,0.25);">
-        <span style="font-size:12.5px;color:var(--os-text-2);">
-          ${ignoreOn ? '<strong style="color:var(--os-accent);">Modo Admin activo:</strong> tus visitas desde este navegador no alteran las métricas.' : 'Tus visitas desde este navegador se están contando (modo pruebas).'}
-        </span>
-        <button type="button" class="os-btn os-btn-sm" id="btn-toggle-ignore">${ignoreOn ? 'Contarme para pruebas' : 'Volver a ignorarme'}</button>
-      </div>
+      <div style="max-width:1160px;margin:0 auto;">
+        <div class="os-card" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;border-color:rgba(200,243,29,0.22);padding:12px 16px;">
+          <span style="font-size:12.5px;color:var(--os-text-2);">
+            ${ignoreOn ? '<strong style="color:var(--os-accent);">Filtro Admin activo:</strong> tus visitas desde este dispositivo se excluyen para mantener métricas limpias.' : 'Modo pruebas: tus visitas desde este navegador se están contabilizando.'}
+          </span>
+          <button type="button" class="os-btn os-btn-sm os-btn-pill" id="btn-toggle-ignore">${ignoreOn ? 'Contarme para pruebas' : 'Volver a excluir'}</button>
+        </div>
 
-      <div class="os-grid-4" style="margin-bottom:16px;">
-        <div class="os-card"><div style="font-size:11.5px;color:var(--os-text-3);text-transform:uppercase;">Visitas</div><div class="stat-kpi-val" style="color:var(--os-accent);">${s.pageviews || 0}</div><div style="font-size:12px;color:var(--os-text-3);">${s.uniqueSessions || 0} sesiones únicas</div></div>
-        <div class="os-card"><div style="font-size:11.5px;color:var(--os-text-3);text-transform:uppercase;">Clicks totales</div><div class="stat-kpi-val">${s.totalClicks || 0}</div><div style="font-size:12px;color:var(--os-text-3);">${s.clicksPerSession || 0} por sesión</div></div>
-        <div class="os-card"><div style="font-size:11.5px;color:var(--os-text-3);text-transform:uppercase;">Tiempo promedio</div><div class="stat-kpi-val">${fmtDur(s.avgDurationSec)}</div><div style="font-size:12px;color:var(--os-text-3);">Máx: ${fmtDur(s.maxDurationSec)}</div></div>
-        <div class="os-card"><div style="font-size:11.5px;color:var(--os-text-3);text-transform:uppercase;">Secciones vistas</div><div class="stat-kpi-val">${s.sectionViews || 0}</div><div style="font-size:12px;color:var(--os-text-3);">Últimos ${days} días</div></div>
-      </div>
+        <!-- 6 Executive KPIs -->
+        <div class="os-grid-3" style="margin-bottom:16px;">
+          <div class="dash-kpi">
+            <div class="dash-kpi-top"><span>Visitas totales</span>${icon('barChart', 14)}</div>
+            <div class="dash-kpi-num" style="color:var(--os-accent);">${s.pageviews || 0}</div>
+            <div class="dash-kpi-sub"><span>Promedio diario</span><strong>${avgDailyViews}/día</strong></div>
+          </div>
+          <div class="dash-kpi">
+            <div class="dash-kpi-top"><span>Sesiones únicas</span>${icon('globe', 14)}</div>
+            <div class="dash-kpi-num">${s.uniqueSessions || 0}</div>
+            <div class="dash-kpi-sub"><span>Páginas por sesión</span><strong>${pagesPerSession}</strong></div>
+          </div>
+          <div class="dash-kpi">
+            <div class="dash-kpi-top"><span>Clicks e interacción</span>${icon('sparkles', 14)}</div>
+            <div class="dash-kpi-num">${s.totalClicks || 0}</div>
+            <div class="dash-kpi-sub"><span>Clicks por sesión</span><strong>${s.clicksPerSession || 0}</strong></div>
+          </div>
+          <div class="dash-kpi">
+            <div class="dash-kpi-top"><span>Tiempo promedio</span>${icon('calendar', 14)}</div>
+            <div class="dash-kpi-num">${fmtDur(s.avgDurationSec)}</div>
+            <div class="dash-kpi-sub"><span>Sesión máxima</span><strong>${fmtDur(s.maxDurationSec)}</strong></div>
+          </div>
+          <div class="dash-kpi">
+            <div class="dash-kpi-top"><span>Secciones vistas</span>${icon('layers', 14)}</div>
+            <div class="dash-kpi-num">${s.sectionViews || 0}</div>
+            <div class="dash-kpi-sub"><span>Período activo</span><strong>${days} días</strong></div>
+          </div>
+          <div class="dash-kpi">
+            <div class="dash-kpi-top"><span>Dispositivo principal</span>${icon('grid', 14)}</div>
+            <div class="dash-kpi-num" style="font-size:21px;text-transform:capitalize;">${esc(topDevice)}</div>
+            <div class="dash-kpi-sub"><span>Fuentes detectadas</span><strong>${referrers.length}</strong></div>
+          </div>
+        </div>
 
-      <div class="os-card" style="margin-bottom:16px;">
-        <h3 style="margin:0 0 12px;font-size:14px;">Tráfico diario</h3>
-        <div style="display:flex;align-items:flex-end;gap:4px;height:130px;padding-top:10px;">
+        <!-- Daily SVG Area + Line Chart -->
+        <div class="os-card" style="margin-bottom:16px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
+            <div>
+              <h3 style="margin:0;font-size:15px;">Evolución diaria de tráfico e interacción</h3>
+              <span style="font-size:12px;color:var(--os-text-3);">Últimos ${days} días · pasá el cursor o tocá los puntos para ver el detalle</span>
+            </div>
+            <div style="display:flex;gap:12px;font-size:12px;color:var(--os-text-2);">
+              <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:9px;height:9px;border-radius:99px;background:#c8f31d;"></span>Visitas</span>
+              <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:9px;height:9px;border-radius:99px;background:#60a5fa;"></span>Clicks</span>
+            </div>
+          </div>
+          ${buildAreaChartSvg(daily)}
+        </div>
+
+        <!-- Audience: Devices & Referrers -->
+        <div class="os-grid-2" style="margin-bottom:16px;">
+          <div class="os-card">
+            <h3 style="margin:0 0 8px;font-size:14.5px;">Dispositivos</h3>
+            ${
+              devices.length
+                ? `<div class="dash-seg-bar">
+                     ${devices
+                       .map((dv) => {
+                         const pct = Math.max(4, Math.round((Number(dv.sessions || 0) / totalDevSessions) * 100));
+                         return `<div style="width:${pct}%;background:${devColors[dv.device] || '#a1a1aa'};" title="${esc(dv.device)}: ${pct}%"></div>`;
+                       })
+                       .join('')}
+                   </div>
+                   ${devices
+                     .map((dv) => {
+                       const pct = Math.round((Number(dv.sessions || 0) / totalDevSessions) * 100);
+                       return `<div class="dash-event-row">
+                         <span style="display:inline-flex;align-items:center;gap:8px;text-transform:capitalize;color:var(--os-text);">
+                           <span style="width:8px;height:8px;border-radius:99px;background:${devColors[dv.device] || '#a1a1aa'};"></span>
+                           ${esc(dv.device)}
+                         </span>
+                         <span><strong>${dv.sessions}</strong> <span style="color:var(--os-text-3);">(${pct}%)</span></span>
+                       </div>`;
+                     })
+                     .join('')}`
+                : `<p style="color:var(--os-text-3);font-size:13px;">Sin datos de dispositivos.</p>`
+            }
+          </div>
+
+          <div class="os-card">
+            <h3 style="margin:0 0 12px;font-size:14.5px;">Fuentes de tráfico (Referrers)</h3>
+            ${
+              referrers.length
+                ? referrers
+                    .map((rf) => {
+                      const pct = Math.round((Number(rf.sessions || 0) / maxRef) * 100);
+                      return `<div style="margin-bottom:10px;">
+                        <div style="display:flex;justify-content:space-between;font-size:12.5px;">
+                          <span style="color:var(--os-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(rf.referrer || 'Directo')}</span>
+                          <strong>${rf.sessions} ses.</strong>
+                        </div>
+                        <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${pct}%;background:var(--os-purple);"></div></div>
+                      </div>`;
+                    })
+                    .join('')
+                : `<p style="color:var(--os-text-3);font-size:13px;">Sin datos de referrers.</p>`
+            }
+          </div>
+        </div>
+
+        <!-- Behavior: Top Pages, Top Sections, Top Clicks -->
+        <div class="os-grid-3" style="margin-bottom:16px;">
+          <div class="os-card">
+            <h3 style="margin:0 0 12px;font-size:14px;">Páginas más visitadas</h3>
+            ${topPages.length ? topPages.map((r) => `
+              <div style="margin-bottom:10px;">
+                <div style="display:flex;justify-content:space-between;font-size:12.5px;gap:8px;">
+                  <span style="font-family:var(--font-mono);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--os-text);">${esc(r.path)}</span>
+                  <strong>${r.views}</strong>
+                </div>
+                <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${Math.round((r.views / maxPage) * 100)}%;"></div></div>
+              </div>`).join('') : '<p style="color:var(--os-text-3);font-size:13px;">Sin datos.</p>'}
+          </div>
+
+          <div class="os-card">
+            <h3 style="margin:0 0 12px;font-size:14px;">Secciones más vistas</h3>
+            ${topSections.length ? topSections.map((r) => `
+              <div style="margin-bottom:10px;">
+                <div style="display:flex;justify-content:space-between;font-size:12.5px;gap:8px;">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--os-text);">${esc(r.target)}</span>
+                  <strong>${r.views}</strong>
+                </div>
+                <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${Math.round((r.views / maxSec) * 100)}%;background:#34d399;"></div></div>
+              </div>`).join('') : '<p style="color:var(--os-text-3);font-size:13px;">Sin datos.</p>'}
+          </div>
+
+          <div class="os-card">
+            <h3 style="margin:0 0 12px;font-size:14px;">Clicks más frecuentes</h3>
+            ${topClicks.length ? topClicks.map((r) => `
+              <div style="margin-bottom:10px;">
+                <div style="display:flex;justify-content:space-between;font-size:12.5px;gap:8px;">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--os-text);">${esc(r.target)}</span>
+                  <strong>${r.clicks}</strong>
+                </div>
+                <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${Math.round((r.clicks / maxClick) * 100)}%;background:var(--os-blue);"></div></div>
+              </div>`).join('') : '<p style="color:var(--os-text-3);font-size:13px;">Sin datos.</p>'}
+          </div>
+        </div>
+
+        <!-- Recent Activity Feed -->
+        <div class="os-card">
+          <h3 style="margin:0 0 10px;font-size:14.5px;">Actividad reciente en el sitio</h3>
           ${
-            (d.daily || []).length
-              ? d.daily
-                  .map((day) => {
-                    const h = Math.max(4, Math.round((Number(day.pageviews || 0) / maxDaily) * 110));
-                    return `<div title="${esc(day.day)}: ${day.pageviews} visitas, ${day.clicks} clicks" style="flex:1;min-width:6px;height:${h}px;background:var(--os-accent);border-radius:4px 4px 0 0;opacity:.85;"></div>`;
-                  })
-                  .join('')
-              : `<p style="color:var(--os-text-3);font-size:13px;">Sin datos diarios en este período.</p>`
+            recentEvents.length
+              ? `<div class="dash-table-wrap">
+                   <table class="dash-table">
+                     <thead>
+                       <tr>
+                         <th>Evento</th>
+                         <th>Ruta / Objetivo</th>
+                         <th>Dispositivo</th>
+                         <th>Origen</th>
+                         <th>Fecha</th>
+                       </tr>
+                     </thead>
+                     <tbody>
+                       ${recentEvents
+                         .map(
+                           (ev) => `
+                         <tr>
+                           <td><span class="os-pill ${ev.event_type === 'click' ? 'os-pill--blue' : ev.event_type === 'pageview' ? 'os-pill--accent' : ''}">${esc(ev.event_type)}</span></td>
+                           <td style="color:var(--os-text);">${esc(ev.target || ev.path)}</td>
+                           <td style="text-transform:capitalize;">${esc(ev.device || 'desktop')}</td>
+                           <td>${esc(ev.referrer || 'Directo')}</td>
+                           <td style="white-space:nowrap;color:var(--os-text-3);">${fmtDateTime(ev.created_at)}</td>
+                         </tr>`
+                         )
+                         .join('')}
+                     </tbody>
+                   </table>
+                 </div>`
+              : `<p style="color:var(--os-text-3);font-size:13px;margin:0;">Sin eventos registrados todavía.</p>`
           }
-        </div>
-      </div>
-
-      <div class="os-grid-2">
-        <div class="os-card">
-          <h3 style="margin:0 0 12px;font-size:14px;">Secciones más vistas</h3>
-          ${(d.topSections || []).length ? d.topSections.map((r) => `
-            <div style="margin-bottom:10px;">
-              <div style="display:flex;justify-content:space-between;font-size:12.5px;"><span>${esc(r.target)}</span><strong>${r.views}</strong></div>
-              <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${Math.round((r.views / maxSec) * 100)}%;"></div></div>
-            </div>`).join('') : '<p style="color:var(--os-text-3);font-size:13px;">Sin datos.</p>'}
-        </div>
-        <div class="os-card">
-          <h3 style="margin:0 0 12px;font-size:14px;">Clicks más frecuentes</h3>
-          ${(d.topClicks || []).length ? d.topClicks.map((r) => `
-            <div style="margin-bottom:10px;">
-              <div style="display:flex;justify-content:space-between;font-size:12.5px;"><span>${esc(r.target)}</span><strong>${r.clicks}</strong></div>
-              <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${Math.round((r.clicks / maxClick) * 100)}%;background:var(--os-blue);"></div></div>
-            </div>`).join('') : '<p style="color:var(--os-text-3);font-size:13px;">Sin datos.</p>'}
         </div>
       </div>
     `;
@@ -453,12 +674,15 @@ export async function renderAnalyticsView(container, topbarRight) {
     days = Number(e.target.value);
     load();
   };
-  document.getElementById('an-refresh').onclick = load;
-  document.getElementById('an-reset').onclick = async () => {
+  document.getElementById('an-refresh').onclick = () =>
+    withLoading(document.getElementById('an-refresh'), load, 'Actualizando…');
+  document.getElementById('an-reset').onclick = () => {
     if (!confirm('¿Reiniciar todas las estadísticas? Esta acción no se puede deshacer.')) return;
-    await api('/api/analytics', { method: 'DELETE' });
-    toast('Estadísticas reiniciadas');
-    load();
+    withLoading(document.getElementById('an-reset'), async () => {
+      await api('/api/analytics', { method: 'DELETE' });
+      toast('Estadísticas reiniciadas');
+      await load();
+    }, 'Reiniciando…');
   };
 
   await load();

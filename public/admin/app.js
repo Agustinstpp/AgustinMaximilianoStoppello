@@ -154,60 +154,191 @@ async function createNewPage(parentId = null) {
 
 // ─── Home Command Center View ─────────────────────────────────────────────────
 
+function buildMiniSparkline(values, color = '#c8f31d') {
+  const nums = (values || []).map((v) => Number(v || 0));
+  if (nums.length < 2) return '';
+  const max = Math.max(1, ...nums);
+  const w = 84;
+  const h = 26;
+  const step = w / (nums.length - 1);
+  const pts = nums.map((v, i) => `${(i * step).toFixed(1)},${(h - 3 - (v / max) * (h - 6)).toFixed(1)}`).join(' ');
+  return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" fill="none" aria-hidden="true">
+    <polyline points="${pts}" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+  </svg>`;
+}
+
 async function renderHomeView(container, topbarRight) {
   topbarRight.innerHTML = `
-    <button type="button" class="os-btn os-btn-sm" id="home-new-note">${icon('plus', 14)} Nueva nota</button>
-    <button type="button" class="os-btn os-btn-accent os-btn-sm" id="home-open-mail">${icon('mail', 14)} Ir al Correo</button>
+    <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-new-note">${icon('plus', 14)} Nueva nota</button>
+    <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-open-tasks">${icon('checkSquare', 14)} Tareas</button>
+    <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="home-open-mail">${icon('mail', 14)} Correo</button>
   `;
 
-  container.innerHTML = `<p style="color:var(--os-text-3);">Cargando panel principal…</p>`;
+  container.innerHTML = `<p style="color:var(--os-text-3);">Cargando centro de mando…</p>`;
 
-  const [analytics, todos, calData] = await Promise.all([
-    api('/api/analytics?days=7').catch(() => ({ summary: {} })),
+  const [analytics, todos, calData, projData, postData] = await Promise.all([
+    api('/api/analytics?days=7').catch(() => ({ summary: {}, daily: [], topPages: [] })),
     api('/api/todos').catch(() => []),
     api('/api/calendar/events').catch(() => ({ events: [] })),
+    api('/api/get-projects?include_hidden=true').catch(() => ({ projects: [] })),
+    api('/api/get-posts?include_hidden=true').catch(() => ({ posts: [] })),
   ]);
 
-  const pendingTodos = (todos || []).filter((t) => !t.is_completed);
+  const allTodos = Array.isArray(todos) ? todos : [];
+  const pendingTodos = allTodos.filter((t) => !t.is_completed);
+  const completedTodos = allTodos.filter((t) => t.is_completed);
+  const highPrioCount = pendingTodos.filter((t) => t.priority === 'high').length;
+  const completionPct = allTodos.length ? Math.round((completedTodos.length / allTodos.length) * 100) : 0;
+
+  // Sort pending tasks: high priority first, then in_progress, then newest
+  const prioW = { high: 3, medium: 2, low: 1 };
+  const topTasks = [...pendingTodos]
+    .sort((a, b) => (prioW[b.priority || 'medium'] || 2) - (prioW[a.priority || 'medium'] || 2) || Number(b.id) - Number(a.id))
+    .slice(0, 6);
+
   const todayStr = new Date().toISOString().slice(0, 10);
   const upcomingEvents = (calData.events || [])
     .filter((e) => String(e.start_at || '').slice(0, 10) >= todayStr)
     .slice(0, 5);
 
-  const hour = new Date().getHours();
+  const visibleProjects = (projData.projects || []).filter((p) => p.is_visible !== false).length;
+  const visiblePosts = (postData.posts || []).filter((p) => p.is_visible !== false).length;
+  const dailyViews = (analytics.daily || []).map((d) => Number(d.pageviews || 0));
+  const avgSec = Number(analytics.summary?.avgDurationSec || 0);
+  const avgDurLabel = avgSec < 60 ? `${avgSec}s` : `${Math.floor(avgSec / 60)}m ${avgSec % 60}s`;
+
+  const now = new Date();
+  const hour = now.getHours();
   const greeting = hour < 12 ? 'Buen día' : hour < 19 ? 'Buenas tardes' : 'Buenas noches';
+  const todayLabel = now.toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'long' });
+
+  const formatDateBadge = (iso) => {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return { day: '--', mon: '' };
+    return {
+      day: String(d.getDate()).padStart(2, '0'),
+      mon: d.toLocaleDateString('es-AR', { month: 'short' }).replace('.', ''),
+    };
+  };
 
   container.innerHTML = `
-    <div style="max-width:1040px;margin:0 auto;">
-      <div style="margin-bottom:24px;">
-        <span class="os-pill os-pill--accent">Admin OS</span>
-        <h1 style="margin:10px 0 4px;font-size:28px;font-weight:800;letter-spacing:-0.03em;">${greeting}, Agustín</h1>
-        <p style="margin:0;color:var(--os-text-2);font-size:13.5px;">Notas, calendario, correos, tareas y portfolio en un solo lugar. Presioná <kbd class="os-kbd">Ctrl+K</kbd> para navegar rápido.</p>
-      </div>
-
-      <div class="os-grid-4" style="margin-bottom:20px;">
-        <div class="os-card" style="cursor:pointer;" id="kpi-stats">
-          <div style="font-size:11.5px;color:var(--os-text-3);text-transform:uppercase;">Visitas (7 días)</div>
-          <div class="stat-kpi-val" style="color:var(--os-accent);">${analytics.summary?.pageviews || 0}</div>
-          <div style="font-size:12px;color:var(--os-text-3);">${analytics.summary?.uniqueSessions || 0} sesiones únicas</div>
+    <div style="max-width:1120px;margin:0 auto;">
+      <div style="display:flex;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;gap:14px;margin-bottom:22px;">
+        <div>
+          <div style="font-size:12px;font-weight:600;text-transform:capitalize;color:var(--os-accent);letter-spacing:.02em;margin-bottom:4px;">${esc(todayLabel)}</div>
+          <h1 style="margin:0;font-size:26px;font-weight:800;letter-spacing:-0.03em;">${greeting}, Agustín</h1>
         </div>
-        <div class="os-card" style="cursor:pointer;" id="kpi-notes">
-          <div style="font-size:11.5px;color:var(--os-text-3);text-transform:uppercase;">Notas / Docs</div>
-          <div class="stat-kpi-val">${pagesCache.length}</div>
-          <div style="font-size:12px;color:var(--os-text-3);">${pagesCache.filter((p) => p.is_favorite).length} favoritas</div>
-        </div>
-        <div class="os-card" style="cursor:pointer;" id="kpi-tasks">
-          <div style="font-size:11.5px;color:var(--os-text-3);text-transform:uppercase;">Tareas pendientes</div>
-          <div class="stat-kpi-val">${pendingTodos.length}</div>
-          <div style="font-size:12px;color:var(--os-text-3);">${(todos || []).length} totales</div>
-        </div>
-        <div class="os-card" style="cursor:pointer;" id="kpi-mail">
-          <div style="font-size:11.5px;color:var(--os-text-3);text-transform:uppercase;">Cuentas Google</div>
-          <div class="stat-kpi-val">${googleAccountsCache.length}</div>
-          <div style="font-size:12px;color:var(--os-text-3);">${googleAccountsCache.length ? googleAccountsCache.map((a) => a.label).join(' + ') : 'Sin conectar aún'}</div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="os-pill ${googleAccountsCache.length ? 'os-pill--blue' : ''}">${icon('mail', 11)} Google: ${googleAccountsCache.length ? `${googleAccountsCache.length} cuentas` : 'Sin conectar'}</span>
+          <span class="os-pill os-pill--purple">${icon('github', 11)} Issues: ${allTodos.filter((t) => t.github_repo).length}</span>
+          <span class="os-pill">${icon('layers', 11)} ${visibleProjects} proyectos · ${visiblePosts} posts</span>
         </div>
       </div>
 
+      <!-- 4 Executive KPI Cards -->
+      <div class="os-grid-4" style="margin-bottom:18px;">
+        <div class="dash-kpi" style="cursor:pointer;" id="kpi-stats">
+          <div class="dash-kpi-top"><span>Tráfico (7d)</span>${icon('barChart', 14)}</div>
+          <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:8px;">
+            <div class="dash-kpi-num" style="color:var(--os-accent);">${analytics.summary?.pageviews || 0}</div>
+            ${buildMiniSparkline(dailyViews)}
+          </div>
+          <div class="dash-kpi-sub">
+            <span>${analytics.summary?.uniqueSessions || 0} sesiones</span>
+            <span>~${avgDurLabel}</span>
+          </div>
+        </div>
+
+        <div class="dash-kpi" style="cursor:pointer;" id="kpi-tasks">
+          <div class="dash-kpi-top"><span>Tareas abiertas</span>${icon('checkSquare', 14)}</div>
+          <div style="display:flex;align-items:baseline;gap:8px;">
+            <div class="dash-kpi-num">${pendingTodos.length}</div>
+            ${highPrioCount ? `<span class="os-pill os-pill--danger">${highPrioCount} alta</span>` : ''}
+          </div>
+          <div>
+            <div class="stat-bar-track" style="margin:0 0 5px;"><div class="stat-bar-fill" style="width:${completionPct}%;"></div></div>
+            <div class="dash-kpi-sub"><span>${completionPct}% completado</span><span>${completedTodos.length}/${allTodos.length}</span></div>
+          </div>
+        </div>
+
+        <div class="dash-kpi" style="cursor:pointer;" id="kpi-notes">
+          <div class="dash-kpi-top"><span>Notas &amp; Docs</span>${icon('fileText', 14)}</div>
+          <div class="dash-kpi-num">${pagesCache.length}</div>
+          <div class="dash-kpi-sub">
+            <span>${pagesCache.filter((p) => p.is_favorite).length} favoritas</span>
+            <span>${pagesCache.filter((p) => p.published_post_id).length} en Blog</span>
+          </div>
+        </div>
+
+        <div class="dash-kpi" style="cursor:pointer;" id="kpi-mail">
+          <div class="dash-kpi-top"><span>Correo &amp; Agenda</span>${icon('calendar', 14)}</div>
+          <div class="dash-kpi-num">${upcomingEvents.length}</div>
+          <div class="dash-kpi-sub">
+            <span>próximos eventos</span>
+            <span>${googleAccountsCache.length ? googleAccountsCache.map((a) => a.label).join(' · ') : 'Local'}</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Primary Row: Priority Tasks + Upcoming Agenda -->
+      <div class="os-grid-2" style="margin-bottom:18px;">
+        <div class="os-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+            <h3 style="margin:0;font-size:14.5px;display:inline-flex;align-items:center;gap:7px;">${icon('checkSquare', 15)} Prioridades e Issues activos</h3>
+            <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="home-go-tasks">Ver todos →</button>
+          </div>
+          ${
+            topTasks.length
+              ? topTasks
+                  .map(
+                    (t) => `
+                  <div class="dash-event-row">
+                    <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
+                      <button type="button" class="gtask-check" data-home-done="${t.id}" title="Completar" style="width:18px;height:18px;margin-top:0;"></button>
+                      <div style="min-width:0;flex:1;">
+                        <div style="font-weight:600;color:var(--os-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(t.task)}</div>
+                        <div style="display:flex;align-items:center;gap:5px;margin-top:3px;flex-wrap:wrap;">
+                          ${t.github_repo ? `<span class="os-pill os-pill--purple" style="font-size:10px;">${esc(t.github_repo.split('/').pop())} #${t.github_issue_number}</span>` : `<span class="os-pill" style="font-size:10px;">${esc(t.category || 'Local')}</span>`}
+                          ${t.priority === 'high' ? `<span class="os-pill os-pill--danger" style="font-size:10px;">Alta</span>` : ''}
+                        </div>
+                      </div>
+                    </div>
+                  </div>`
+                  )
+                  .join('')
+              : `<p style="color:var(--os-text-3);font-size:13px;margin:6px 0;">No tenés tareas pendientes.</p>`
+          }
+        </div>
+
+        <div class="os-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
+            <h3 style="margin:0;font-size:14.5px;display:inline-flex;align-items:center;gap:7px;">${icon('calendar', 15)} Agenda próxima</h3>
+            <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="home-go-cal">Calendario →</button>
+          </div>
+          ${
+            upcomingEvents.length
+              ? upcomingEvents
+                  .map((ev) => {
+                    const b = formatDateBadge(ev.start_at);
+                    return `
+                    <div class="dash-event-row">
+                      <div style="display:flex;align-items:center;gap:11px;min-width:0;flex:1;">
+                        <div class="dash-date-badge"><strong>${b.day}</strong><span>${esc(b.mon)}</span></div>
+                        <div style="min-width:0;flex:1;">
+                          <div style="font-weight:600;color:var(--os-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(ev.title)}</div>
+                          <div style="font-size:11.5px;color:var(--os-text-3);">${fmtDateTime(ev.start_at)} · ${ev.source === 'google' ? `Google (${esc(ev.account_label || '')})` : ev.source === 'todo' ? 'Tarea' : 'Local'}</div>
+                        </div>
+                      </div>
+                      <span style="width:8px;height:8px;border-radius:99px;background:${esc(ev.color || '#c8f31d')};flex-shrink:0;"></span>
+                    </div>`;
+                  })
+                  .join('')
+              : `<p style="color:var(--os-text-3);font-size:13px;margin:6px 0;">Agenda libre para los próximos días.</p>`
+          }
+        </div>
+      </div>
+
+      <!-- Secondary Row: Recent Notes + Quick Analytics Snapshot -->
       <div class="os-grid-2">
         <div class="os-card">
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
@@ -216,12 +347,15 @@ async function renderHomeView(container, topbarRight) {
           </div>
           ${
             pagesCache
-              .slice(0, 6)
+              .slice(0, 5)
               .map(
                 (p) => `
-              <div data-home-page="${esc(p.id)}" style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:7px;cursor:pointer;margin-bottom:3px;" onmouseover="this.style.background='var(--os-hover)'" onmouseout="this.style.background='transparent'">
-                <span style="display:inline-flex;align-items:center;gap:8px;">${renderPageIcon(p.icon, 14)} <strong>${esc(p.title)}</strong></span>
-                <span style="font-size:11.5px;color:var(--os-text-3);">${p.published_post_id ? 'En Blog' : ''}</span>
+              <div data-home-page="${esc(p.id)}" class="dash-event-row" style="cursor:pointer;">
+                <span style="display:inline-flex;align-items:center;gap:9px;min-width:0;flex:1;">
+                  ${renderPageIcon(p.icon, 15)}
+                  <strong style="color:var(--os-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.title)}</strong>
+                </span>
+                <span style="font-size:11px;color:var(--os-text-3);flex-shrink:0;">${p.published_post_id ? '<span class="os-pill os-pill--accent">En Blog</span>' : fmtDateTime(p.updated_at)}</span>
               </div>`
               )
               .join('') || `<p style="color:var(--os-text-3);font-size:13px;">Creá tu primera nota.</p>`
@@ -230,24 +364,27 @@ async function renderHomeView(container, topbarRight) {
 
         <div class="os-card">
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
-            <h3 style="margin:0;font-size:14.5px;display:inline-flex;align-items:center;gap:7px;">${icon('calendar', 15)} Próximos eventos</h3>
-            <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="home-go-cal">Abrir calendario →</button>
+            <h3 style="margin:0;font-size:14.5px;display:inline-flex;align-items:center;gap:7px;">${icon('barChart', 15)} Páginas más vistas (7d)</h3>
+            <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="home-go-stats">Estadísticas →</button>
           </div>
           ${
-            upcomingEvents.length
-              ? upcomingEvents
-                  .map(
-                    (ev) => `
-                  <div style="display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--os-border);">
-                    <span style="width:8px;height:8px;border-radius:99px;background:${esc(ev.color || '#c8f31d')};flex-shrink:0;"></span>
-                    <div style="min-width:0;flex:1;">
-                      <div style="font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(ev.title)}</div>
-                      <div style="font-size:11.5px;color:var(--os-text-3);">${fmtDateTime(ev.start_at)}</div>
-                    </div>
-                  </div>`
-                  )
+            (analytics.topPages || []).length
+              ? (analytics.topPages || [])
+                  .slice(0, 5)
+                  .map((pg) => {
+                    const maxP = Math.max(1, ...(analytics.topPages || []).map((x) => Number(x.views || 0)));
+                    const pct = Math.round((Number(pg.views || 0) / maxP) * 100);
+                    return `
+                    <div style="margin-bottom:10px;">
+                      <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:3px;">
+                        <span style="color:var(--os-text);font-family:var(--font-mono);font-size:12px;">${esc(pg.path)}</span>
+                        <strong>${pg.views} <span style="color:var(--os-text-3);font-weight:400;">(${pg.sessions} ses.)</span></strong>
+                      </div>
+                      <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${pct}%;"></div></div>
+                    </div>`;
+                  })
                   .join('')
-              : `<p style="color:var(--os-text-3);font-size:13px;">Agenda libre por ahora.</p>`
+              : `<p style="color:var(--os-text-3);font-size:13px;margin:6px 0;">Todavía no hay tráfico registrado en los últimos 7 días.</p>`
           }
         </div>
       </div>
@@ -257,16 +394,30 @@ async function renderHomeView(container, topbarRight) {
   document.getElementById('home-new-note').onclick = () => createNewPage();
   document.getElementById('home-add-page').onclick = () => createNewPage();
   document.getElementById('home-open-mail').onclick = () => navigateTo('mail');
+  document.getElementById('home-open-tasks').onclick = () => navigateTo('tasks');
+  document.getElementById('home-go-tasks').onclick = () => navigateTo('tasks');
   document.getElementById('home-go-cal').onclick = () => navigateTo('calendar');
+  document.getElementById('home-go-stats').onclick = () => navigateTo('stats');
   document.getElementById('kpi-stats').onclick = () => navigateTo('stats');
   document.getElementById('kpi-tasks').onclick = () => navigateTo('tasks');
-  document.getElementById('kpi-mail').onclick = () => navigateTo('mail');
+  document.getElementById('kpi-mail').onclick = () => navigateTo('calendar');
   document.getElementById('kpi-notes').onclick = () => {
     if (pagesCache[0]) navigateTo('page', pagesCache[0].id);
     else createNewPage();
   };
   container.querySelectorAll('[data-home-page]').forEach((el) => {
     el.onclick = () => navigateTo('page', el.dataset.homePage);
+  });
+  container.querySelectorAll('[data-home-done]').forEach((btn) => {
+    btn.onclick = () =>
+      withLoading(btn, async () => {
+        await api(`/api/todos/${btn.dataset.homeDone}`, {
+          method: 'PUT',
+          body: { is_completed: true, status: 'done' },
+        });
+        toast('Tarea completada');
+        renderHomeView(container, topbarRight);
+      });
   });
 }
 

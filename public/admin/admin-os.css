@@ -1408,6 +1408,128 @@ a { color: var(--os-accent); text-decoration: none; }
   border-radius: 99px;
 }
 
+/* ─── Executive Home & Analytics Studio ─── */
+.dash-kpi {
+  background: linear-gradient(180deg, rgba(26, 26, 32, 0.92), rgba(18, 18, 22, 0.96));
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  border-radius: 14px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  transition: border-color 0.16s, transform 0.16s;
+}
+.dash-kpi:hover {
+  border-color: rgba(255, 255, 255, 0.16);
+}
+.dash-kpi-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--os-text-3);
+}
+.dash-kpi-num {
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  color: var(--os-text);
+}
+.dash-kpi-sub {
+  font-size: 12px;
+  color: var(--os-text-3);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dash-chart-wrap {
+  width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.dash-chart-wrap::-webkit-scrollbar { display: none; }
+
+.dash-seg-bar {
+  display: flex;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.06);
+  gap: 2px;
+  margin: 10px 0 12px;
+}
+
+.dash-date-badge {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 1.05;
+}
+.dash-date-badge strong {
+  font-size: 14px;
+  color: var(--os-text);
+}
+.dash-date-badge span {
+  font-size: 9.5px;
+  text-transform: uppercase;
+  color: var(--os-accent);
+  font-weight: 700;
+}
+
+.dash-event-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--os-border);
+  font-size: 12.5px;
+}
+.dash-event-row:last-child { border-bottom: none; }
+
+.dash-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+.dash-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.dash-table th {
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--os-text-3);
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--os-border);
+}
+.dash-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+  color: var(--os-text-2);
+  vertical-align: middle;
+}
+.dash-table tr:last-child td { border-bottom: none; }
+
 /* ─── Global Loading Bar & Button Spinners ─── */
 @keyframes os-spin {
   to { transform: rotate(360deg); }
