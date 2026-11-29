@@ -29,7 +29,14 @@ import {
   modifyMailMessage,
 } from './google.js';
 
-const APP_VERSION = '3.0.0';
+import {
+  listGithubRepos,
+  syncGithubIssues,
+  createGithubIssue,
+  updateGithubIssueState,
+} from './github.js';
+
+const APP_VERSION = '3.1.0';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -106,6 +113,7 @@ function formatTodo(row) {
   return {
     ...row,
     is_completed: Boolean(row.is_completed),
+    github_labels: parseTechnologiesInput(row.github_labels),
   };
 }
 
@@ -484,16 +492,36 @@ async function getTodo(id, env) {
 
 async function createTodo(request, env, restFormat = false) {
   const body = await readJsonBody(request);
-  const { task, is_completed, status, priority, due_date, category, notes } = body;
+  const { task, is_completed, status, priority, due_date, category, notes, github_repo } = body;
   if (!task) return jsonResponse({ error: 'Task is required' }, 400);
 
   const completedVal = is_completed || status === 'done' ? 1 : 0;
   const statusVal = status || (completedVal ? 'done' : 'todo');
   const priorityVal = ['low', 'medium', 'high'].includes(priority) ? priority : 'medium';
 
+  let ghInfo = null;
+  if (github_repo && env.GITHUB_TOKEN) {
+    try {
+      ghInfo = await createGithubIssue(env, {
+        repo: String(github_repo).trim(),
+        title: task,
+        body: notes || '',
+      });
+    } catch (err) {
+      return jsonResponse({ error: `Error creando issue en GitHub: ${err.message}` }, 502);
+    }
+  }
+
+  const finalCategory =
+    category && category !== 'General'
+      ? category
+      : ghInfo
+        ? ghInfo.github_repo.split('/').pop()
+        : 'General';
+
   const row = await env.DB.prepare(
-    `INSERT INTO todos (task, is_completed, status, priority, due_date, category, notes)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO todos (task, is_completed, status, priority, due_date, category, notes, github_repo, github_issue_number, github_issue_url, github_state)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      RETURNING *`
   )
     .bind(
@@ -502,8 +530,12 @@ async function createTodo(request, env, restFormat = false) {
       statusVal,
       priorityVal,
       due_date || null,
-      category || 'General',
-      notes || null
+      finalCategory,
+      notes || null,
+      ghInfo?.github_repo || null,
+      ghInfo?.github_issue_number || null,
+      ghInfo?.github_issue_url || null,
+      ghInfo?.github_state || null
     )
     .first();
 
@@ -533,6 +565,21 @@ async function updateTodo(request, env, paramId = null, restFormat = false) {
   const nextDueDate = body.due_date !== undefined ? body.due_date || null : existing.due_date;
   const nextCategory = body.category !== undefined ? body.category || 'General' : existing.category || 'General';
   const nextNotes = body.notes !== undefined ? body.notes || null : existing.notes;
+  let nextGithubState = existing.github_state || null;
+
+  // Sync open/closed state back to GitHub if linked to an issue
+  if (
+    existing.github_repo &&
+    existing.github_issue_number &&
+    Boolean(nextCompleted) !== Boolean(existing.is_completed)
+  ) {
+    try {
+      await updateGithubIssueState(env, existing.github_repo, existing.github_issue_number, Boolean(nextCompleted));
+      nextGithubState = nextCompleted ? 'closed' : 'open';
+    } catch (err) {
+      return jsonResponse({ error: `Error sincronizando estado con GitHub: ${err.message}` }, 502);
+    }
+  }
 
   const row = await env.DB.prepare(
     `UPDATE todos
@@ -543,11 +590,12 @@ async function updateTodo(request, env, paramId = null, restFormat = false) {
          due_date = ?,
          category = ?,
          notes = ?,
+         github_state = ?,
          updated_at = datetime('now')
      WHERE id = ?
      RETURNING *`
   )
-    .bind(nextTask, nextCompleted, nextStatus, nextPriority, nextDueDate, nextCategory, nextNotes, id)
+    .bind(nextTask, nextCompleted, nextStatus, nextPriority, nextDueDate, nextCategory, nextNotes, nextGithubState, id)
     .first();
 
   const todo = formatTodo(row);
@@ -943,15 +991,23 @@ async function handleApi(request, url, env) {
     return method === 'GET' ? handleGoogleCallback(url, env) : methodNotAllowed();
   }
 
-  // ─── Protected Admin OS Routes (Workspace, Calendar, Google, Mail) ────────
+  // ─── Protected Admin OS Routes (Workspace, Calendar, Google, Mail, GitHub) ──
   if (
     route.startsWith('workspace') ||
     route.startsWith('calendar') ||
     route.startsWith('google') ||
-    route.startsWith('mail')
+    route.startsWith('mail') ||
+    route.startsWith('github')
   ) {
     const authErr = await requireAdmin(request, env);
     if (authErr) return authErr;
+
+    if (route === 'github/repos') {
+      return method === 'GET' ? listGithubRepos(env) : methodNotAllowed();
+    }
+    if (route === 'github/sync') {
+      return method === 'POST' ? syncGithubIssues(request, env) : methodNotAllowed();
+    }
 
     if (route === 'workspace/pages') {
       if (method === 'GET') return listWorkspacePages(url, env);
