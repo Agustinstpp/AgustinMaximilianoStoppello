@@ -52,6 +52,7 @@ import {
   handleToggleCommentLike,
   handleDeleteBlogComment,
   handleAdminCommunityStats,
+  handleAdminBlogComments,
 } from './blog-auth.js';
 
 const APP_VERSION = '3.2.0';
@@ -1010,6 +1011,11 @@ async function handleApi(request, url, env) {
     const authErr = await requireAdmin(request, env);
     if (authErr) return authErr;
     return method === 'GET' ? handleAdminCommunityStats(env) : methodNotAllowed();
+  }
+  if (route === 'admin/blog-comments') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    return method === 'GET' ? handleAdminBlogComments(env) : methodNotAllowed();
   }
 
   // ─── Blog Reader Auth, Comments & Likes Routes ────────────────────────────

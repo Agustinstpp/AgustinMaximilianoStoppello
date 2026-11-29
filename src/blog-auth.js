@@ -2,6 +2,7 @@
 // Comments, Likes & Community Analytics
 
 import { signToken, verifyToken, isAdminAuthenticated, createAdminCookieHeader } from './auth.js';
+import { moderateUserContent } from './moderation.js';
 
 const BLOG_SESSION_COOKIE = 'blog_user_session';
 const BLOG_SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
@@ -266,6 +267,11 @@ export async function handleBlogProfileUpdate(request, env) {
     return json({ error: 'Ingresá un tag de alias válido (ej: @tunombre).' }, 400);
   }
 
+  const nameCheck = moderateUserContent(fullName);
+  if (!nameCheck.ok) return json({ error: nameCheck.reason }, 400);
+  const aliasCheck = moderateUserContent(aliasTag, { allowAtPrefix: true });
+  if (!aliasCheck.ok) return json({ error: aliasCheck.reason }, 400);
+
   const updated = await env.DB.prepare(
     `UPDATE blog_users
      SET full_name = ?, alias_tag = ?, last_seen_at = datetime('now')
@@ -400,6 +406,12 @@ export async function handleCreateBlogComment(request, env) {
     return json({ error: 'Escribí un comentario antes de publicar.' }, 400);
   }
 
+  // Enforce strict moderation (no phones, no emails, no profanity in any language)
+  const mod = moderateUserContent(content);
+  if (!mod.ok) {
+    return json({ error: mod.reason }, 400);
+  }
+
   const inserted = await env.DB.prepare(
     `INSERT INTO blog_comments (post_id, user_id, parent_id, kind, content)
      VALUES (?, ?, ?, ?, ?)
@@ -489,4 +501,20 @@ export async function handleAdminCommunityStats(env) {
       totalTimeSec: users.reduce((a, u) => a + u.total_time_sec, 0),
     },
   });
+}
+
+export async function handleAdminBlogComments(env) {
+  const { results } = await env.DB.prepare(
+    `SELECT c.id, c.post_id, c.parent_id, c.kind, c.content, c.created_at,
+            p.title AS post_title,
+            u.full_name, u.alias_tag, u.email, u.picture, u.is_admin,
+            (SELECT COUNT(*) FROM blog_comment_likes cl WHERE cl.comment_id = c.id) AS likes_count
+     FROM blog_comments c
+     JOIN blog_users u ON u.id = c.user_id
+     LEFT JOIN posts p ON p.id = c.post_id
+     ORDER BY c.created_at DESC, c.id DESC
+     LIMIT 80`
+  ).all();
+
+  return json({ comments: results || [] });
 }

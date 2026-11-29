@@ -250,8 +250,13 @@ export async function renderPostsView(container, topbarRight, openModal) {
   topbarRight.innerHTML = `<button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-new-post">+ Nuevo artículo</button>`;
 
   async function load() {
-    const { posts } = await api('/api/get-posts?include_hidden=true');
+    const [{ posts }, commData] = await Promise.all([
+      api('/api/get-posts?include_hidden=true'),
+      api('/api/admin/blog-comments').catch(() => ({ comments: [] })),
+    ]);
     cache = posts || [];
+    const comments = commData.comments || [];
+
     container.innerHTML = `
       <h2 style="margin:0 0 6px;font-size:19px;">Artículos del Blog (${cache.length})</h2>
       <p style="margin:0 0 16px;font-size:12.5px;color:var(--os-text-3);">Tip: también podés redactar en el editor estilo Notion (Mis Notas) y usar <strong>Publicar al Blog</strong> en un clic.</p>
@@ -278,7 +283,90 @@ export async function renderPostsView(container, topbarRight, openModal) {
               .join('')
           : `<p style="color:var(--os-text-3);">No hay artículos todavía.</p>`
       }
+
+      <div class="os-card" style="margin-top:24px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:14px;">
+          <div>
+            <h3 style="margin:0;font-size:15.5px;">Moderación de Comentarios (${comments.length})</h3>
+            <span style="font-size:12px;color:var(--os-text-3);">Filtro automático activo: bloquea teléfonos, correos y groserías en múltiples idiomas.</span>
+          </div>
+        </div>
+        ${
+          comments.length
+            ? comments
+                .map(
+                  (c) => `
+                <div class="os-list-row" style="margin-bottom:8px;align-items:flex-start;">
+                  <div style="flex:1;min-width:0;">
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+                      <strong style="font-size:13.5px;">${esc(c.full_name)}</strong>
+                      <span class="os-pill os-pill--purple">${esc(c.alias_tag || '@lector')}</span>
+                      ${c.is_admin ? `<span class="os-pill os-pill--accent">Admin</span>` : ''}
+                      <span class="os-pill">${esc(c.kind || 'general')}</span>
+                      <span style="font-size:11.5px;color:var(--os-text-3);">en <strong>${esc(c.post_title || `Post #${c.post_id}`)}</strong> · ${fmtDateTime(c.created_at)}</span>
+                    </div>
+                    <div style="font-size:13px;color:var(--os-text-2);white-space:pre-wrap;line-height:1.5;">${esc(c.content)}</div>
+                  </div>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;">
+                    <button type="button" class="os-btn os-btn-sm" data-adm-like="${c.id}" title="Dar Me gusta">♥ ${c.likes_count || 0}</button>
+                    <button type="button" class="os-btn os-btn-accent os-btn-sm" data-adm-reply="${c.id}" data-adm-post="${c.post_id}">Responder</button>
+                    <button type="button" class="os-btn os-btn-danger os-btn-sm" data-adm-del="${c.id}">Borrar</button>
+                  </div>
+                </div>`
+                )
+                .join('')
+            : `<p style="color:var(--os-text-3);font-size:13px;margin:0;">Todavía no hay comentarios en los artículos.</p>`
+        }
+      </div>
     `;
+
+    container.querySelectorAll('[data-adm-like]').forEach((b) => {
+      b.onclick = () =>
+        withLoading(b, async () => {
+          await api('/api/blog/comment-like', { method: 'POST', body: { comment_id: Number(b.dataset.admLike) } });
+          toast('Me gusta actualizado');
+          await load();
+        });
+    });
+
+    container.querySelectorAll('[data-adm-reply]').forEach((b) => {
+      b.onclick = () => {
+        const parentId = Number(b.dataset.admReply);
+        const postId = Number(b.dataset.admPost);
+        openModal({
+          title: 'Responder comentario como Admin',
+          body: `
+            <div class="os-field">
+              <label>Tu respuesta (se publicará con insignia Admin)</label>
+              <textarea class="os-textarea" id="adm-reply-txt" rows="4" placeholder="Escribí tu respuesta…"></textarea>
+            </div>
+          `,
+          confirmText: 'Publicar respuesta',
+          onConfirm: async () => {
+            const content = document.getElementById('adm-reply-txt').value.trim();
+            if (!content) { toast('Escribí una respuesta', 'err'); return false; }
+            await api('/api/blog/comments', {
+              method: 'POST',
+              body: { post_id: postId, parent_id: parentId, kind: 'general', content },
+            });
+            toast('Respuesta publicada');
+            await load();
+            return true;
+          },
+        });
+      };
+    });
+
+    container.querySelectorAll('[data-adm-del]').forEach((b) => {
+      b.onclick = () => {
+        if (!confirm('¿Eliminar permanentemente este comentario?')) return;
+        withLoading(b, async () => {
+          await api(`/api/blog/comments/${b.dataset.admDel}`, { method: 'DELETE' });
+          toast('Comentario eliminado');
+          await load();
+        });
+      };
+    });
 
     container.querySelectorAll('[data-post-vis]').forEach((b) => {
       b.onclick = async () => {
