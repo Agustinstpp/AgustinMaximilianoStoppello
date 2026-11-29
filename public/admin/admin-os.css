@@ -910,10 +910,12 @@ a { color: var(--os-accent); text-decoration: none; }
 }
 .mail-iframe {
   width: 100%;
-  min-height: 460px;
+  height: calc(100vh - 220px);
+  min-height: 480px;
   border: 1px solid var(--os-border);
   border-radius: 8px;
   background: #ffffff;
+  display: block;
 }
 
 /* ─── Kanban / Tasks ─── */

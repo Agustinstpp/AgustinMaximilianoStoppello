@@ -333,14 +333,37 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
             </div>
           </div>
         </div>
-        <div class="mail-reader-body">
-          ${
-            message.html
-              ? `<iframe class="mail-iframe" sandbox="allow-popups allow-popups-to-escape-sandbox" srcdoc="${esc(message.html)}"></iframe>`
-              : `<pre style="white-space:pre-wrap;font-family:inherit;font-size:14px;line-height:1.65;margin:0;color:var(--os-text);">${esc(message.text || message.snippet)}</pre>`
-          }
-        </div>
+        <div class="mail-reader-body" id="mail-reader-body"></div>
       `;
+
+      const bodyHost = document.getElementById('mail-reader-body');
+      if (message.html) {
+        const iframe = document.createElement('iframe');
+        iframe.className = 'mail-iframe';
+        iframe.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
+        const hasBase = /<base\s/i.test(message.html);
+        const docHtml = hasBase
+          ? message.html
+          : `<base target="_blank"><style>body{margin:16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.55;color:#111;background:#fff;word-break:break-word;}img{max-width:100%;height:auto;}</style>${message.html}`;
+        iframe.srcdoc = docHtml;
+        bodyHost.appendChild(iframe);
+      } else {
+        const pre = document.createElement('pre');
+        pre.style.cssText = 'white-space:pre-wrap;font-family:inherit;font-size:14px;line-height:1.65;margin:0;color:var(--os-text);word-break:break-word;';
+        pre.textContent = message.text || message.snippet || '(Correo sin contenido de texto)';
+        bodyHost.appendChild(pre);
+      }
+
+      if (message.attachments && message.attachments.length) {
+        const attBox = document.createElement('div');
+        attBox.style.cssText = 'margin-top:14px;display:flex;flex-wrap:wrap;gap:8px;';
+        attBox.innerHTML = message.attachments
+          .map(
+            (a) => `<span class="os-pill">${esc(a.filename)} (${Math.max(1, Math.round((a.size || 0) / 1024))} KB)</span>`
+          )
+          .join('');
+        bodyHost.appendChild(attBox);
+      }
 
       document.getElementById('mr-reply').onclick = () => openComposeModal(message);
 

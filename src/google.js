@@ -30,8 +30,9 @@ async function readJson(request) {
 function base64UrlDecodeUtf8(str) {
   if (!str) return '';
   try {
-    const padded = str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4);
-    const binary = atob(padded);
+    let b64 = String(str).replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4 !== 0) b64 += '=';
+    const binary = atob(b64);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
     return new TextDecoder('utf-8').decode(bytes);
@@ -256,6 +257,7 @@ function getHeader(headers, name) {
 
 function extractBodyParts(payload, result = { html: '', text: '', attachments: [] }) {
   if (!payload) return result;
+  const mime = String(payload.mimeType || '').toLowerCase();
   if (payload.filename && payload.body?.attachmentId) {
     result.attachments.push({
       filename: payload.filename,
@@ -264,9 +266,9 @@ function extractBodyParts(payload, result = { html: '', text: '', attachments: [
       attachmentId: payload.body.attachmentId,
     });
   }
-  if (payload.mimeType === 'text/html' && payload.body?.data && !result.html) {
+  if (mime.startsWith('text/html') && payload.body?.data && !result.html) {
     result.html = base64UrlDecodeUtf8(payload.body.data);
-  } else if (payload.mimeType === 'text/plain' && payload.body?.data && !result.text) {
+  } else if (mime.startsWith('text/plain') && payload.body?.data && !result.text) {
     result.text = base64UrlDecodeUtf8(payload.body.data);
   }
   if (Array.isArray(payload.parts)) {
@@ -360,7 +362,9 @@ export async function listMailMessages(url, env) {
   }
 
   const isLoadingMore = Boolean(rawTokens);
-  const perAccountMax = accountId === 'all' && accounts.length > 1 ? Math.ceil(max / accounts.length) + 5 : max;
+  // Keep total outbound subrequests safely under Worker limits (max 50/request)
+  const safeMax = accountId === 'all' && accounts.length > 1 ? Math.min(12, Math.ceil(max / accounts.length)) : Math.min(24, max);
+  const perAccountMax = safeMax;
   const messages = [];
   const errors = [];
   const nextPageTokens = {};
