@@ -10,6 +10,9 @@ let selectedAccountId = 'all';
 let selectedFolder = 'INBOX';
 let searchQuery = '';
 let messagesCache = [];
+let nextPageTokens = {};
+let hasMoreMail = false;
+let mailErrors = [];
 let activeMsg = null;
 
 function shortSender(from) {
@@ -188,31 +191,31 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
     });
   }
 
-  async function loadMessages() {
+  function renderMessagesList() {
     const listEl = document.getElementById('mail-list-scroll');
     if (!listEl) return;
 
-    if (!accounts.length) {
-      listEl.innerHTML = `<div style="padding:22px;color:var(--os-text-3);font-size:13px;">Conectá tu Gmail Personal y/o Empresa para ver tus correos acá.</div>`;
+    const errorsHtml = mailErrors.length
+      ? mailErrors
+          .map(
+            (er) => `
+          <div style="margin:10px;padding:10px 12px;border-radius:8px;background:rgba(255,92,92,0.1);border:1px solid rgba(255,92,92,0.35);font-size:12px;color:#fca5a5;line-height:1.5;">
+            <strong>${esc(er.label)} (${esc(er.email)}):</strong><br>${esc(er.error)}
+          </div>`
+          )
+          .join('')
+      : '';
+
+    if (!messagesCache.length) {
+      listEl.innerHTML =
+        errorsHtml ||
+        `<div style="padding:22px;color:var(--os-text-3);font-size:13px;">No hay correos en esta vista.</div>`;
       return;
     }
 
-    listEl.innerHTML = `<div style="padding:20px;color:var(--os-text-3);font-size:13px;">Cargando correos…</div>`;
-    try {
-      const qs = new URLSearchParams({
-        account_id: selectedAccountId,
-        folder: selectedFolder,
-        q: searchQuery,
-      });
-      const data = await api(`/api/mail/messages?${qs.toString()}`);
-      messagesCache = data.messages || [];
-
-      if (!messagesCache.length) {
-        listEl.innerHTML = `<div style="padding:22px;color:var(--os-text-3);font-size:13px;">No hay correos en esta vista.</div>`;
-        return;
-      }
-
-      listEl.innerHTML = messagesCache
+    listEl.innerHTML =
+      errorsHtml +
+      messagesCache
         .map(
           (m) => `
           <div class="mail-row ${m.unread ? 'unread' : ''} ${activeMsg?.id === m.id ? 'active' : ''}" data-mail-id="${esc(m.id)}" data-mail-acc="${esc(m.accountId)}">
@@ -227,11 +230,67 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
             <div class="mail-row-snippet">${esc(m.snippet)}</div>
           </div>`
         )
-        .join('');
+        .join('') +
+      (hasMoreMail
+        ? `<div style="padding:12px;text-align:center;">
+             <button type="button" class="os-btn os-btn-sm" id="btn-mail-load-more" style="width:100%;">Cargar más correos (${messagesCache.length} cargados)</button>
+           </div>`
+        : `<div style="padding:12px;text-align:center;font-size:11.5px;color:var(--os-text-3);">Fin del historial (${messagesCache.length} correos)</div>`);
 
-      listEl.querySelectorAll('.mail-row').forEach((row) => {
-        row.onclick = () => openMessage(row.dataset.mailAcc, row.dataset.mailId);
+    listEl.querySelectorAll('.mail-row').forEach((row) => {
+      row.onclick = () => openMessage(row.dataset.mailAcc, row.dataset.mailId);
+    });
+
+    document.getElementById('btn-mail-load-more')?.addEventListener('click', () => loadMessages(true));
+  }
+
+  async function loadMessages(append = false) {
+    const listEl = document.getElementById('mail-list-scroll');
+    if (!listEl) return;
+
+    if (!accounts.length) {
+      listEl.innerHTML = `<div style="padding:22px;color:var(--os-text-3);font-size:13px;">Conectá tu Gmail Personal y/o Empresa para ver tus correos acá.</div>`;
+      return;
+    }
+
+    if (!append) {
+      messagesCache = [];
+      nextPageTokens = {};
+      hasMoreMail = false;
+      mailErrors = [];
+      listEl.innerHTML = `<div style="padding:20px;color:var(--os-text-3);font-size:13px;">Cargando correos…</div>`;
+    } else {
+      const btn = document.getElementById('btn-mail-load-more');
+      if (btn) { btn.disabled = true; btn.textContent = 'Cargando más…'; }
+    }
+
+    try {
+      const qs = new URLSearchParams({
+        account_id: selectedAccountId,
+        folder: selectedFolder,
+        q: searchQuery,
+        max: '30',
       });
+      if (append && Object.keys(nextPageTokens).length) {
+        qs.set('page_tokens', JSON.stringify(nextPageTokens));
+      }
+      const data = await api(`/api/mail/messages?${qs.toString()}`);
+      mailErrors = data.errors || [];
+      nextPageTokens = data.nextPageTokens || {};
+      hasMoreMail = Boolean(data.hasMore);
+
+      const incoming = data.messages || [];
+      if (append) {
+        const seen = new Set(messagesCache.map((m) => `${m.accountId}:${m.id}`));
+        for (const m of incoming) {
+          if (!seen.has(`${m.accountId}:${m.id}`)) messagesCache.push(m);
+        }
+        messagesCache.sort((a, b) => b.internalDate - a.internalDate);
+      } else {
+        messagesCache = incoming;
+      }
+
+      renderMessagesList();
     } catch (err) {
       listEl.innerHTML = `<div style="padding:20px;color:#ff8a8a;font-size:13px;">${esc(err.message)}</div>`;
     }
@@ -397,8 +456,9 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
                   )
                   .join('')}
               </select>
-              <select class="os-select" id="mail-folder-filter" style="padding:6px 8px;font-size:12px;width:120px;">
+              <select class="os-select" id="mail-folder-filter" style="padding:6px 8px;font-size:12px;width:128px;">
                 <option value="INBOX" ${selectedFolder === 'INBOX' ? 'selected' : ''}>Recibidos</option>
+                <option value="ALL" ${selectedFolder === 'ALL' ? 'selected' : ''}>Todos</option>
                 <option value="STARRED" ${selectedFolder === 'STARRED' ? 'selected' : ''}>Destacados</option>
                 <option value="SENT" ${selectedFolder === 'SENT' ? 'selected' : ''}>Enviados</option>
                 <option value="TRASH" ${selectedFolder === 'TRASH' ? 'selected' : ''}>Papelera</option>

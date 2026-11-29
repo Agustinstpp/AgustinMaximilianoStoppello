@@ -277,7 +277,7 @@ function extractBodyParts(payload, result = { html: '', text: '', attachments: [
   return result;
 }
 
-async function fetchAccountMessages(env, account, { folder, q, max }) {
+async function fetchAccountMessages(env, account, { folder, q, max, pageToken }) {
   const token = await getValidAccessToken(env, account);
   const listUrl = new URL('https://gmail.googleapis.com/gmail/v1/users/me/messages');
   listUrl.searchParams.set('maxResults', String(max));
@@ -286,6 +286,9 @@ async function fetchAccountMessages(env, account, { folder, q, max }) {
   }
   if (q) {
     listUrl.searchParams.set('q', q);
+  }
+  if (pageToken) {
+    listUrl.searchParams.set('pageToken', pageToken);
   }
 
   const listRes = await fetch(listUrl.toString(), {
@@ -297,7 +300,7 @@ async function fetchAccountMessages(env, account, { folder, q, max }) {
   }
 
   const ids = (listData.messages || []).slice(0, max);
-  if (!ids.length) return [];
+  if (!ids.length) return { items: [], nextPageToken: null };
 
   const details = await Promise.all(
     ids.map(async (m) => {
@@ -326,14 +329,23 @@ async function fetchAccountMessages(env, account, { folder, q, max }) {
     })
   );
 
-  return details.filter(Boolean);
+  return {
+    items: details.filter(Boolean),
+    nextPageToken: listData.nextPageToken || null,
+  };
 }
 
 export async function listMailMessages(url, env) {
   const accountId = url.searchParams.get('account_id') || 'all';
   const folder = url.searchParams.get('folder') || 'INBOX';
   const q = (url.searchParams.get('q') || '').trim();
-  const max = Math.max(5, Math.min(30, parseInt(url.searchParams.get('max'), 10) || 18));
+  const max = Math.max(10, Math.min(50, parseInt(url.searchParams.get('max'), 10) || 25));
+
+  let pageTokensMap = {};
+  const rawTokens = url.searchParams.get('page_tokens');
+  if (rawTokens) {
+    try { pageTokensMap = JSON.parse(rawTokens); } catch { pageTokensMap = {}; }
+  }
 
   const { results: accounts } = await env.DB.prepare(
     accountId === 'all'
@@ -344,18 +356,30 @@ export async function listMailMessages(url, env) {
     .all();
 
   if (!accounts || !accounts.length) {
-    return json({ messages: [], errors: [], accountsCount: 0 });
+    return json({ messages: [], errors: [], nextPageTokens: {}, hasMore: false, accountsCount: 0 });
   }
 
-  const perAccountMax = accountId === 'all' && accounts.length > 1 ? Math.ceil(max / accounts.length) + 4 : max;
+  const isLoadingMore = Boolean(rawTokens);
+  const perAccountMax = accountId === 'all' && accounts.length > 1 ? Math.ceil(max / accounts.length) + 5 : max;
   const messages = [];
   const errors = [];
+  const nextPageTokens = {};
 
   await Promise.all(
     accounts.map(async (acc) => {
+      // When paginating, skip accounts that already reached the end
+      if (isLoadingMore && !pageTokensMap[acc.id]) return;
       try {
-        const items = await fetchAccountMessages(env, acc, { folder, q, max: perAccountMax });
-        messages.push(...items);
+        const res = await fetchAccountMessages(env, acc, {
+          folder,
+          q,
+          max: perAccountMax,
+          pageToken: pageTokensMap[acc.id] || null,
+        });
+        messages.push(...res.items);
+        if (res.nextPageToken) {
+          nextPageTokens[acc.id] = res.nextPageToken;
+        }
       } catch (err) {
         errors.push({ email: acc.email, label: acc.label, error: err.message });
       }
@@ -365,8 +389,10 @@ export async function listMailMessages(url, env) {
   messages.sort((a, b) => b.internalDate - a.internalDate);
 
   return json({
-    messages: messages.slice(0, max),
+    messages,
     errors,
+    nextPageTokens,
+    hasMore: Object.keys(nextPageTokens).length > 0,
     accountsCount: accounts.length,
   });
 }
