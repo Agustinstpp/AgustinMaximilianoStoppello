@@ -1,4 +1,35 @@
-const APP_VERSION = '2.16.1';
+import {
+  handleAdminLogin,
+  handleAdminLogout,
+  handleAdminSession,
+  requireAdmin,
+} from './auth.js';
+import {
+  listWorkspacePages,
+  getWorkspacePage,
+  createWorkspacePage,
+  updateWorkspacePage,
+  deleteWorkspacePage,
+  publishWorkspacePageToBlog,
+} from './workspace.js';
+import {
+  listCalendarEvents,
+  createCalendarEvent,
+  updateCalendarEvent,
+  deleteCalendarEvent,
+} from './calendar.js';
+import {
+  handleGoogleAuthUrl,
+  handleGoogleCallback,
+  listGoogleAccounts,
+  deleteGoogleAccount,
+  listMailMessages,
+  getMailMessage,
+  sendMailMessage,
+  modifyMailMessage,
+} from './google.js';
+
+const APP_VERSION = '3.0.0';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -452,15 +483,28 @@ async function getTodo(id, env) {
 }
 
 async function createTodo(request, env, restFormat = false) {
-  const { task, is_completed } = await readJsonBody(request);
+  const body = await readJsonBody(request);
+  const { task, is_completed, status, priority, due_date, category, notes } = body;
   if (!task) return jsonResponse({ error: 'Task is required' }, 400);
 
+  const completedVal = is_completed || status === 'done' ? 1 : 0;
+  const statusVal = status || (completedVal ? 'done' : 'todo');
+  const priorityVal = ['low', 'medium', 'high'].includes(priority) ? priority : 'medium';
+
   const row = await env.DB.prepare(
-    `INSERT INTO todos (task, is_completed)
-     VALUES (?, ?)
+    `INSERT INTO todos (task, is_completed, status, priority, due_date, category, notes)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
      RETURNING *`
   )
-    .bind(task, is_completed ? 1 : 0)
+    .bind(
+      task,
+      completedVal,
+      statusVal,
+      priorityVal,
+      due_date || null,
+      category || 'General',
+      notes || null
+    )
     .first();
 
   const todo = formatTodo(row);
@@ -477,18 +521,33 @@ async function updateTodo(request, env, paramId = null, restFormat = false) {
   if (!existing) return jsonResponse({ error: 'Todo not found' }, 404);
 
   const nextTask = body.task !== undefined ? body.task : existing.task;
-  const nextCompleted =
+  let nextStatus = body.status !== undefined ? body.status : existing.status || 'todo';
+  let nextCompleted =
     body.is_completed !== undefined ? (body.is_completed ? 1 : 0) : existing.is_completed;
+  if (body.status !== undefined && body.is_completed === undefined) {
+    nextCompleted = nextStatus === 'done' ? 1 : 0;
+  } else if (body.is_completed !== undefined && body.status === undefined) {
+    nextStatus = nextCompleted ? 'done' : existing.status === 'done' ? 'todo' : existing.status || 'todo';
+  }
+  const nextPriority = body.priority !== undefined ? body.priority : existing.priority || 'medium';
+  const nextDueDate = body.due_date !== undefined ? body.due_date || null : existing.due_date;
+  const nextCategory = body.category !== undefined ? body.category || 'General' : existing.category || 'General';
+  const nextNotes = body.notes !== undefined ? body.notes || null : existing.notes;
 
   const row = await env.DB.prepare(
     `UPDATE todos
      SET task = ?,
          is_completed = ?,
+         status = ?,
+         priority = ?,
+         due_date = ?,
+         category = ?,
+         notes = ?,
          updated_at = datetime('now')
      WHERE id = ?
      RETURNING *`
   )
-    .bind(nextTask, nextCompleted, id)
+    .bind(nextTask, nextCompleted, nextStatus, nextPriority, nextDueDate, nextCategory, nextNotes, id)
     .first();
 
   const todo = formatTodo(row);
@@ -867,6 +926,90 @@ async function handleApi(request, url, env) {
 
   const route = url.pathname.replace(/^\/api\/?/, '').replace(/\/$/, '');
   const method = request.method;
+
+  // ─── Admin OS Auth Routes ─────────────────────────────────────────────────
+  if (route === 'admin/login') {
+    return method === 'POST' ? handleAdminLogin(request, url, env) : methodNotAllowed();
+  }
+  if (route === 'admin/logout') {
+    return method === 'POST' ? handleAdminLogout(url) : methodNotAllowed();
+  }
+  if (route === 'admin/session') {
+    return method === 'GET' ? handleAdminSession(request, env) : methodNotAllowed();
+  }
+
+  // Google OAuth callback (verified by HMAC state)
+  if (route === 'google/callback') {
+    return method === 'GET' ? handleGoogleCallback(url, env) : methodNotAllowed();
+  }
+
+  // ─── Protected Admin OS Routes (Workspace, Calendar, Google, Mail) ────────
+  if (
+    route.startsWith('workspace') ||
+    route.startsWith('calendar') ||
+    route.startsWith('google') ||
+    route.startsWith('mail')
+  ) {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+
+    if (route === 'workspace/pages') {
+      if (method === 'GET') return listWorkspacePages(url, env);
+      if (method === 'POST') return createWorkspacePage(request, env);
+      return methodNotAllowed();
+    }
+    if (route.startsWith('workspace/pages/')) {
+      const rest = route.slice('workspace/pages/'.length).split('/');
+      const pageId = rest[0];
+      if (rest.length === 2 && rest[1] === 'publish') {
+        return method === 'POST' ? publishWorkspacePageToBlog(pageId, request, env) : methodNotAllowed();
+      }
+      if (rest.length === 1) {
+        if (method === 'GET') return getWorkspacePage(pageId, env);
+        if (method === 'PUT' || method === 'PATCH') return updateWorkspacePage(pageId, request, env);
+        if (method === 'DELETE') return deleteWorkspacePage(pageId, env);
+        return methodNotAllowed();
+      }
+    }
+
+    if (route === 'calendar/events') {
+      if (method === 'GET') return listCalendarEvents(url, env);
+      if (method === 'POST') return createCalendarEvent(request, env);
+      return methodNotAllowed();
+    }
+    if (route.startsWith('calendar/events/')) {
+      const eventId = route.slice('calendar/events/'.length);
+      if (method === 'PUT' || method === 'PATCH') return updateCalendarEvent(eventId, request, env);
+      if (method === 'DELETE') return deleteCalendarEvent(eventId, url, env);
+      return methodNotAllowed();
+    }
+
+    if (route === 'google/auth-url') {
+      return method === 'GET' ? handleGoogleAuthUrl(url, env) : methodNotAllowed();
+    }
+    if (route === 'google/accounts') {
+      return method === 'GET' ? listGoogleAccounts(url, env) : methodNotAllowed();
+    }
+    if (route.startsWith('google/accounts/')) {
+      const accId = route.slice('google/accounts/'.length);
+      return method === 'DELETE' ? deleteGoogleAccount(accId, env) : methodNotAllowed();
+    }
+
+    if (route === 'mail/messages') {
+      return method === 'GET' ? listMailMessages(url, env) : methodNotAllowed();
+    }
+    if (route === 'mail/message') {
+      return method === 'GET' ? getMailMessage(url, env) : methodNotAllowed();
+    }
+    if (route === 'mail/send') {
+      return method === 'POST' ? sendMailMessage(request, env) : methodNotAllowed();
+    }
+    if (route === 'mail/modify') {
+      return method === 'POST' ? modifyMailMessage(request, env) : methodNotAllowed();
+    }
+
+    return jsonResponse({ error: 'Admin OS endpoint not found' }, 404);
+  }
 
   // Legacy RPC-style routes used by admin.html, blog.html, and js/*-client.js
   switch (route) {

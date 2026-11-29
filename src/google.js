@@ -1,0 +1,654 @@
+// Multi-account Google OAuth 2.0 + Gmail API + Google Calendar API for Cloudflare Workers
+
+import { signToken, verifyToken } from './auth.js';
+
+const GOOGLE_SCOPES = [
+  'openid',
+  'email',
+  'profile',
+  'https://www.googleapis.com/auth/gmail.modify',
+  'https://www.googleapis.com/auth/gmail.send',
+  'https://www.googleapis.com/auth/calendar',
+].join(' ');
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+  });
+}
+
+async function readJson(request) {
+  try {
+    const text = await request.text();
+    return text ? JSON.parse(text) : {};
+  } catch {
+    return {};
+  }
+}
+
+function base64UrlDecodeUtf8(str) {
+  if (!str) return '';
+  try {
+    const padded = str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4);
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new TextDecoder('utf-8').decode(bytes);
+  } catch {
+    return '';
+  }
+}
+
+function base64UrlEncodeUtf8(str) {
+  const bytes = new TextEncoder().encode(str);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function encodeMimeHeader(value) {
+  // Encode non-ASCII subjects cleanly using RFC 2047 UTF-8 Base64
+  if (/^[\x20-\x7E]*$/.test(value)) return value;
+  const bytes = new TextEncoder().encode(value);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return `=?UTF-8?B?${btoa(binary)}?=`;
+}
+
+function getRedirectUri(url, env) {
+  if (env.GOOGLE_REDIRECT_URI) return env.GOOGLE_REDIRECT_URI;
+  return `${url.origin}/api/google/callback`;
+}
+
+// ─── OAuth Flow ───────────────────────────────────────────────────────────────
+
+export async function handleGoogleAuthUrl(url, env) {
+  if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
+    return json(
+      {
+        error: 'Google OAuth no está configurado todavía en Cloudflare Workers.',
+        needsSetup: true,
+        redirectUri: getRedirectUri(url, env),
+      },
+      400
+    );
+  }
+
+  const label = (url.searchParams.get('label') || 'Personal').trim().slice(0, 32);
+  const state = await signToken(
+    { label, nonce: crypto.randomUUID(), exp: Date.now() + 1000 * 60 * 15 },
+    env
+  );
+
+  const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+  authUrl.searchParams.set('client_id', env.GOOGLE_CLIENT_ID);
+  authUrl.searchParams.set('redirect_uri', getRedirectUri(url, env));
+  authUrl.searchParams.set('response_type', 'code');
+  authUrl.searchParams.set('scope', GOOGLE_SCOPES);
+  authUrl.searchParams.set('access_type', 'offline');
+  authUrl.searchParams.set('prompt', 'consent select_account');
+  authUrl.searchParams.set('state', state);
+
+  return json({ url: authUrl.toString() });
+}
+
+export async function handleGoogleCallback(url, env) {
+  const error = url.searchParams.get('error');
+  if (error) {
+    return Response.redirect(`${url.origin}/admin.html?google_error=${encodeURIComponent(error)}#mail`, 302);
+  }
+
+  const code = url.searchParams.get('code');
+  const stateToken = url.searchParams.get('state');
+  const stateData = await verifyToken(stateToken, env);
+
+  if (!code || !stateData) {
+    return Response.redirect(`${url.origin}/admin.html?google_error=invalid_state#mail`, 302);
+  }
+
+  const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      code,
+      client_id: env.GOOGLE_CLIENT_ID,
+      client_secret: env.GOOGLE_CLIENT_SECRET,
+      redirect_uri: getRedirectUri(url, env),
+      grant_type: 'authorization_code',
+    }),
+  });
+
+  const tokenData = await tokenRes.json();
+  if (!tokenRes.ok || !tokenData.access_token) {
+    const msg = tokenData.error_description || tokenData.error || 'token_exchange_failed';
+    return Response.redirect(`${url.origin}/admin.html?google_error=${encodeURIComponent(msg)}#mail`, 302);
+  }
+
+  const userRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+    headers: { Authorization: `Bearer ${tokenData.access_token}` },
+  });
+  const userInfo = await userRes.json();
+  if (!userInfo.email) {
+    return Response.redirect(`${url.origin}/admin.html?google_error=no_email#mail`, 302);
+  }
+
+  const expiresAt = Date.now() + (Number(tokenData.expires_in) || 3600) * 1000;
+  const label = stateData.label || 'Personal';
+
+  const existing = await env.DB.prepare('SELECT id, refresh_token FROM google_accounts WHERE email = ?')
+    .bind(userInfo.email)
+    .first();
+
+  if (existing) {
+    await env.DB.prepare(
+      `UPDATE google_accounts
+       SET label = ?, name = ?, picture = ?, access_token = ?,
+           refresh_token = COALESCE(?, refresh_token),
+           expires_at = ?, scopes = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    )
+      .bind(
+        label,
+        userInfo.name || userInfo.email,
+        userInfo.picture || null,
+        tokenData.access_token,
+        tokenData.refresh_token || null,
+        expiresAt,
+        tokenData.scope || GOOGLE_SCOPES,
+        existing.id
+      )
+      .run();
+  } else {
+    const id = crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO google_accounts (id, label, email, name, picture, access_token, refresh_token, expires_at, scopes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+      .bind(
+        id,
+        label,
+        userInfo.email,
+        userInfo.name || userInfo.email,
+        userInfo.picture || null,
+        tokenData.access_token,
+        tokenData.refresh_token || null,
+        expiresAt,
+        tokenData.scope || GOOGLE_SCOPES
+      )
+      .run();
+  }
+
+  return Response.redirect(
+    `${url.origin}/admin.html?google_connected=${encodeURIComponent(userInfo.email)}#mail`,
+    302
+  );
+}
+
+// ─── Account Management & Token Refresh ──────────────────────────────────────
+
+export async function listGoogleAccounts(url, env) {
+  const { results } = await env.DB.prepare(
+    `SELECT id, label, email, name, picture, expires_at, created_at, updated_at
+     FROM google_accounts ORDER BY created_at ASC`
+  ).all();
+
+  return json({
+    configured: Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
+    redirectUri: getRedirectUri(url, env),
+    accounts: results || [],
+  });
+}
+
+export async function deleteGoogleAccount(id, env) {
+  if (!id) return json({ error: 'Account ID required' }, 400);
+  await env.DB.prepare('DELETE FROM google_accounts WHERE id = ?').bind(id).run();
+  return json({ ok: true, id });
+}
+
+async function getValidAccessToken(env, account) {
+  if (account.access_token && Date.now() < Number(account.expires_at) - 120000) {
+    return account.access_token;
+  }
+
+  if (!account.refresh_token) {
+    throw new Error(`La sesión de ${account.email} expiró. Reconectá la cuenta.`);
+  }
+
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: env.GOOGLE_CLIENT_ID,
+      client_secret: env.GOOGLE_CLIENT_SECRET,
+      refresh_token: account.refresh_token,
+      grant_type: 'refresh_token',
+    }),
+  });
+
+  const data = await res.json();
+  if (!res.ok || !data.access_token) {
+    throw new Error(`No se pudo renovar el token de ${account.email}. Reconectá la cuenta.`);
+  }
+
+  const nextExpiresAt = Date.now() + (Number(data.expires_in) || 3600) * 1000;
+  await env.DB.prepare(
+    `UPDATE google_accounts SET access_token = ?, expires_at = ?, updated_at = datetime('now') WHERE id = ?`
+  )
+    .bind(data.access_token, nextExpiresAt, account.id)
+    .run();
+
+  return data.access_token;
+}
+
+async function getAccountById(env, accountId) {
+  const row = await env.DB.prepare('SELECT * FROM google_accounts WHERE id = ?').bind(accountId).first();
+  if (!row) throw new Error('Cuenta de Google no encontrada.');
+  return row;
+}
+
+// ─── Gmail API Proxy ──────────────────────────────────────────────────────────
+
+function getHeader(headers, name) {
+  const found = (headers || []).find((h) => h.name.toLowerCase() === name.toLowerCase());
+  return found ? found.value : '';
+}
+
+function extractBodyParts(payload, result = { html: '', text: '', attachments: [] }) {
+  if (!payload) return result;
+  if (payload.filename && payload.body?.attachmentId) {
+    result.attachments.push({
+      filename: payload.filename,
+      mimeType: payload.mimeType,
+      size: payload.body.size || 0,
+      attachmentId: payload.body.attachmentId,
+    });
+  }
+  if (payload.mimeType === 'text/html' && payload.body?.data && !result.html) {
+    result.html = base64UrlDecodeUtf8(payload.body.data);
+  } else if (payload.mimeType === 'text/plain' && payload.body?.data && !result.text) {
+    result.text = base64UrlDecodeUtf8(payload.body.data);
+  }
+  if (Array.isArray(payload.parts)) {
+    for (const part of payload.parts) {
+      extractBodyParts(part, result);
+    }
+  }
+  return result;
+}
+
+async function fetchAccountMessages(env, account, { folder, q, max }) {
+  const token = await getValidAccessToken(env, account);
+  const listUrl = new URL('https://gmail.googleapis.com/gmail/v1/users/me/messages');
+  listUrl.searchParams.set('maxResults', String(max));
+  if (folder && folder !== 'ALL') {
+    listUrl.searchParams.set('labelIds', folder);
+  }
+  if (q) {
+    listUrl.searchParams.set('q', q);
+  }
+
+  const listRes = await fetch(listUrl.toString(), {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const listData = await listRes.json();
+  if (!listRes.ok) {
+    throw new Error(listData.error?.message || `Error leyendo Gmail de ${account.email}`);
+  }
+
+  const ids = (listData.messages || []).slice(0, max);
+  if (!ids.length) return [];
+
+  const details = await Promise.all(
+    ids.map(async (m) => {
+      const mUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date`;
+      const r = await fetch(mUrl, { headers: { Authorization: `Bearer ${token}` } });
+      if (!r.ok) return null;
+      const d = await r.json();
+      const headers = d.payload?.headers || [];
+      const labels = d.labelIds || [];
+      return {
+        id: d.id,
+        threadId: d.threadId,
+        accountId: account.id,
+        accountLabel: account.label,
+        accountEmail: account.email,
+        from: getHeader(headers, 'From'),
+        to: getHeader(headers, 'To'),
+        subject: getHeader(headers, 'Subject') || '(Sin asunto)',
+        date: getHeader(headers, 'Date'),
+        internalDate: Number(d.internalDate || 0),
+        snippet: d.snippet || '',
+        unread: labels.includes('UNREAD'),
+        starred: labels.includes('STARRED'),
+        labels,
+      };
+    })
+  );
+
+  return details.filter(Boolean);
+}
+
+export async function listMailMessages(url, env) {
+  const accountId = url.searchParams.get('account_id') || 'all';
+  const folder = url.searchParams.get('folder') || 'INBOX';
+  const q = (url.searchParams.get('q') || '').trim();
+  const max = Math.max(5, Math.min(30, parseInt(url.searchParams.get('max'), 10) || 18));
+
+  const { results: accounts } = await env.DB.prepare(
+    accountId === 'all'
+      ? 'SELECT * FROM google_accounts ORDER BY created_at ASC'
+      : 'SELECT * FROM google_accounts WHERE id = ?'
+  )
+    .bind(...(accountId === 'all' ? [] : [accountId]))
+    .all();
+
+  if (!accounts || !accounts.length) {
+    return json({ messages: [], errors: [], accountsCount: 0 });
+  }
+
+  const perAccountMax = accountId === 'all' && accounts.length > 1 ? Math.ceil(max / accounts.length) + 4 : max;
+  const messages = [];
+  const errors = [];
+
+  await Promise.all(
+    accounts.map(async (acc) => {
+      try {
+        const items = await fetchAccountMessages(env, acc, { folder, q, max: perAccountMax });
+        messages.push(...items);
+      } catch (err) {
+        errors.push({ email: acc.email, label: acc.label, error: err.message });
+      }
+    })
+  );
+
+  messages.sort((a, b) => b.internalDate - a.internalDate);
+
+  return json({
+    messages: messages.slice(0, max),
+    errors,
+    accountsCount: accounts.length,
+  });
+}
+
+export async function getMailMessage(url, env) {
+  const accountId = url.searchParams.get('account_id');
+  const messageId = url.searchParams.get('id');
+  if (!accountId || !messageId) {
+    return json({ error: 'account_id e id son obligatorios' }, 400);
+  }
+
+  try {
+    const account = await getAccountById(env, accountId);
+    const token = await getValidAccessToken(env, account);
+
+    const res = await fetch(
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}?format=full`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    const d = await res.json();
+    if (!res.ok) {
+      return json({ error: d.error?.message || 'No se pudo cargar el correo' }, res.status);
+    }
+
+    const headers = d.payload?.headers || [];
+    const labels = d.labelIds || [];
+    const body = extractBodyParts(d.payload);
+
+    // Mark as read automatically if unread
+    if (labels.includes('UNREAD')) {
+      fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}/modify`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ removeLabelIds: ['UNREAD'] }),
+      }).catch(() => {});
+    }
+
+    return json({
+      message: {
+        id: d.id,
+        threadId: d.threadId,
+        accountId: account.id,
+        accountLabel: account.label,
+        accountEmail: account.email,
+        from: getHeader(headers, 'From'),
+        to: getHeader(headers, 'To'),
+        cc: getHeader(headers, 'Cc'),
+        subject: getHeader(headers, 'Subject') || '(Sin asunto)',
+        date: getHeader(headers, 'Date'),
+        messageIdHeader: getHeader(headers, 'Message-ID') || getHeader(headers, 'Message-Id'),
+        snippet: d.snippet || '',
+        html: body.html,
+        text: body.text,
+        attachments: body.attachments,
+        unread: false,
+        starred: labels.includes('STARRED'),
+        labels,
+      },
+    });
+  } catch (err) {
+    return json({ error: err.message }, 502);
+  }
+}
+
+export async function sendMailMessage(request, env) {
+  const body = await readJson(request);
+  const { account_id, to, subject, text, threadId, inReplyTo } = body;
+
+  if (!account_id || !to || !subject) {
+    return json({ error: 'Cuenta, destinatario y asunto son obligatorios.' }, 400);
+  }
+
+  try {
+    const account = await getAccountById(env, account_id);
+    const token = await getValidAccessToken(env, account);
+
+    const headerLines = [
+      `From: ${account.name ? `${encodeMimeHeader(account.name)} <${account.email}>` : account.email}`,
+      `To: ${to}`,
+      `Subject: ${encodeMimeHeader(subject)}`,
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset="UTF-8"',
+    ];
+    if (inReplyTo) {
+      headerLines.push(`In-Reply-To: ${inReplyTo}`);
+      headerLines.push(`References: ${inReplyTo}`);
+    }
+
+    const rawMime = `${headerLines.join('\r\n')}\r\n\r\n${text || ''}`;
+    const payload = { raw: base64UrlEncodeUtf8(rawMime) };
+    if (threadId) payload.threadId = threadId;
+
+    const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const data = await res.json();
+    if (!res.ok) {
+      return json({ error: data.error?.message || 'Error enviando correo' }, res.status);
+    }
+
+    return json({ ok: true, id: data.id, threadId: data.threadId }, 201);
+  } catch (err) {
+    return json({ error: err.message }, 502);
+  }
+}
+
+export async function modifyMailMessage(request, env) {
+  const body = await readJson(request);
+  const { account_id, id, action } = body;
+  if (!account_id || !id || !action) {
+    return json({ error: 'account_id, id y action son obligatorios' }, 400);
+  }
+
+  try {
+    const account = await getAccountById(env, account_id);
+    const token = await getValidAccessToken(env, account);
+
+    if (action === 'trash') {
+      const res = await fetch(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}/trash`,
+        { method: 'POST', headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!res.ok) throw new Error('Error moviendo a papelera');
+      return json({ ok: true });
+    }
+
+    const mod = { addLabelIds: [], removeLabelIds: [] };
+    if (action === 'mark_read') mod.removeLabelIds.push('UNREAD');
+    if (action === 'mark_unread') mod.addLabelIds.push('UNREAD');
+    if (action === 'star') mod.addLabelIds.push('STARRED');
+    if (action === 'unstar') mod.removeLabelIds.push('STARRED');
+    if (action === 'archive') mod.removeLabelIds.push('INBOX');
+
+    const res = await fetch(
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}/modify`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(mod),
+      }
+    );
+    if (!res.ok) throw new Error('Error actualizando etiquetas');
+    return json({ ok: true });
+  } catch (err) {
+    return json({ error: err.message }, 502);
+  }
+}
+
+// ─── Google Calendar API ──────────────────────────────────────────────────────
+
+export async function fetchAllGoogleCalendarEvents(env, timeMin, timeMax) {
+  const { results: accounts } = await env.DB.prepare(
+    'SELECT * FROM google_accounts ORDER BY created_at ASC'
+  ).all();
+
+  if (!accounts || !accounts.length) return { events: [], errors: [] };
+
+  const events = [];
+  const errors = [];
+  const palette = ['#60a5fa', '#a78bfa', '#34d399', '#f472b6'];
+
+  await Promise.all(
+    accounts.map(async (acc, idx) => {
+      try {
+        const token = await getValidAccessToken(env, acc);
+        const calUrl = new URL('https://www.googleapis.com/calendar/v3/calendars/primary/events');
+        calUrl.searchParams.set('singleEvents', 'true');
+        calUrl.searchParams.set('orderBy', 'startTime');
+        calUrl.searchParams.set('maxResults', '120');
+        calUrl.searchParams.set('timeMin', new Date(timeMin).toISOString());
+        calUrl.searchParams.set('timeMax', new Date(timeMax).toISOString());
+
+        const res = await fetch(calUrl.toString(), {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error?.message || 'Error leyendo Google Calendar');
+
+        const color = palette[idx % palette.length];
+        for (const item of data.items || []) {
+          const isAllDay = Boolean(item.start?.date && !item.start?.dateTime);
+          events.push({
+            id: `gcal-${acc.id}-${item.id}`,
+            google_account_id: acc.id,
+            google_event_id: item.id,
+            account_label: acc.label,
+            account_email: acc.email,
+            title: item.summary || '(Sin título)',
+            description: item.description || '',
+            location: item.location || '',
+            start_at: item.start?.dateTime || (item.start?.date ? `${item.start.date}T00:00:00` : ''),
+            end_at: item.end?.dateTime || item.end?.date || null,
+            all_day: isAllDay,
+            color,
+            source: 'google',
+            kind: 'google',
+            htmlLink: item.htmlLink || null,
+          });
+        }
+      } catch (err) {
+        errors.push({ email: acc.email, label: acc.label, error: err.message });
+      }
+    })
+  );
+
+  return { events, errors };
+}
+
+export async function createGoogleCalendarEvent(env, accountId, eventData) {
+  const account = await getAccountById(env, accountId);
+  const token = await getValidAccessToken(env, account);
+
+  const body = {
+    summary: eventData.title,
+    description: eventData.description || '',
+    location: eventData.location || '',
+  };
+
+  if (eventData.all_day) {
+    const startDate = String(eventData.start_at).slice(0, 10);
+    const endDate = eventData.end_at ? String(eventData.end_at).slice(0, 10) : startDate;
+    body.start = { date: startDate };
+    body.end = { date: endDate };
+  } else {
+    const startIso = new Date(eventData.start_at).toISOString();
+    const endIso = eventData.end_at
+      ? new Date(eventData.end_at).toISOString()
+      : new Date(new Date(eventData.start_at).getTime() + 3600000).toISOString();
+    body.start = { dateTime: startIso };
+    body.end = { dateTime: endIso };
+  }
+
+  const res = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error?.message || 'Error creando evento en Google');
+
+  return {
+    id: `gcal-${account.id}-${data.id}`,
+    google_account_id: account.id,
+    google_event_id: data.id,
+    account_label: account.label,
+    account_email: account.email,
+    title: data.summary,
+    description: data.description || '',
+    location: data.location || '',
+    start_at: data.start?.dateTime || `${data.start?.date}T00:00:00`,
+    end_at: data.end?.dateTime || data.end?.date || null,
+    all_day: Boolean(eventData.all_day),
+    color: '#60a5fa',
+    source: 'google',
+    kind: 'google',
+  };
+}
+
+export async function deleteGoogleCalendarEvent(env, accountId, eventId) {
+  const account = await getAccountById(env, accountId);
+  const token = await getValidAccessToken(env, account);
+
+  const res = await fetch(
+    `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(eventId)}`,
+    { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } }
+  );
+  if (!res.ok && res.status !== 404) {
+    throw new Error('No se pudo eliminar el evento de Google Calendar');
+  }
+}
