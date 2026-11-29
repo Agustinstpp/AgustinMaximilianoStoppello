@@ -871,7 +871,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     window.history.replaceState({}, '', window.location.pathname + window.location.hash);
   }
 
-  // Bind Admin Google Login button (restricted to agustinst.code@gmail.com)
+  // Bind Admin Google Login button (exclusively Google for agustinst.code@gmail.com)
   document.getElementById('btn-admin-google-login')?.addEventListener('click', () => {
     const btn = document.getElementById('btn-admin-google-login');
     const errEl = document.getElementById('os-login-err');
@@ -885,23 +885,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     }, 'Conectando con Google…');
   });
-
-  // Bind login form
-  document.getElementById('os-login-form').onsubmit = (e) => {
-    e.preventDefault();
-    const btn = e.target.querySelector('button[type="submit"]');
-    const pwd = document.getElementById('os-login-pwd').value;
-    const errEl = document.getElementById('os-login-err');
-    errEl.textContent = '';
-    withLoading(btn, async () => {
-      try {
-        await api('/api/admin/login', { method: 'POST', body: { password: pwd } });
-        await unlockWorkspace();
-      } catch (err) {
-        errEl.textContent = err.message || 'Contraseña incorrecta.';
-      }
-    }, 'Ingresando…');
-  };
 
   // Bind navigation (sidebar + mobile bottom nav)
   document.querySelectorAll('[data-nav-view]').forEach((btn) => {

@@ -165,6 +165,7 @@
   <script src="js/hacker-loader.js"></script>
   <script src="js/markdown.js"></script>
   <script src="js/quote-share.js"></script>
+  <script src="js/blog-social.js"></script>
   <script>
     function esc(t) {
       const d = document.createElement('div');
@@ -238,6 +239,7 @@
             <div class="detail-actions">${actionsHtml}</div>
           </div>
           ${caseStudyHtml}
+          <div id="blog-social-root"></div>
         `;
 
         if (hasToc && window.initTocScrollSpy) {
@@ -284,6 +286,18 @@
                 </a>
               `).join('');
           }
+        }
+        if (window.BlogSocial) {
+          window.BlogSocial.loadPost(
+            {
+              id: project.id,
+              title: project.title,
+              summary: project.description || '',
+              cover_url: project.image_url || '',
+              author: 'Agustín Stoppello',
+            },
+            'project'
+          );
         }
       } catch (err) {
         root.innerHTML = `<h2>No se encontró el proyecto</h2><p style="margin:12px 0 24px;color:var(--text-secondary)">${esc(err.message)}</p><a href="/proyect.html" class="btn btn-accent">Ver todos los proyectos</a>`;

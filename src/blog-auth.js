@@ -302,53 +302,64 @@ export async function handleBlogHeartbeat(request, env) {
   return json({ ok: true, tracked: true });
 }
 
-// ─── Blog Comments & Likes ────────────────────────────────────────────────────
+// ─── Blog & Project Comments & Likes ──────────────────────────────────────────
 
 export async function handleGetPostSocial(url, request, env) {
   const postId = parseInt(url.searchParams.get('post_id'), 10);
+  const targetType = url.searchParams.get('type') === 'project' ? 'project' : 'post';
   if (!postId) return json({ error: 'post_id requerido' }, 400);
 
   const user = await getCurrentBlogUser(request, env);
   const uid = user ? user.id : '';
+  const viewerIsAdmin = Boolean(user && user.is_admin);
+
+  const likesTable = targetType === 'project' ? 'project_likes' : 'blog_post_likes';
+  const likesCol = targetType === 'project' ? 'project_id' : 'post_id';
 
   const [postLikesRow, myPostLikeRow, commentsRes] = await Promise.all([
-    env.DB.prepare('SELECT COUNT(*) AS cnt FROM blog_post_likes WHERE post_id = ?').bind(postId).first(),
+    env.DB.prepare(`SELECT COUNT(*) AS cnt FROM ${likesTable} WHERE ${likesCol} = ?`).bind(postId).first(),
     uid
-      ? env.DB.prepare('SELECT 1 AS ok FROM blog_post_likes WHERE post_id = ? AND user_id = ?')
+      ? env.DB.prepare(`SELECT 1 AS ok FROM ${likesTable} WHERE ${likesCol} = ? AND user_id = ?`)
           .bind(postId, uid)
           .first()
       : Promise.resolve(null),
     env.DB.prepare(
-      `SELECT c.id, c.post_id, c.user_id, c.parent_id, c.kind, c.content, c.created_at,
+      `SELECT c.id, c.post_id, c.target_type, c.user_id, c.parent_id, c.kind, c.content, c.created_at,
               u.full_name, u.alias_tag, u.picture, u.is_admin,
               (SELECT COUNT(*) FROM blog_comment_likes cl WHERE cl.comment_id = c.id) AS likes_count,
               (SELECT COUNT(*) FROM blog_comment_likes cl WHERE cl.comment_id = c.id AND cl.user_id = ?) AS liked_by_me
        FROM blog_comments c
        JOIN blog_users u ON u.id = c.user_id
-       WHERE c.post_id = ?
+       WHERE c.post_id = ? AND c.target_type = ?
        ORDER BY c.created_at ASC, c.id ASC`
     )
-      .bind(uid, postId)
+      .bind(uid, postId, targetType)
       .all(),
   ]);
 
-  const comments = (commentsRes.results || []).map((c) => ({
-    id: c.id,
-    post_id: c.post_id,
-    parent_id: c.parent_id || null,
-    kind: c.kind || 'general',
-    content: c.content,
-    created_at: c.created_at,
-    likes_count: Number(c.likes_count || 0),
-    liked_by_me: Boolean(c.liked_by_me),
-    can_delete: Boolean(user && (user.is_admin || user.id === c.user_id)),
-    author: {
-      full_name: c.full_name,
-      alias_tag: c.alias_tag || '@lector',
-      picture: c.picture || null,
-      is_admin: Boolean(c.is_admin),
-    },
-  }));
+  const comments = (commentsRes.results || []).map((c) => {
+    const authorIsAdmin = Boolean(c.is_admin);
+    return {
+      id: c.id,
+      post_id: c.post_id,
+      target_type: c.target_type || 'post',
+      parent_id: c.parent_id || null,
+      kind: c.kind || 'general',
+      content: c.content,
+      created_at: c.created_at,
+      likes_count: Number(c.likes_count || 0),
+      liked_by_me: Boolean(c.liked_by_me),
+      can_delete: Boolean(user && (user.is_admin || user.id === c.user_id)),
+      author: {
+        // Guests only expose alias_tag publicly; real_name is ONLY exposed to the Admin
+        alias_tag: c.alias_tag || '@anonimo',
+        full_name: authorIsAdmin ? c.full_name : null,
+        real_name: viewerIsAdmin ? c.full_name : null,
+        picture: authorIsAdmin ? c.picture || null : null,
+        is_admin: authorIsAdmin,
+      },
+    };
+  });
 
   return json({
     likesCount: Number(postLikesRow?.cnt || 0),
@@ -363,26 +374,30 @@ export async function handleTogglePostLike(request, env) {
 
   const body = await readJson(request);
   const postId = parseInt(body.post_id, 10);
+  const targetType = body.type === 'project' ? 'project' : 'post';
   if (!postId) return json({ error: 'post_id requerido' }, 400);
 
-  const existing = await env.DB.prepare('SELECT 1 FROM blog_post_likes WHERE post_id = ? AND user_id = ?')
+  const likesTable = targetType === 'project' ? 'project_likes' : 'blog_post_likes';
+  const likesCol = targetType === 'project' ? 'project_id' : 'post_id';
+
+  const existing = await env.DB.prepare(`SELECT 1 FROM ${likesTable} WHERE ${likesCol} = ? AND user_id = ?`)
     .bind(postId, user.id)
     .first();
 
   let liked = false;
   if (existing) {
-    await env.DB.prepare('DELETE FROM blog_post_likes WHERE post_id = ? AND user_id = ?')
+    await env.DB.prepare(`DELETE FROM ${likesTable} WHERE ${likesCol} = ? AND user_id = ?`)
       .bind(postId, user.id)
       .run();
     liked = false;
   } else {
-    await env.DB.prepare('INSERT INTO blog_post_likes (post_id, user_id) VALUES (?, ?)')
+    await env.DB.prepare(`INSERT INTO ${likesTable} (${likesCol}, user_id) VALUES (?, ?)`)
       .bind(postId, user.id)
       .run();
     liked = true;
   }
 
-  const row = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM blog_post_likes WHERE post_id = ?')
+  const row = await env.DB.prepare(`SELECT COUNT(*) AS cnt FROM ${likesTable} WHERE ${likesCol} = ?`)
     .bind(postId)
     .first();
 
@@ -398,6 +413,7 @@ export async function handleCreateBlogComment(request, env) {
 
   const body = await readJson(request);
   const postId = parseInt(body.post_id, 10);
+  const targetType = body.type === 'project' ? 'project' : 'post';
   const parentId = body.parent_id ? parseInt(body.parent_id, 10) : null;
   const kind = ['duda', 'consulta', 'feedback', 'general'].includes(body.kind) ? body.kind : 'general';
   const content = String(body.content || '').trim().slice(0, 2000);
@@ -413,11 +429,11 @@ export async function handleCreateBlogComment(request, env) {
   }
 
   const inserted = await env.DB.prepare(
-    `INSERT INTO blog_comments (post_id, user_id, parent_id, kind, content)
-     VALUES (?, ?, ?, ?, ?)
+    `INSERT INTO blog_comments (post_id, target_type, user_id, parent_id, kind, content)
+     VALUES (?, ?, ?, ?, ?, ?)
      RETURNING *`
   )
-    .bind(postId, user.id, parentId, kind, content)
+    .bind(postId, targetType, user.id, parentId, kind, content)
     .first();
 
   await env.DB.prepare(`UPDATE blog_users SET last_seen_at = datetime('now') WHERE id = ?`).bind(user.id).run();
@@ -505,13 +521,14 @@ export async function handleAdminCommunityStats(env) {
 
 export async function handleAdminBlogComments(env) {
   const { results } = await env.DB.prepare(
-    `SELECT c.id, c.post_id, c.parent_id, c.kind, c.content, c.created_at,
-            p.title AS post_title,
+    `SELECT c.id, c.post_id, c.target_type, c.parent_id, c.kind, c.content, c.created_at,
+            CASE WHEN c.target_type = 'project' THEN pr.title ELSE p.title END AS post_title,
             u.full_name, u.alias_tag, u.email, u.picture, u.is_admin,
             (SELECT COUNT(*) FROM blog_comment_likes cl WHERE cl.comment_id = c.id) AS likes_count
      FROM blog_comments c
      JOIN blog_users u ON u.id = c.user_id
-     LEFT JOIN posts p ON p.id = c.post_id
+     LEFT JOIN posts p ON c.target_type = 'post' AND p.id = c.post_id
+     LEFT JOIN projects pr ON c.target_type = 'project' AND pr.id = c.post_id
      ORDER BY c.created_at DESC, c.id DESC
      LIMIT 80`
   ).all();
