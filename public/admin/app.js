@@ -301,6 +301,7 @@ async function navigateTo(view, pageId = null) {
     btn.classList.toggle('active', btn.dataset.bnavView === view);
   });
   document.getElementById('btn-bnav-more')?.classList.toggle('active', !primaryMobileViews.has(view));
+  requestAnimationFrame(() => moveLiquidIndicator(true));
   renderSidebarTree();
 
   const container = document.getElementById('os-content');
@@ -417,12 +418,188 @@ function openCommandPalette() {
   render('');
 }
 
+// ─── iOS Liquid Glass Sliding Pill & Mobile Topbar Action Sheet ───────────────
+
+function moveLiquidIndicator(withGlide = false) {
+  const nav = document.getElementById('os-bottom-nav');
+  const indicator = document.getElementById('os-bnav-indicator');
+  if (!nav || !indicator || window.innerWidth > 960) return;
+
+  const activeBtn = nav.querySelector('.os-bnav-item.active') || nav.querySelector('.os-bnav-item');
+  if (!activeBtn) return;
+
+  const navRect = nav.getBoundingClientRect();
+  const btnRect = activeBtn.getBoundingClientRect();
+  const offsetX = btnRect.left - navRect.left;
+
+  if (withGlide) {
+    indicator.classList.add('is-gliding');
+    clearTimeout(moveLiquidIndicator._t);
+    moveLiquidIndicator._t = setTimeout(() => indicator.classList.remove('is-gliding'), 360);
+  }
+  indicator.style.transform = `translate3d(${offsetX}px, 0, 0)`;
+}
+
+function initLiquidBottomNav() {
+  const nav = document.getElementById('os-bottom-nav');
+  const indicator = document.getElementById('os-bnav-indicator');
+  if (!nav || !indicator) return;
+
+  let dragging = false;
+  let startX = 0;
+  let hoveredBtn = null;
+
+  const getItems = () => Array.from(nav.querySelectorAll('.os-bnav-item'));
+
+  nav.addEventListener(
+    'touchstart',
+    (e) => {
+      if (window.innerWidth > 960 || !e.touches.length) return;
+      startX = e.touches[0].clientX;
+      dragging = false;
+      hoveredBtn = null;
+    },
+    { passive: true }
+  );
+
+  nav.addEventListener(
+    'touchmove',
+    (e) => {
+      if (window.innerWidth > 960 || !e.touches.length) return;
+      const touchX = e.touches[0].clientX;
+      if (!dragging && Math.abs(touchX - startX) < 10) return;
+      dragging = true;
+      indicator.classList.add('is-dragging');
+
+      const navRect = nav.getBoundingClientRect();
+      const pad = 9;
+      const indW = indicator.offsetWidth || 48;
+      const clampedX = Math.max(pad, Math.min(navRect.width - indW - pad, touchX - navRect.left - indW / 2));
+      indicator.style.transform = `translate3d(${clampedX}px, 0, 0) scaleX(1.16) scaleY(0.94)`;
+
+      const items = getItems();
+      let closest = null;
+      let bestDist = Infinity;
+      for (const item of items) {
+        const r = item.getBoundingClientRect();
+        const d = Math.abs(touchX - (r.left + r.width / 2));
+        if (d < bestDist) {
+          bestDist = d;
+          closest = item;
+        }
+      }
+      hoveredBtn = closest;
+      items.forEach((it) => it.classList.toggle('active', it === closest));
+    },
+    { passive: true }
+  );
+
+  nav.addEventListener('touchend', () => {
+    if (!dragging) return;
+    dragging = false;
+    indicator.classList.remove('is-dragging');
+    if (hoveredBtn) {
+      if (hoveredBtn.id === 'btn-bnav-more') {
+        moveLiquidIndicator(true);
+        openMoreSheet();
+      } else if (hoveredBtn.dataset.bnavView) {
+        navigateTo(hoveredBtn.dataset.bnavView);
+      }
+    } else {
+      moveLiquidIndicator(true);
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    moveLiquidIndicator(false);
+    syncMobileTopbarActions();
+  });
+}
+
+function syncMobileTopbarActions() {
+  const topbarRight = document.getElementById('os-topbar-right');
+  const mobileBtn = document.getElementById('btn-mobile-actions');
+  if (!topbarRight || !mobileBtn) return;
+
+  const isMobile = window.innerWidth <= 960;
+  const controls = topbarRight.querySelectorAll('button, select, a');
+
+  if (isMobile && controls.length >= 2) {
+    topbarRight.classList.add('has-mobile-sheet');
+    mobileBtn.classList.add('visible');
+    mobileBtn.style.display = 'inline-flex';
+  } else {
+    topbarRight.classList.remove('has-mobile-sheet');
+    mobileBtn.classList.remove('visible');
+    mobileBtn.style.display = 'none';
+  }
+}
+
+function openTopbarActionsSheet() {
+  const topbarRight = document.getElementById('os-topbar-right');
+  const backdrop = document.getElementById('os-more-backdrop');
+  const sheetTitle = document.querySelector('#os-more-sheet .os-sheet-head strong');
+  const body = document.getElementById('os-more-body');
+  if (!topbarRight || !backdrop || !body) return;
+
+  if (sheetTitle) sheetTitle.textContent = 'Acciones del panel';
+  body.innerHTML = '';
+
+  const list = document.createElement('div');
+  list.className = 'os-actions-sheet-list';
+
+  topbarRight.querySelectorAll('select').forEach((origSelect) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'os-field';
+    wrap.style.marginBottom = '4px';
+    if (origSelect.title) {
+      const lbl = document.createElement('label');
+      lbl.textContent = origSelect.title;
+      wrap.appendChild(lbl);
+    }
+    const clone = document.createElement('select');
+    clone.className = 'os-select';
+    clone.innerHTML = origSelect.innerHTML;
+    clone.value = origSelect.value;
+    clone.onchange = () => {
+      origSelect.value = clone.value;
+      origSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    wrap.appendChild(clone);
+    list.appendChild(wrap);
+  });
+
+  topbarRight.querySelectorAll('button').forEach((origBtn) => {
+    const item = document.createElement('button');
+    item.type = 'button';
+    const isAccent = origBtn.classList.contains('os-btn-accent');
+    const isDanger = origBtn.classList.contains('os-btn-danger') || origBtn.classList.contains('is-danger');
+    item.className = `os-action-sheet-item ${isAccent ? 'is-accent' : ''} ${isDanger ? 'is-danger' : ''}`;
+
+    const svgEl = origBtn.querySelector('svg');
+    const iconHtml = svgEl ? svgEl.outerHTML : icon('sparkles', 16);
+    const labelText = (origBtn.textContent || '').trim() || origBtn.title || 'Acción';
+
+    item.innerHTML = `${iconHtml}<span>${esc(labelText)}</span>`;
+    item.onclick = () => {
+      backdrop.classList.remove('open');
+      origBtn.click();
+    };
+    list.appendChild(item);
+  });
+
+  body.appendChild(list);
+  backdrop.classList.add('open');
+}
+
 // ─── Mobile "Más" Bottom Sheet ────────────────────────────────────────────────
 
 function openMoreSheet() {
   const backdrop = document.getElementById('os-more-backdrop');
+  const sheetTitle = document.querySelector('#os-more-sheet .os-sheet-head strong');
   const body = document.getElementById('os-more-body');
   if (!backdrop || !body) return;
+  if (sheetTitle) sheetTitle.textContent = 'Más funciones';
 
   body.innerHTML = `
     <div class="os-sheet-grid">
@@ -561,6 +738,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   document.getElementById('btn-bnav-more')?.addEventListener('click', openMoreSheet);
+  document.getElementById('btn-mobile-actions')?.addEventListener('click', openTopbarActionsSheet);
+  initLiquidBottomNav();
+
+  // Observe topbar controls so mobile automatically collapses 2+ controls into the "Acciones" sheet
+  const topbarRightEl = document.getElementById('os-topbar-right');
+  if (topbarRightEl) {
+    const obs = new MutationObserver(() => syncMobileTopbarActions());
+    obs.observe(topbarRightEl, { childList: true, subtree: true });
+  }
   const moreBackdrop = document.getElementById('os-more-backdrop');
   document.getElementById('btn-more-close')?.addEventListener('click', () => moreBackdrop?.classList.remove('open'));
   moreBackdrop?.addEventListener('click', (e) => {
