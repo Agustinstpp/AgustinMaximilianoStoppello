@@ -1,7 +1,15 @@
-// Dual-Account Gmail Client (Personal + Empresa) + Convert Email to Note / Task / Calendar Event
+// Dual-Account Gmail Client (Gmail-inspired UX in agustinst.code aesthetic)
 
 import { api, esc, toast } from './api.js';
 import { icon } from './icons.js';
+
+const FOLDERS = [
+  { key: 'INBOX', label: 'Recibidos' },
+  { key: 'STARRED', label: 'Destacados' },
+  { key: 'SENT', label: 'Enviados' },
+  { key: 'ALL', label: 'Todos' },
+  { key: 'TRASH', label: 'Papelera' },
+];
 
 let accounts = [];
 let googleConfigured = false;
@@ -35,9 +43,11 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
   container.classList.add('os-content--flush');
 
   topbarRight.innerHTML = `
-    <button type="button" class="os-btn os-btn-sm" id="btn-mail-accounts">${icon('settings', 14)} Cuentas Google</button>
-    <button type="button" class="os-btn os-btn-sm" id="btn-mail-refresh">${icon('refresh', 14)} Actualizar</button>
-    <button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-mail-compose">${icon('penTool', 14)} Redactar</button>
+    <div class="os-toolbar-group">
+      <button type="button" class="os-icon-action" id="btn-mail-refresh" title="Actualizar correos">${icon('refresh', 15)}</button>
+      <button type="button" class="os-icon-action" id="btn-mail-accounts" title="Administrar cuentas de Google">${icon('settings', 15)}</button>
+    </div>
+    <button type="button" class="os-btn os-btn-accent os-btn-pill" id="btn-mail-compose">${icon('penTool', 14)} Redactar</button>
   `;
 
   async function loadAccounts() {
@@ -59,7 +69,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
 
   function openAccountsModal() {
     openModal({
-      title: 'Cuentas de Google conectadas (Gmail + Calendar)',
+      title: 'Cuentas de Google conectadas',
       wide: true,
       body: `
         <div style="margin-bottom:16px;">
@@ -76,34 +86,16 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
                         <div style="font-size:12px;color:var(--os-text-3);">${esc(a.email)}</div>
                       </div>
                     </div>
-                    <button type="button" class="os-btn os-btn-danger os-btn-sm" data-disconnect-acc="${esc(a.id)}">Desconectar</button>
+                    <button type="button" class="os-btn os-btn-danger os-btn-sm os-btn-pill" data-disconnect-acc="${esc(a.id)}">Desconectar</button>
                   </div>`
                   )
                   .join('')
               : `<p style="color:var(--os-text-2);font-size:13px;">Todavía no conectaste ninguna cuenta de Google.</p>`
           }
         </div>
-
-        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:18px;">
-          <button type="button" class="os-btn os-btn-accent" id="modal-connect-personal" ${googleConfigured ? '' : 'disabled'}>+ Conectar Google Personal (@gmail.com)</button>
-          <button type="button" class="os-btn" id="modal-connect-empresa" ${googleConfigured ? '' : 'disabled'}>+ Conectar Google Empresa (@gmail.com)</button>
-        </div>
-
-        <div class="os-card" style="background:var(--os-bg);font-size:12.5px;color:var(--os-text-2);line-height:1.6;">
-          <div style="font-weight:700;color:var(--os-text);margin-bottom:8px;">
-            ${googleConfigured ? 'Credenciales OAuth configuradas' : 'Cómo activar Google OAuth (solo se hace 1 vez, gratis)'}
-          </div>
-          <ol style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:5px;">
-            <li>Entrá a <strong>Google Cloud Console</strong> → creá un proyecto → activá <strong>Gmail API</strong> y <strong>Google Calendar API</strong>.</li>
-            <li>En <strong>OAuth consent screen</strong> elegí <em>External</em> y agregá tus dos correos <code>@gmail.com</code> en <strong>Test users</strong>.</li>
-            <li>En <strong>Credentials → Create OAuth Client ID (Web application)</strong> agregá este Redirect URI exacto:<br>
-              <code style="color:var(--os-accent);word-break:break-all;">${esc(redirectUri)}</code>
-            </li>
-            <li>Cargá las variables secretas del servidor:<br>
-              <code>npx wrangler secret put GOOGLE_CLIENT_ID</code><br>
-              <code>npx wrangler secret put GOOGLE_CLIENT_SECRET</code>
-            </li>
-          </ol>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <button type="button" class="os-btn os-btn-accent os-btn-pill" id="modal-connect-personal" ${googleConfigured ? '' : 'disabled'}>+ Conectar Google Personal</button>
+          <button type="button" class="os-btn os-btn-pill" id="modal-connect-empresa" ${googleConfigured ? '' : 'disabled'}>+ Conectar Google Empresa</button>
         </div>
       `,
       confirmText: 'Cerrar',
@@ -138,10 +130,10 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
       : '';
 
     openModal({
-      title: replyTo ? 'Responder correo' : 'Nuevo correo',
+      title: replyTo ? 'Responder correo' : 'Mensaje nuevo',
       body: `
         <div class="os-field">
-          <label>Enviar desde</label>
+          <label>De</label>
           <select class="os-select" id="cmp-acc">
             ${accounts
               .map(
@@ -156,14 +148,14 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
         </div>
         <div class="os-field">
           <label>Asunto *</label>
-          <input type="text" class="os-input" id="cmp-subject" value="${esc(defaultSubject)}" placeholder="Asunto del correo">
+          <input type="text" class="os-input" id="cmp-subject" value="${esc(defaultSubject)}" placeholder="Asunto">
         </div>
         <div class="os-field">
           <label>Mensaje</label>
           <textarea class="os-textarea" id="cmp-body" rows="8" placeholder="Escribí tu mensaje…"></textarea>
         </div>
       `,
-      confirmText: 'Enviar correo',
+      confirmText: 'Enviar',
       onConfirm: async () => {
         const account_id = document.getElementById('cmp-acc').value;
         const to = document.getElementById('cmp-to').value.trim();
@@ -184,11 +176,41 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
             inReplyTo: replyTo?.messageIdHeader || null,
           },
         });
-        toast('¡Correo enviado!');
-        loadMessages();
+        toast('Correo enviado');
+        loadMessages(false);
         return true;
       },
     });
+  }
+
+  async function quickModify(accountId, id, action, successMsg) {
+    try {
+      await api('/api/mail/modify', {
+        method: 'POST',
+        body: { account_id: accountId, id, action },
+      });
+      if (successMsg) toast(successMsg);
+      if (action === 'archive' || action === 'trash') {
+        messagesCache = messagesCache.filter((m) => !(m.id === id && m.accountId === accountId));
+        if (activeMsg?.id === id) {
+          activeMsg = null;
+          const reader = document.getElementById('mail-reader-pane');
+          if (reader) reader.innerHTML = `<div style="padding:40px;color:var(--os-text-3);font-size:13.5px;">Seleccioná un correo de la lista para leerlo.</div>`;
+        }
+        renderMessagesList();
+      } else if (action === 'star' || action === 'unstar') {
+        const m = messagesCache.find((x) => x.id === id && x.accountId === accountId);
+        if (m) m.starred = action === 'star';
+        if (activeMsg?.id === id) activeMsg.starred = action === 'star';
+        renderMessagesList();
+      } else if (action === 'mark_unread') {
+        const m = messagesCache.find((x) => x.id === id && x.accountId === accountId);
+        if (m) m.unread = true;
+        renderMessagesList();
+      }
+    } catch (err) {
+      toast(err.message, 'err');
+    }
   }
 
   function renderMessagesList() {
@@ -199,7 +221,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
       ? mailErrors
           .map(
             (er) => `
-          <div style="margin:10px;padding:10px 12px;border-radius:8px;background:rgba(255,92,92,0.1);border:1px solid rgba(255,92,92,0.35);font-size:12px;color:#fca5a5;line-height:1.5;">
+          <div style="margin:10px;padding:10px 12px;border-radius:10px;background:rgba(255,92,92,0.1);border:1px solid rgba(255,92,92,0.35);font-size:12px;color:#fca5a5;line-height:1.5;word-break:break-word;">
             <strong>${esc(er.label)} (${esc(er.email)}):</strong><br>${esc(er.error)}
           </div>`
           )
@@ -209,7 +231,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
     if (!messagesCache.length) {
       listEl.innerHTML =
         errorsHtml ||
-        `<div style="padding:22px;color:var(--os-text-3);font-size:13px;">No hay correos en esta vista.</div>`;
+        `<div style="padding:26px;color:var(--os-text-3);font-size:13px;text-align:center;">No hay correos en esta vista.</div>`;
       return;
     }
 
@@ -219,26 +241,57 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
         .map(
           (m) => `
           <div class="mail-row ${m.unread ? 'unread' : ''} ${activeMsg?.id === m.id ? 'active' : ''}" data-mail-id="${esc(m.id)}" data-mail-acc="${esc(m.accountId)}">
-            <div class="mail-row-top">
-              <span class="mail-row-from">${m.starred ? '★ ' : ''}${esc(shortSender(m.from))}</span>
-              <span style="font-size:11px;color:var(--os-text-3);flex-shrink:0;">${shortDate(m.internalDate)}</span>
+            <button type="button" class="os-icon-action ${m.starred ? 'is-active' : ''}" data-row-star="${esc(m.id)}" data-row-acc="${esc(m.accountId)}" data-starred="${m.starred ? '1' : '0'}" title="Destacar" style="width:24px;height:24px;margin-top:1px;">
+              ${m.starred ? icon('starFilled', 13) : icon('star', 13)}
+            </button>
+            <div class="mail-row-content">
+              <div class="mail-row-top">
+                <span class="mail-row-from">${esc(shortSender(m.from))}</span>
+                <span style="font-size:11px;color:var(--os-text-3);flex-shrink:0;">${shortDate(m.internalDate)}</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;margin-bottom:2px;">
+                <span class="os-pill ${m.accountLabel === 'Empresa' ? 'os-pill--purple' : 'os-pill--blue'}" style="font-size:10px;padding:1px 6px;">${esc(m.accountLabel)}</span>
+                <span class="mail-row-subject">${esc(m.subject)}</span>
+              </div>
+              <div class="mail-row-snippet">${esc(m.snippet)}</div>
             </div>
-            <div style="display:flex;align-items:center;gap:6px;margin-bottom:2px;">
-              <span class="os-pill ${m.accountLabel === 'Empresa' ? 'os-pill--purple' : 'os-pill--blue'}" style="font-size:10px;padding:1px 6px;">${esc(m.accountLabel)}</span>
-              <span class="mail-row-subject">${esc(m.subject)}</span>
+            <div class="mail-row-hover-actions">
+              <button type="button" class="os-icon-action" data-row-archive="${esc(m.id)}" data-row-acc="${esc(m.accountId)}" title="Archivar" style="width:26px;height:26px;">${icon('archive', 13)}</button>
+              <button type="button" class="os-icon-action is-danger" data-row-trash="${esc(m.id)}" data-row-acc="${esc(m.accountId)}" title="Mover a papelera" style="width:26px;height:26px;">${icon('trash', 13)}</button>
             </div>
-            <div class="mail-row-snippet">${esc(m.snippet)}</div>
           </div>`
         )
         .join('') +
       (hasMoreMail
         ? `<div style="padding:12px;text-align:center;">
-             <button type="button" class="os-btn os-btn-sm" id="btn-mail-load-more" style="width:100%;">Cargar más correos (${messagesCache.length} cargados)</button>
+             <button type="button" class="os-btn os-btn-sm os-btn-pill" id="btn-mail-load-more" style="width:100%;">Cargar más correos (${messagesCache.length} cargados)</button>
            </div>`
         : `<div style="padding:12px;text-align:center;font-size:11.5px;color:var(--os-text-3);">Fin del historial (${messagesCache.length} correos)</div>`);
 
     listEl.querySelectorAll('.mail-row').forEach((row) => {
-      row.onclick = () => openMessage(row.dataset.mailAcc, row.dataset.mailId);
+      row.onclick = (e) => {
+        if (e.target.closest('button')) return;
+        openMessage(row.dataset.mailAcc, row.dataset.mailId);
+      };
+    });
+
+    listEl.querySelectorAll('[data-row-star]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        quickModify(btn.dataset.rowAcc, btn.dataset.rowStar, btn.dataset.starred === '1' ? 'unstar' : 'star');
+      };
+    });
+    listEl.querySelectorAll('[data-row-archive]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        quickModify(btn.dataset.rowAcc, btn.dataset.rowArchive, 'archive', 'Correo archivado');
+      };
+    });
+    listEl.querySelectorAll('[data-row-trash]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        quickModify(btn.dataset.rowAcc, btn.dataset.rowTrash, 'trash', 'Movido a la papelera');
+      };
     });
 
     document.getElementById('btn-mail-load-more')?.addEventListener('click', () => loadMessages(true));
@@ -249,7 +302,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
     if (!listEl) return;
 
     if (!accounts.length) {
-      listEl.innerHTML = `<div style="padding:22px;color:var(--os-text-3);font-size:13px;">Conectá tu Gmail Personal y/o Empresa para ver tus correos acá.</div>`;
+      listEl.innerHTML = `<div style="padding:22px;color:var(--os-text-3);font-size:13px;">Conectá tus cuentas de Google para ver tus correos.</div>`;
       return;
     }
 
@@ -269,7 +322,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
         account_id: selectedAccountId,
         folder: selectedFolder,
         q: searchQuery,
-        max: '30',
+        max: '24',
       });
       if (append && Object.keys(nextPageTokens).length) {
         qs.set('page_tokens', JSON.stringify(nextPageTokens));
@@ -307,7 +360,6 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
       );
       activeMsg = message;
 
-      // Update list highlight
       document.querySelectorAll('.mail-row').forEach((r) => {
         const isMe = r.dataset.mailId === message.id;
         r.classList.toggle('active', isMe);
@@ -315,23 +367,27 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
       });
 
       reader.innerHTML = `
-        <div class="mail-reader-head">
-          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-            <div>
-              <span class="os-pill ${message.accountLabel === 'Empresa' ? 'os-pill--purple' : 'os-pill--blue'}" style="margin-bottom:6px;">${esc(message.accountLabel)} · ${esc(message.accountEmail)}</span>
-              <h2 style="margin:4px 0 6px;font-size:18px;font-weight:700;">${esc(message.subject)}</h2>
-              <div style="font-size:12.5px;color:var(--os-text-2);"><strong>De:</strong> ${esc(message.from)}</div>
-              <div style="font-size:12px;color:var(--os-text-3);"><strong>Para:</strong> ${esc(message.to)} &middot; ${esc(message.date)}</div>
-            </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button type="button" class="os-btn os-btn-accent os-btn-sm" id="mr-reply">${icon('reply', 13)} Responder</button>
-              <button type="button" class="os-btn os-btn-sm" id="mr-to-note" title="Guardar como página de notas">${icon('fileText', 13)} A Nota</button>
-              <button type="button" class="os-btn os-btn-sm" id="mr-to-task" title="Crear tarea desde este correo">${icon('checkSquare', 13)} A Tarea</button>
-              <button type="button" class="os-btn os-btn-sm" id="mr-star">${message.starred ? icon('starFilled', 13) : icon('star', 13)}</button>
-              <button type="button" class="os-btn os-btn-sm" id="mr-archive">${icon('archive', 13)} Archivar</button>
-              <button type="button" class="os-btn os-btn-danger os-btn-sm" id="mr-trash">${icon('trash', 13)}</button>
-            </div>
+        <div class="mail-reader-toolbar">
+          <div class="os-toolbar-group">
+            <button type="button" class="os-icon-action" id="mr-archive" title="Archivar">${icon('archive', 15)}</button>
+            <button type="button" class="os-icon-action is-danger" id="mr-trash" title="Mover a papelera">${icon('trash', 15)}</button>
+            <button type="button" class="os-icon-action ${message.starred ? 'is-active' : ''}" id="mr-star" title="Destacar">${message.starred ? icon('starFilled', 15) : icon('star', 15)}</button>
+            <button type="button" class="os-icon-action" id="mr-unread" title="Marcar como no leído">${icon('mail', 15)}</button>
           </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="os-btn os-btn-sm os-btn-pill" id="mr-to-note">${icon('fileText', 13)} Guardar en Notas</button>
+            <button type="button" class="os-btn os-btn-sm os-btn-pill" id="mr-to-task">${icon('checkSquare', 13)} Crear Tarea</button>
+            <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="mr-reply">${icon('reply', 13)} Responder</button>
+          </div>
+        </div>
+        <div class="mail-reader-head">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
+            <span class="os-pill ${message.accountLabel === 'Empresa' ? 'os-pill--purple' : 'os-pill--blue'}">${esc(message.accountLabel)} · ${esc(message.accountEmail)}</span>
+            <span style="font-size:12px;color:var(--os-text-3);">${esc(message.date)}</span>
+          </div>
+          <h2 style="margin:2px 0 8px;font-size:19px;font-weight:700;letter-spacing:-0.02em;">${esc(message.subject)}</h2>
+          <div style="font-size:12.5px;color:var(--os-text-2);"><strong>De:</strong> ${esc(message.from)}</div>
+          <div style="font-size:12px;color:var(--os-text-3);"><strong>Para:</strong> ${esc(message.to)}</div>
         </div>
         <div class="mail-reader-body" id="mail-reader-body"></div>
       `;
@@ -342,10 +398,9 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
         iframe.className = 'mail-iframe';
         iframe.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
         const hasBase = /<base\s/i.test(message.html);
-        const docHtml = hasBase
+        iframe.srcdoc = hasBase
           ? message.html
           : `<base target="_blank"><style>body{margin:16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.55;color:#111;background:#fff;word-break:break-word;}img{max-width:100%;height:auto;}</style>${message.html}`;
-        iframe.srcdoc = docHtml;
         bodyHost.appendChild(iframe);
       } else {
         const pre = document.createElement('pre');
@@ -366,6 +421,20 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
       }
 
       document.getElementById('mr-reply').onclick = () => openComposeModal(message);
+      document.getElementById('mr-star').onclick = () => {
+        const nextAction = message.starred ? 'unstar' : 'star';
+        message.starred = !message.starred;
+        const btn = document.getElementById('mr-star');
+        btn.classList.toggle('is-active', message.starred);
+        btn.innerHTML = message.starred ? icon('starFilled', 15) : icon('star', 15);
+        quickModify(message.accountId, message.id, nextAction);
+      };
+      document.getElementById('mr-unread').onclick = () =>
+        quickModify(message.accountId, message.id, 'mark_unread', 'Marcado como no leído');
+      document.getElementById('mr-archive').onclick = () =>
+        quickModify(message.accountId, message.id, 'archive', 'Correo archivado');
+      document.getElementById('mr-trash').onclick = () =>
+        quickModify(message.accountId, message.id, 'trash', 'Movido a la papelera');
 
       document.getElementById('mr-to-note').onclick = async () => {
         const plain = (message.text || message.snippet || '').slice(0, 4000);
@@ -381,7 +450,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
             ],
           },
         });
-        toast('Correo guardado como Nota en tu Workspace');
+        toast('Guardado como nota');
         if (onOpenPage) onOpenPage(page.id);
       };
 
@@ -397,37 +466,6 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
         });
         toast('Tarea creada en tu tablero');
       };
-
-      document.getElementById('mr-star').onclick = async () => {
-        await api('/api/mail/modify', {
-          method: 'POST',
-          body: { account_id: message.accountId, id: message.id, action: message.starred ? 'unstar' : 'star' },
-        });
-        toast(message.starred ? 'Destacado quitado' : 'Correo destacado');
-        loadMessages();
-      };
-
-      document.getElementById('mr-archive').onclick = async () => {
-        await api('/api/mail/modify', {
-          method: 'POST',
-          body: { account_id: message.accountId, id: message.id, action: 'archive' },
-        });
-        toast('Correo archivado');
-        activeMsg = null;
-        reader.innerHTML = `<div style="padding:36px;color:var(--os-text-3);">Seleccioná un correo para leerlo.</div>`;
-        loadMessages();
-      };
-
-      document.getElementById('mr-trash').onclick = async () => {
-        await api('/api/mail/modify', {
-          method: 'POST',
-          body: { account_id: message.accountId, id: message.id, action: 'trash' },
-        });
-        toast('Movido a la papelera');
-        activeMsg = null;
-        reader.innerHTML = `<div style="padding:36px;color:var(--os-text-3);">Seleccioná un correo para leerlo.</div>`;
-        loadMessages();
-      };
     } catch (err) {
       reader.innerHTML = `<div style="padding:28px;color:#ff8a8a;">${esc(err.message)}</div>`;
     }
@@ -437,31 +475,22 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
     if (!accounts.length) {
       container.classList.remove('os-content--flush');
       container.innerHTML = `
-        <div style="max-width:680px;margin:20px auto;">
+        <div style="max-width:640px;margin:20px auto;">
           <div class="os-card" style="padding:28px;">
-            <span class="os-pill os-pill--accent">Gmail + Google Calendar</span>
-            <h2 style="margin:12px 0 8px;font-size:22px;">Conectá tus dos cuentas de Google</h2>
+            <span class="os-pill os-pill--accent">Gmail + Calendar</span>
+            <h2 style="margin:12px 0 8px;font-size:22px;">Conectá tus cuentas de Google</h2>
             <p style="color:var(--os-text-2);margin:0 0 20px;">
-              Podés conectar tu <strong>Gmail Personal</strong> y tu <strong>Gmail de Empresa</strong> en simultáneo para ver ambos correos en una sola bandeja unificada, responder, convertir mails en notas/tareas y sincronizar ambos calendarios.
+              Unificá tu cuenta <strong>Personal</strong> y tu cuenta de <strong>Empresa</strong> para leer, responder y convertir correos en notas o tareas.
             </p>
-            <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:20px;">
-              <button type="button" class="os-btn os-btn-accent" id="empty-connect-personal">+ Conectar Google Personal</button>
-              <button type="button" class="os-btn" id="empty-connect-empresa">+ Conectar Google Empresa</button>
-              <button type="button" class="os-btn os-btn-ghost" id="empty-setup-guide">Ver guía de configuración OAuth</button>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;">
+              <button type="button" class="os-btn os-btn-accent os-btn-pill" id="empty-connect-personal">+ Conectar Google Personal</button>
+              <button type="button" class="os-btn os-btn-pill" id="empty-connect-empresa">+ Conectar Google Empresa</button>
             </div>
-            ${
-              !googleConfigured
-                ? `<div style="padding:12px 14px;border-radius:8px;background:rgba(251,191,36,0.08);border:1px solid rgba(251,191,36,0.3);font-size:12.5px;color:#fcd34d;">
-                     Falta cargar <code>GOOGLE_CLIENT_ID</code> y <code>GOOGLE_CLIENT_SECRET</code>. Hacé clic en <strong>Ver guía de configuración OAuth</strong> para ver los pasos.
-                   </div>`
-                : ''
-            }
           </div>
         </div>
       `;
       document.getElementById('empty-connect-personal').onclick = () => startGoogleConnect('Personal');
       document.getElementById('empty-connect-empresa').onclick = () => startGoogleConnect('Empresa');
-      document.getElementById('empty-setup-guide').onclick = openAccountsModal;
       return;
     }
 
@@ -470,54 +499,63 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
       <div class="mail-layout">
         <div class="mail-list-pane">
           <div class="mail-list-head">
-            <div style="display:flex;gap:6px;">
-              <select class="os-select" id="mail-acc-filter" style="padding:6px 8px;font-size:12px;">
-                <option value="all" ${selectedAccountId === 'all' ? 'selected' : ''}>Todas las cuentas (${accounts.length})</option>
-                ${accounts
-                  .map(
-                    (a) => `<option value="${esc(a.id)}" ${selectedAccountId === a.id ? 'selected' : ''}>${esc(a.label)} — ${esc(a.email)}</option>`
-                  )
-                  .join('')}
-              </select>
-              <select class="os-select" id="mail-folder-filter" style="padding:6px 8px;font-size:12px;width:128px;">
-                <option value="INBOX" ${selectedFolder === 'INBOX' ? 'selected' : ''}>Recibidos</option>
-                <option value="ALL" ${selectedFolder === 'ALL' ? 'selected' : ''}>Todos</option>
-                <option value="STARRED" ${selectedFolder === 'STARRED' ? 'selected' : ''}>Destacados</option>
-                <option value="SENT" ${selectedFolder === 'SENT' ? 'selected' : ''}>Enviados</option>
-                <option value="TRASH" ${selectedFolder === 'TRASH' ? 'selected' : ''}>Papelera</option>
-              </select>
+            <div class="gmail-search-wrap">
+              ${icon('search', 14)}
+              <input type="search" class="gmail-search-input" id="mail-search-inp" value="${esc(searchQuery)}" placeholder="Buscar en el correo…">
             </div>
-            <input type="search" class="os-input" id="mail-search-inp" value="${esc(searchQuery)}" placeholder="Buscar correos (ej: factura, cliente)…" style="padding:7px 10px;font-size:12.5px;">
+
+            <div class="os-chip-row" id="mail-acc-chips">
+              <button type="button" class="os-chip ${selectedAccountId === 'all' ? 'active' : ''}" data-acc-chip="all">Todas (${accounts.length})</button>
+              ${accounts
+                .map(
+                  (a) => `<button type="button" class="os-chip ${selectedAccountId === a.id ? 'active' : ''}" data-acc-chip="${esc(a.id)}">${esc(a.label)}</button>`
+                )
+                .join('')}
+            </div>
+
+            <div class="os-chip-row" id="mail-folder-chips">
+              ${FOLDERS.map(
+                (f) => `<button type="button" class="os-chip ${selectedFolder === f.key ? 'active' : ''}" data-folder-chip="${f.key}">${f.label}</button>`
+              ).join('')}
+            </div>
           </div>
           <div id="mail-list-scroll" class="mail-list-scroll"></div>
         </div>
         <div id="mail-reader-pane" class="mail-reader-pane">
-          <div style="padding:40px;color:var(--os-text-3);font-size:13.5px;">Seleccioná un correo de la lista para leerlo, responderlo o convertirlo en nota/tarea.</div>
+          <div style="padding:44px;color:var(--os-text-3);font-size:13.5px;text-align:center;">Seleccioná un correo de la lista para leerlo o responderlo.</div>
         </div>
       </div>
     `;
 
-    document.getElementById('mail-acc-filter').onchange = (e) => {
-      selectedAccountId = e.target.value;
-      loadMessages();
-    };
-    document.getElementById('mail-folder-filter').onchange = (e) => {
-      selectedFolder = e.target.value;
-      loadMessages();
-    };
+    document.querySelectorAll('[data-acc-chip]').forEach((btn) => {
+      btn.onclick = () => {
+        selectedAccountId = btn.dataset.accChip;
+        document.querySelectorAll('[data-acc-chip]').forEach((b) => b.classList.toggle('active', b === btn));
+        loadMessages(false);
+      };
+    });
+
+    document.querySelectorAll('[data-folder-chip]').forEach((btn) => {
+      btn.onclick = () => {
+        selectedFolder = btn.dataset.folderChip;
+        document.querySelectorAll('[data-folder-chip]').forEach((b) => b.classList.toggle('active', b === btn));
+        loadMessages(false);
+      };
+    });
+
     const searchInp = document.getElementById('mail-search-inp');
     searchInp.onkeydown = (e) => {
       if (e.key === 'Enter') {
         searchQuery = searchInp.value.trim();
-        loadMessages();
+        loadMessages(false);
       }
     };
 
-    loadMessages();
+    loadMessages(false);
   }
 
   document.getElementById('btn-mail-accounts').onclick = openAccountsModal;
-  document.getElementById('btn-mail-refresh').onclick = loadMessages;
+  document.getElementById('btn-mail-refresh').onclick = () => loadMessages(false);
   document.getElementById('btn-mail-compose').onclick = () => openComposeModal();
 
   await loadAccounts();

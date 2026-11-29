@@ -829,10 +829,10 @@ a { color: var(--os-accent); text-decoration: none; }
 }
 .cal-event-chip:hover { filter: brightness(1.18); }
 
-/* ─── Mail Client ─── */
+/* ─── Mail Client (Gmail-inspired in agustinst.code aesthetic) ─── */
 .mail-layout {
   display: grid;
-  grid-template-columns: 340px minmax(0, 1fr);
+  grid-template-columns: 370px minmax(0, 1fr);
   height: 100%;
   overflow: hidden;
 }
@@ -844,32 +844,135 @@ a { color: var(--os-accent); text-decoration: none; }
   background: var(--os-sidebar);
 }
 .mail-list-head {
-  padding: 12px;
+  padding: 12px 14px 10px;
   border-bottom: 1px solid var(--os-border);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
+}
+.gmail-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.gmail-search-wrap .os-svg {
+  position: absolute;
+  left: 12px;
+  color: var(--os-text-3);
+  pointer-events: none;
+}
+.gmail-search-input {
+  width: 100%;
+  background: var(--os-surface);
+  border: 1px solid var(--os-border);
+  border-radius: 999px;
+  padding: 8px 14px 8px 34px;
+  font-size: 13px;
+  color: var(--os-text);
+  outline: none;
+  transition: border-color 0.15s, background 0.15s;
+}
+.gmail-search-input:focus {
+  border-color: var(--os-accent);
+  background: var(--os-bg);
+}
+.os-chip-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.os-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--os-border);
+  background: transparent;
+  color: var(--os-text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  white-space: nowrap;
+}
+.os-chip:hover {
+  background: var(--os-hover);
+  color: var(--os-text);
+  border-color: var(--os-border-strong);
+}
+.os-chip.active {
+  background: rgba(200, 243, 29, 0.14);
+  border-color: rgba(200, 243, 29, 0.4);
+  color: var(--os-accent);
+  font-weight: 600;
+}
+.os-btn-pill {
+  border-radius: 999px;
+  padding: 7px 15px;
+}
+.os-toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--os-surface);
+  border: 1px solid var(--os-border);
+  border-radius: 999px;
+  padding: 3px;
+}
+.os-icon-action {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--os-text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+.os-icon-action:hover {
+  background: var(--os-hover);
+  color: var(--os-text);
+}
+.os-icon-action.is-active {
+  color: var(--os-accent);
+}
+.os-icon-action.is-danger:hover {
+  background: rgba(255, 92, 92, 0.14);
+  color: #ff8080;
 }
 .mail-list-scroll {
   flex: 1;
   overflow-y: auto;
 }
 .mail-row {
-  padding: 12px 14px;
+  padding: 11px 14px;
   border-bottom: 1px solid var(--os-border);
   cursor: pointer;
   transition: background 0.12s;
+  position: relative;
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
 }
 .mail-row:hover { background: var(--os-hover); }
-.mail-row.active { background: var(--os-active); }
+.mail-row.active {
+  background: var(--os-active);
+  box-shadow: inset 3px 0 0 var(--os-accent);
+}
 .mail-row.unread .mail-row-from,
 .mail-row.unread .mail-row-subject { font-weight: 700; color: var(--os-text); }
+.mail-row-content { flex: 1; min-width: 0; }
 .mail-row-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 3px;
+  margin-bottom: 2px;
 }
 .mail-row-from {
   font-size: 12.5px;
@@ -886,21 +989,46 @@ a { color: var(--os-accent); text-decoration: none; }
   white-space: nowrap;
 }
 .mail-row-snippet {
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--os-text-3);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   margin-top: 2px;
 }
+.mail-row-hover-actions {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: none;
+  align-items: center;
+  gap: 2px;
+  background: var(--os-surface-2);
+  border: 1px solid var(--os-border-strong);
+  border-radius: 999px;
+  padding: 2px 4px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+.mail-row:hover .mail-row-hover-actions { display: flex; }
 .mail-reader-pane {
   display: flex;
   flex-direction: column;
   overflow: hidden;
   background: var(--os-bg);
 }
+.mail-reader-toolbar {
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--os-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: rgba(22, 22, 26, 0.55);
+}
 .mail-reader-head {
-  padding: 16px 22px;
+  padding: 16px 22px 14px;
   border-bottom: 1px solid var(--os-border);
 }
 .mail-reader-body {
@@ -910,15 +1038,126 @@ a { color: var(--os-accent); text-decoration: none; }
 }
 .mail-iframe {
   width: 100%;
-  height: calc(100vh - 220px);
-  min-height: 480px;
+  height: calc(100vh - 260px);
+  min-height: 460px;
   border: 1px solid var(--os-border);
-  border-radius: 8px;
+  border-radius: 10px;
   background: #ffffff;
   display: block;
 }
 
-/* ─── Kanban / Tasks ─── */
+/* ─── Tasks (Google Tasks + GitHub Issues Filters + Kanban) ─── */
+.gtask-bar {
+  background: var(--os-surface);
+  border: 1px solid var(--os-border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.gtask-filters-grid {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.gtask-filter-select {
+  background: var(--os-bg);
+  border: 1px solid var(--os-border);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 12px;
+  color: var(--os-text-2);
+  outline: none;
+  cursor: pointer;
+  max-width: 195px;
+}
+.gtask-filter-select:hover,
+.gtask-filter-select:focus {
+  border-color: var(--os-accent);
+  color: var(--os-text);
+}
+.gtask-list {
+  background: var(--os-surface);
+  border: 1px solid var(--os-border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.gtask-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--os-border);
+  transition: background 0.12s;
+}
+.gtask-row:last-child { border-bottom: none; }
+.gtask-row:hover { background: rgba(255, 255, 255, 0.028); }
+.gtask-check {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1.8px solid var(--os-border-strong);
+  background: transparent;
+  color: var(--os-accent-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  margin-top: 2px;
+  transition: all 0.15s ease;
+}
+.gtask-check:hover {
+  border-color: var(--os-accent);
+  background: rgba(200, 243, 29, 0.12);
+}
+.gtask-check.checked {
+  background: var(--os-accent);
+  border-color: var(--os-accent);
+}
+.gtask-row-body {
+  flex: 1;
+  min-width: 0;
+}
+.gtask-row-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--os-text);
+  line-height: 1.4;
+}
+.gtask-row.is-done .gtask-row-title {
+  text-decoration: line-through;
+  color: var(--os-text-3);
+}
+.gtask-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0.7;
+  transition: opacity 0.12s;
+  flex-shrink: 0;
+}
+.gtask-row:hover .gtask-row-actions { opacity: 1; }
+.gtask-completed-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 11px 16px;
+  background: var(--os-surface);
+  border: 1px solid var(--os-border);
+  border-radius: 10px;
+  color: var(--os-text-2);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  margin-top: 14px;
+}
+.gtask-completed-toggle:hover { border-color: var(--os-border-strong); color: var(--os-text); }
+
 .kanban-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -928,7 +1167,7 @@ a { color: var(--os-accent); text-decoration: none; }
 .kanban-col {
   background: var(--os-surface);
   border: 1px solid var(--os-border);
-  border-radius: var(--os-radius);
+  border-radius: 12px;
   padding: 14px;
 }
 .kanban-col-head {
@@ -942,8 +1181,8 @@ a { color: var(--os-accent); text-decoration: none; }
 .task-card {
   background: var(--os-bg);
   border: 1px solid var(--os-border);
-  border-radius: 8px;
-  padding: 11px 12px;
+  border-radius: 10px;
+  padding: 12px 13px;
   margin-bottom: 8px;
   transition: border-color 0.12s;
 }
