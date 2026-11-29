@@ -745,9 +745,10 @@ export async function renderAnalyticsView(container, topbarRight) {
                          <th>Tag / Alias</th>
                          <th>Correo</th>
                          <th>Ingresos</th>
-                         <th>Tiempo estimado</th>
-                         <th>Comentarios</th>
-                         <th>Última visita</th>
+                         <th>Tiempo</th>
+                         <th>Avisos</th>
+                         <th>Estado</th>
+                         <th>Acción</th>
                        </tr>
                      </thead>
                      <tbody>
@@ -766,8 +767,15 @@ export async function renderAnalyticsView(container, topbarRight) {
                            <td style="font-family:var(--font-mono);font-size:11.5px;">${esc(u.email)}</td>
                            <td><strong>${u.login_count}</strong></td>
                            <td><strong>${fmtDur(u.total_time_sec)}</strong></td>
-                           <td>${u.comments_count}</td>
-                           <td style="white-space:nowrap;color:var(--os-text-3);">${fmtDateTime(u.last_seen_at)}</td>
+                           <td><span class="os-pill ${u.strikes >= 2 ? 'os-pill--danger' : u.strikes === 1 ? 'os-pill--warn' : ''}">${u.strikes || 0}/3</span></td>
+                           <td>${u.is_banned ? `<span class="os-pill os-pill--danger">Suspendida</span>` : `<span class="os-pill os-pill--accent">Activa</span>`}</td>
+                           <td>
+                             ${
+                               u.is_admin
+                                 ? '<span style="color:var(--os-text-3);font-size:11.5px;">—</span>'
+                                 : `<button type="button" class="os-btn os-btn-sm ${u.is_banned ? '' : 'os-btn-danger'}" data-ban-user="${esc(u.id)}" data-next-ban="${u.is_banned ? '0' : '1'}">${u.is_banned ? 'Reactivar' : 'Suspender + IP'}</button>`
+                             }
+                           </td>
                          </tr>`
                          )
                          .join('')}
@@ -820,6 +828,21 @@ export async function renderAnalyticsView(container, topbarRight) {
       localStorage.setItem('agustinst_ignore_analytics', ignoreOn ? '0' : '1');
       load();
     };
+
+    container.querySelectorAll('[data-ban-user]').forEach((btn) => {
+      btn.onclick = () => {
+        const willBan = btn.dataset.nextBan === '1';
+        if (willBan && !confirm('¿Suspender permanentemente esta cuenta y bloquear su IP?')) return;
+        withLoading(btn, async () => {
+          await api(`/api/admin/blog-users/${encodeURIComponent(btn.dataset.banUser)}/ban`, {
+            method: 'POST',
+            body: { banned: willBan },
+          });
+          toast(willBan ? 'Cuenta suspendida e IP bloqueada' : 'Cuenta reactivada');
+          await load();
+        });
+      };
+    });
   }
 
   document.getElementById('an-days').onchange = (e) => {

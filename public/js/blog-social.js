@@ -352,11 +352,11 @@
         ${currentUser.is_admin && currentUser.picture ? `<img src="${esc(currentUser.picture)}" class="bs-avatar" alt="">` : hackerAvatarHtml()}
         <span class="bs-alias-pill">${esc(currentUser.alias_tag || '@anonimo')}</span>
         ${currentUser.is_admin ? `<span class="bs-admin-pill">Admin</span>` : ''}
-        <button type="button" class="bs-link-btn" id="bs-edit-profile" title="Editar perfil">Perfil</button>
+        ${currentUser.is_admin ? `<button type="button" class="bs-link-btn" id="bs-edit-profile" title="Editar perfil">Perfil</button>` : ''}
         <button type="button" class="bs-link-btn" id="bs-top-logout">Salir</button>
       </div>
     `;
-    document.getElementById('bs-edit-profile').onclick = () => openProfileModal(false);
+    document.getElementById('bs-edit-profile')?.addEventListener('click', () => openProfileModal(false));
     document.getElementById('bs-top-logout').onclick = logout;
   }
 

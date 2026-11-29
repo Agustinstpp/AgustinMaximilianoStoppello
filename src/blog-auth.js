@@ -8,6 +8,62 @@ const BLOG_SESSION_COOKIE = 'blog_user_session';
 const BLOG_SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
 const BASIC_GOOGLE_SCOPES = 'openid email profile';
 const DEFAULT_ADMIN_EMAIL = 'agustinst.code@gmail.com';
+const MAX_STRIKES_BEFORE_BAN = 3;
+
+function getClientIp(request) {
+  if (!request) return null;
+  const cfIp = request.headers.get('CF-Connecting-IP');
+  if (cfIp) return cfIp.trim();
+  const xff = request.headers.get('X-Forwarded-For');
+  if (xff) return xff.split(',')[0].trim();
+  return null;
+}
+
+async function isIpBanned(env, ip) {
+  if (!ip) return false;
+  const row = await env.DB.prepare('SELECT 1 FROM banned_ips WHERE ip = ?').bind(ip).first();
+  return Boolean(row);
+}
+
+async function checkAccessBlocked(request, env, user) {
+  if (user && user.is_admin) return null;
+  const ip = getClientIp(request);
+  if (user && user.is_banned) {
+    return json({ error: 'Tu cuenta fue suspendida de forma permanente por incumplir las normas de la comunidad.' }, 403);
+  }
+  if (ip && (await isIpBanned(env, ip))) {
+    return json({ error: 'Acceso bloqueado permanentemente desde esta conexión.' }, 403);
+  }
+  return null;
+}
+
+async function applyUserStrike(env, userId, ip, reason) {
+  const u = await env.DB.prepare('SELECT * FROM blog_users WHERE id = ?').bind(userId).first();
+  if (!u || u.is_admin) return { strikes: 0, is_banned: false };
+
+  const nextStrikes = Number(u.strikes || 0) + 1;
+  const shouldBan = nextStrikes >= MAX_STRIKES_BEFORE_BAN ? 1 : Number(u.is_banned || 0);
+  const targetIp = ip || u.last_ip || null;
+
+  await env.DB.prepare(
+    `UPDATE blog_users
+     SET strikes = ?, is_banned = ?, ban_reason = CASE WHEN ? = 1 THEN ? ELSE ban_reason END,
+         last_ip = COALESCE(?, last_ip)
+     WHERE id = ?`
+  )
+    .bind(nextStrikes, shouldBan, shouldBan, reason || 'Incumplimiento reiterado de normas', targetIp, userId)
+    .run();
+
+  if (shouldBan && targetIp) {
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO banned_ips (ip, reason, user_email) VALUES (?, ?, ?)`
+    )
+      .bind(targetIp, reason || 'Suspensión permanente (3 penalizaciones)', u.email)
+      .run();
+  }
+
+  return { strikes: nextStrikes, is_banned: Boolean(shouldBan) };
+}
 
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -92,9 +148,13 @@ export async function handleAdminGoogleLoginUrl(url, env) {
   return json({ url: authUrl.toString() });
 }
 
-export async function handleBlogGoogleLoginUrl(url, env) {
+export async function handleBlogGoogleLoginUrl(url, env, request = null) {
   if (!env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
     return json({ error: 'Inicio de sesión con Google no disponible.' }, 400);
+  }
+  const ip = getClientIp(request);
+  if (ip && (await isIpBanned(env, ip))) {
+    return json({ error: 'Acceso bloqueado permanentemente desde esta conexión.' }, 403);
   }
   const rawReturn = url.searchParams.get('return_to') || '/blog.html';
   const returnTo = rawReturn.startsWith('/') && !rawReturn.startsWith('//') ? rawReturn : '/blog.html';
@@ -256,9 +316,18 @@ export async function handleBlogProfileUpdate(request, env) {
   const user = await getCurrentBlogUser(request, env);
   if (!user) return json({ error: 'Iniciá sesión con Google primero.' }, 401);
 
+  const blocked = await checkAccessBlocked(request, env, user);
+  if (blocked) return blocked;
+
+  // Guests can only set their name + alias ONCE during initial registration
+  if (!user.is_admin && user.alias_tag) {
+    return json({ error: 'Los datos de tu perfil no se pueden editar una vez registrados.' }, 403);
+  }
+
   const body = await readJson(request);
   const fullName = String(body.full_name || '').trim().slice(0, 80);
   const aliasTag = cleanAlias(body.alias_tag);
+  const ip = getClientIp(request);
 
   if (fullName.length < 2) {
     return json({ error: 'Ingresá tu nombre y apellido.' }, 400);
@@ -268,17 +337,31 @@ export async function handleBlogProfileUpdate(request, env) {
   }
 
   const nameCheck = moderateUserContent(fullName);
-  if (!nameCheck.ok) return json({ error: nameCheck.reason }, 400);
+  if (!nameCheck.ok) {
+    const st = await applyUserStrike(env, user.id, ip, nameCheck.reason);
+    return json({
+      error: st.is_banned
+        ? 'Tu cuenta fue suspendida permanentemente por reiteradas infracciones.'
+        : `${nameCheck.reason} (Aviso ${st.strikes}/${MAX_STRIKES_BEFORE_BAN})`,
+    }, st.is_banned ? 403 : 400);
+  }
   const aliasCheck = moderateUserContent(aliasTag, { allowAtPrefix: true });
-  if (!aliasCheck.ok) return json({ error: aliasCheck.reason }, 400);
+  if (!aliasCheck.ok) {
+    const st = await applyUserStrike(env, user.id, ip, aliasCheck.reason);
+    return json({
+      error: st.is_banned
+        ? 'Tu cuenta fue suspendida permanentemente por reiteradas infracciones.'
+        : `${aliasCheck.reason} (Aviso ${st.strikes}/${MAX_STRIKES_BEFORE_BAN})`,
+    }, st.is_banned ? 403 : 400);
+  }
 
   const updated = await env.DB.prepare(
     `UPDATE blog_users
-     SET full_name = ?, alias_tag = ?, last_seen_at = datetime('now')
+     SET full_name = ?, alias_tag = ?, last_ip = COALESCE(?, last_ip), last_seen_at = datetime('now')
      WHERE id = ?
      RETURNING *`
   )
-    .bind(fullName, aliasTag, user.id)
+    .bind(fullName, aliasTag, ip, user.id)
     .first();
 
   return json({ ok: true, user: serializeUser(updated) });
@@ -349,7 +432,8 @@ export async function handleGetPostSocial(url, request, env) {
       created_at: c.created_at,
       likes_count: Number(c.likes_count || 0),
       liked_by_me: Boolean(c.liked_by_me),
-      can_delete: Boolean(user && (user.is_admin || user.id === c.user_id)),
+      // Only the Administrator can delete comments
+      can_delete: viewerIsAdmin,
       author: {
         // Guests only expose alias_tag publicly; real_name is ONLY exposed to the Admin
         alias_tag: c.alias_tag || '@anonimo',
@@ -371,6 +455,8 @@ export async function handleGetPostSocial(url, request, env) {
 export async function handleTogglePostLike(request, env) {
   const user = await getCurrentBlogUser(request, env);
   if (!user) return json({ error: 'Iniciá sesión con Google para dar Me gusta.' }, 401);
+  const blocked = await checkAccessBlocked(request, env, user);
+  if (blocked) return blocked;
 
   const body = await readJson(request);
   const postId = parseInt(body.post_id, 10);
@@ -407,6 +493,10 @@ export async function handleTogglePostLike(request, env) {
 export async function handleCreateBlogComment(request, env) {
   const user = await getCurrentBlogUser(request, env);
   if (!user) return json({ error: 'Iniciá sesión con Google para comentar.' }, 401);
+
+  const blocked = await checkAccessBlocked(request, env, user);
+  if (blocked) return blocked;
+
   if (!user.alias_tag && !user.is_admin) {
     return json({ error: 'Completá tu nombre y tag de alias antes de comentar.', needs_profile: true }, 400);
   }
@@ -417,14 +507,28 @@ export async function handleCreateBlogComment(request, env) {
   const parentId = body.parent_id ? parseInt(body.parent_id, 10) : null;
   const kind = ['duda', 'consulta', 'feedback', 'general'].includes(body.kind) ? body.kind : 'general';
   const content = String(body.content || '').trim().slice(0, 2000);
+  const ip = getClientIp(request);
 
   if (!postId || !content) {
     return json({ error: 'Escribí un comentario antes de publicar.' }, 400);
   }
 
-  // Enforce strict moderation (no phones, no emails, no profanity in any language)
+  // Enforce strict moderation (no phones, no emails, no profanity in any language) + automatic strikes/ban
   const mod = moderateUserContent(content);
   if (!mod.ok) {
+    if (!user.is_admin) {
+      const st = await applyUserStrike(env, user.id, ip, mod.reason);
+      if (st.is_banned) {
+        return json(
+          { error: 'Tu cuenta fue suspendida permanentemente y tu conexión bloqueada por reiteradas infracciones.' },
+          403
+        );
+      }
+      return json(
+        { error: `${mod.reason} (Penalización ${st.strikes} de ${MAX_STRIKES_BEFORE_BAN}. A las ${MAX_STRIKES_BEFORE_BAN} la cuenta se suspende permanentemente).` },
+        400
+      );
+    }
     return json({ error: mod.reason }, 400);
   }
 
@@ -436,7 +540,11 @@ export async function handleCreateBlogComment(request, env) {
     .bind(postId, targetType, user.id, parentId, kind, content)
     .first();
 
-  await env.DB.prepare(`UPDATE blog_users SET last_seen_at = datetime('now') WHERE id = ?`).bind(user.id).run();
+  await env.DB.prepare(
+    `UPDATE blog_users SET last_ip = COALESCE(?, last_ip), last_seen_at = datetime('now') WHERE id = ?`
+  )
+    .bind(ip, user.id)
+    .run();
 
   return json({ ok: true, comment: inserted }, 201);
 }
@@ -444,6 +552,8 @@ export async function handleCreateBlogComment(request, env) {
 export async function handleToggleCommentLike(request, env) {
   const user = await getCurrentBlogUser(request, env);
   if (!user) return json({ error: 'Iniciá sesión con Google para dar Me gusta.' }, 401);
+  const blocked = await checkAccessBlocked(request, env, user);
+  if (blocked) return blocked;
 
   const body = await readJson(request);
   const commentId = parseInt(body.comment_id, 10);
@@ -475,16 +585,54 @@ export async function handleToggleCommentLike(request, env) {
 
 export async function handleDeleteBlogComment(id, request, env) {
   const user = await getCurrentBlogUser(request, env);
-  if (!user) return json({ error: 'No autorizado.' }, 401);
+  if (!user || !user.is_admin) {
+    return json({ error: 'Solo el administrador puede eliminar comentarios.' }, 403);
+  }
 
   const existing = await env.DB.prepare('SELECT * FROM blog_comments WHERE id = ?').bind(id).first();
   if (!existing) return json({ error: 'Comentario no encontrado.' }, 404);
-  if (!user.is_admin && existing.user_id !== user.id) {
-    return json({ error: 'No tenés permiso para eliminar este comentario.' }, 403);
-  }
 
   await env.DB.prepare('DELETE FROM blog_comments WHERE id = ?').bind(id).run();
-  return json({ ok: true, id });
+
+  // Penalize guest author with +1 strike when Admin deletes their comment (3 strikes = permanent ban + IP block)
+  let strikeResult = { strikes: 0, is_banned: false };
+  if (existing.user_id !== user.id) {
+    strikeResult = await applyUserStrike(env, existing.user_id, null, 'Comentario eliminado por el administrador');
+  }
+
+  return json({ ok: true, id, strikeResult });
+}
+
+export async function handleAdminBanUser(userId, request, env) {
+  const body = await readJson(request);
+  const ban = body.banned !== false;
+  const reason = String(body.reason || 'Suspendido permanentemente por el administrador').trim();
+
+  const target = await env.DB.prepare('SELECT * FROM blog_users WHERE id = ?').bind(userId).first();
+  if (!target) return json({ error: 'Usuario no encontrado' }, 404);
+  if (target.is_admin) return json({ error: 'No se puede suspender al administrador' }, 400);
+
+  if (ban) {
+    await env.DB.prepare(
+      `UPDATE blog_users SET is_banned = 1, ban_reason = ?, strikes = MAX(strikes, ?) WHERE id = ?`
+    )
+      .bind(reason, MAX_STRIKES_BEFORE_BAN, userId)
+      .run();
+    if (target.last_ip) {
+      await env.DB.prepare(`INSERT OR REPLACE INTO banned_ips (ip, reason, user_email) VALUES (?, ?, ?)`)
+        .bind(target.last_ip, reason, target.email)
+        .run();
+    }
+  } else {
+    await env.DB.prepare(`UPDATE blog_users SET is_banned = 0, ban_reason = NULL, strikes = 0 WHERE id = ?`)
+      .bind(userId)
+      .run();
+    if (target.last_ip) {
+      await env.DB.prepare(`DELETE FROM banned_ips WHERE ip = ?`).bind(target.last_ip).run();
+    }
+  }
+
+  return json({ ok: true, banned: ban });
 }
 
 // ─── Admin Community Stats ────────────────────────────────────────────────────
@@ -492,7 +640,8 @@ export async function handleDeleteBlogComment(id, request, env) {
 export async function handleAdminCommunityStats(env) {
   const { results } = await env.DB.prepare(
     `SELECT u.id, u.email, u.full_name, u.alias_tag, u.picture, u.is_admin,
-            u.login_count, u.total_time_sec, u.last_seen_at, u.created_at,
+            u.login_count, u.total_time_sec, u.strikes, u.is_banned, u.ban_reason, u.last_ip,
+            u.last_seen_at, u.created_at,
             (SELECT COUNT(*) FROM blog_comments c WHERE c.user_id = u.id) AS comments_count,
             (SELECT COUNT(*) FROM blog_post_likes l WHERE l.user_id = u.id) AS post_likes_count
      FROM blog_users u
@@ -502,6 +651,8 @@ export async function handleAdminCommunityStats(env) {
   const users = (results || []).map((u) => ({
     ...u,
     is_admin: Boolean(u.is_admin),
+    is_banned: Boolean(u.is_banned),
+    strikes: Number(u.strikes || 0),
     login_count: Number(u.login_count || 0),
     total_time_sec: Number(u.total_time_sec || 0),
     comments_count: Number(u.comments_count || 0),

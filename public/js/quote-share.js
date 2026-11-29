@@ -515,9 +515,12 @@
   function openQuoteShareCard(quoteText, meta) {
     ensureUI();
     currentQuote = String(quoteText || meta?.title || '').trim().slice(0, 1200);
-    currentMeta = meta || (activeGetMeta ? activeGetMeta() : null);
-    if (!currentQuote || !currentMeta) return;
-    openModal();
+    currentMeta = meta || (activeGetMeta ? activeGetMeta() : { title: document.title, subtitle: 'agustinst.code', url: global.location.href });
+    if (!currentQuote) return;
+    hidePill();
+    modalEl.classList.add('open');
+    document.body.style.overflow = 'hidden';
+    renderCardCanvas();
   }
 
   global.initQuoteShare = initQuoteShare;

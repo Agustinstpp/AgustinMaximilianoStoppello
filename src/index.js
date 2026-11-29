@@ -53,6 +53,7 @@ import {
   handleDeleteBlogComment,
   handleAdminCommunityStats,
   handleAdminBlogComments,
+  handleAdminBanUser,
 } from './blog-auth.js';
 
 const APP_VERSION = '3.2.0';
@@ -1017,10 +1018,16 @@ async function handleApi(request, url, env) {
     if (authErr) return authErr;
     return method === 'GET' ? handleAdminBlogComments(env) : methodNotAllowed();
   }
+  if (route.startsWith('admin/blog-users/') && route.endsWith('/ban')) {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    const uid = route.slice('admin/blog-users/'.length, -'/ban'.length);
+    return method === 'POST' ? handleAdminBanUser(uid, request, env) : methodNotAllowed();
+  }
 
   // ─── Blog Reader Auth, Comments & Likes Routes ────────────────────────────
   if (route === 'blog/auth-url') {
-    return method === 'GET' ? handleBlogGoogleLoginUrl(url, env) : methodNotAllowed();
+    return method === 'GET' ? handleBlogGoogleLoginUrl(url, env, request) : methodNotAllowed();
   }
   if (route === 'blog/me') {
     return method === 'GET' ? handleBlogMe(request, env) : methodNotAllowed();
