@@ -138,6 +138,94 @@ function inferPriority(labels) {
   return 'medium';
 }
 
+async function fetchGithubProjectStatuses(tokens) {
+  // Single GraphQL query per token to read GitHub Projects v2 Status ("In Progress", "Done", etc.)
+  const statusByIssueKey = new Map();
+  const query = `
+    query {
+      viewer {
+        projectsV2(first: 8) {
+          nodes {
+            items(first: 100) {
+              nodes {
+                fieldValueByName(name: "Status") {
+                  ... on ProjectV2ItemFieldSingleSelectValue { name }
+                }
+                content {
+                  ... on Issue {
+                    number
+                    repository { nameWithOwner }
+                  }
+                }
+              }
+            }
+          }
+        }
+        organizations(first: 8) {
+          nodes {
+            projectsV2(first: 8) {
+              nodes {
+                items(first: 100) {
+                  nodes {
+                    fieldValueByName(name: "Status") {
+                      ... on ProjectV2ItemFieldSingleSelectValue { name }
+                    }
+                    content {
+                      ... on Issue {
+                        number
+                        repository { nameWithOwner }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  `;
+
+  const ingestProjects = (projects) => {
+    for (const proj of projects || []) {
+      for (const item of proj?.items?.nodes || []) {
+        const num = item?.content?.number;
+        const repo = item?.content?.repository?.nameWithOwner;
+        const stName = item?.fieldValueByName?.name;
+        if (num && repo && stName) {
+          statusByIssueKey.set(`${repo}#${num}`, String(stName));
+        }
+      }
+    }
+  };
+
+  await Promise.all(
+    tokens.map(async (tok) => {
+      try {
+        const res = await fetch('https://api.github.com/graphql', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tok}`,
+            'Content-Type': 'application/json',
+            'User-Agent': 'agustinst-code-admin',
+          },
+          body: JSON.stringify({ query }),
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        ingestProjects(data?.data?.viewer?.projectsV2?.nodes);
+        for (const org of data?.data?.viewer?.organizations?.nodes || []) {
+          ingestProjects(org?.projectsV2?.nodes);
+        }
+      } catch {
+        // Ignore if token lacks read:project scope
+      }
+    })
+  );
+
+  return statusByIssueKey;
+}
+
 export async function syncGithubIssues(request, env) {
   const tokens = getTokens(env);
   if (!tokens.length) {
@@ -162,8 +250,9 @@ export async function syncGithubIssues(request, env) {
       }
     };
 
+    const projectStatusPromise = fetchGithubProjectStatuses(tokens);
+
     if (selectedRepo) {
-      // Fetch both open and closed issues explicitly so nothing is cut off by pagination
       const [openRaw, closedRaw] = await Promise.all([
         ghFetchAny(env, `/repos/${selectedRepo}/issues?state=open&per_page=100`).catch(() => []),
         ghFetchAny(env, `/repos/${selectedRepo}/issues?state=closed&per_page=100`).catch(() => []),
@@ -171,72 +260,102 @@ export async function syncGithubIssues(request, env) {
       addIssues(openRaw, selectedRepo);
       addIssues(closedRaw, selectedRepo);
     } else {
-      // 1) Direct cross-repo issues (open + closed across all orgs/teams)
+      // 1) Direct cross-repo issues (open + closed separately so closed aren't pushed out)
       await Promise.all(
-        tokens.map(async (tok) => {
-          const direct = await ghFetchWithToken(tok, '/issues?filter=all&state=all&per_page=100').catch(() => []);
-          addIssues(direct);
-        })
+        tokens.flatMap((tok) => [
+          ghFetchWithToken(tok, '/issues?filter=all&state=open&per_page=100')
+            .then((r) => addIssues(r))
+            .catch(() => {}),
+          ghFetchWithToken(tok, '/issues?filter=all&state=closed&per_page=100')
+            .then((r) => addIssues(r))
+            .catch(() => {}),
+        ])
       );
 
-      // 2) All recently updated repos (personal + orgs) — fetch open + closed issues
+      // 2) Top recently updated repos (personal + orgs) — fetch BOTH open AND closed separately
       const allRepos = await collectAllRepos(env);
-      const topRepos = allRepos.slice(0, 18);
+      const topRepos = allRepos.slice(0, 14);
 
       await Promise.all(
-        topRepos.map(async (r) => {
-          const raw = await ghFetchWithToken(r._token, `/repos/${r.full_name}/issues?state=all&per_page=100`).catch(
-            () => []
-          );
-          addIssues(raw, r.full_name);
-        })
+        topRepos.flatMap((r) => [
+          ghFetchWithToken(r._token, `/repos/${r.full_name}/issues?state=open&per_page=100`)
+            .then((raw) => addIssues(raw, r.full_name))
+            .catch(() => {}),
+          ghFetchWithToken(r._token, `/repos/${r.full_name}/issues?state=closed&per_page=100`)
+            .then((raw) => addIssues(raw, r.full_name))
+            .catch(() => {}),
+        ])
       );
     }
 
+    const projectStatusMap = await projectStatusPromise;
     const issues = Array.from(issueMap.values());
     let created = 0;
     let updated = 0;
     let openCount = 0;
     let closedCount = 0;
+    let inProgressCount = 0;
 
-    const isInProgressLabel = (labels) =>
-      labels.some((l) => {
-        const s = String(l).toLowerCase();
-        return s.includes('progress') || s.includes('progreso') || s === 'wip' || s === 'doing' || s.includes('curso');
-      });
+    const isInProgressText = (txt) => {
+      const s = String(txt || '').toLowerCase();
+      return (
+        s.includes('progress') ||
+        s.includes('progreso') ||
+        s.includes('curso') ||
+        s === 'wip' ||
+        s.includes('doing') ||
+        s.includes('review') ||
+        s.includes('revisi') ||
+        s.includes('working')
+      );
+    };
 
+    const isDoneText = (txt) => {
+      const s = String(txt || '').toLowerCase();
+      return s === 'done' || s.includes('complet') || s.includes('cerrad') || s.includes('finaliz');
+    };
+
+    const { results: existingRows } = await env.DB.prepare(
+      'SELECT id, status, is_completed, github_repo, github_issue_number FROM todos WHERE github_repo IS NOT NULL'
+    ).all();
+    const existingMap = new Map();
+    for (const row of existingRows || []) {
+      existingMap.set(`${row.github_repo}#${row.github_issue_number}`, row);
+    }
+
+    const dbStmts = [];
     for (const iss of issues) {
       const repoName = iss._repo;
       const shortRepo = repoName.split('/').pop() || repoName;
       const labels = (iss.labels || []).map((l) => (typeof l === 'string' ? l : l.name)).filter(Boolean);
       const labelsJson = JSON.stringify(labels);
-      const isClosed = iss.state === 'closed';
+      const projSt = projectStatusMap.get(`${repoName}#${iss.number}`) || '';
+      const isClosed = iss.state === 'closed' || isDoneText(projSt);
+      const isInProg = !isClosed && (isInProgressText(projSt) || labels.some(isInProgressText));
+
       if (isClosed) closedCount++;
-      else openCount++;
+      else {
+        openCount++;
+        if (isInProg) inProgressCount++;
+      }
 
-      const existing = await env.DB.prepare(
-        'SELECT id, status, is_completed FROM todos WHERE github_repo = ? AND github_issue_number = ?'
-      )
-        .bind(repoName, iss.number)
-        .first();
-
-      const derivedOpenStatus = isInProgressLabel(labels) ? 'in_progress' : 'todo';
+      const existing = existingMap.get(`${repoName}#${iss.number}`);
 
       if (existing) {
         const nextCompleted = isClosed ? 1 : 0;
         const nextStatus = isClosed
           ? 'done'
-          : derivedOpenStatus === 'in_progress' || existing.status === 'in_progress'
+          : isInProg || existing.status === 'in_progress'
             ? 'in_progress'
             : 'todo';
 
-        await env.DB.prepare(
-          `UPDATE todos
-           SET task = ?, github_issue_url = ?, github_labels = ?, github_state = ?,
-               is_completed = ?, status = ?, notes = COALESCE(?, notes), updated_at = datetime('now')
-           WHERE id = ?`
-        )
-          .bind(
+        dbStmts.push(
+          env.DB.prepare(
+            `UPDATE todos
+             SET task = ?, github_issue_url = ?, github_labels = ?, github_state = ?,
+                 is_completed = ?, status = ?, notes = COALESCE(?, notes), updated_at = datetime('now')
+             WHERE id = ?`
+          ).bind(
             iss.title,
             iss.html_url,
             labelsJson,
@@ -246,17 +365,17 @@ export async function syncGithubIssues(request, env) {
             iss.body ? String(iss.body).slice(0, 1000) : null,
             existing.id
           )
-          .run();
+        );
         updated++;
       } else {
-        await env.DB.prepare(
-          `INSERT INTO todos (task, is_completed, status, priority, category, notes, github_repo, github_issue_number, github_issue_url, github_labels, github_state)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-          .bind(
+        dbStmts.push(
+          env.DB.prepare(
+            `INSERT INTO todos (task, is_completed, status, priority, category, notes, github_repo, github_issue_number, github_issue_url, github_labels, github_state)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).bind(
             iss.title,
             isClosed ? 1 : 0,
-            isClosed ? 'done' : derivedOpenStatus,
+            isClosed ? 'done' : isInProg ? 'in_progress' : 'todo',
             inferPriority(labels),
             shortRepo,
             iss.body ? String(iss.body).slice(0, 1000) : null,
@@ -266,12 +385,16 @@ export async function syncGithubIssues(request, env) {
             labelsJson,
             iss.state
           )
-          .run();
+        );
         created++;
       }
     }
 
-    return json({ ok: true, synced: issues.length, created, updated, openCount, closedCount });
+    for (let i = 0; i < dbStmts.length; i += 50) {
+      await env.DB.batch(dbStmts.slice(i, i + 50));
+    }
+
+    return json({ ok: true, synced: issues.length, created, updated, openCount, closedCount, inProgressCount });
   } catch (err) {
     return json({ error: err.message }, 502);
   }

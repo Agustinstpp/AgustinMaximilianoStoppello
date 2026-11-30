@@ -1,6 +1,6 @@
 // Tasks View (Google Tasks List + Kanban Board + Full GitHub Issues Filters)
 
-import { api, esc, toast, fmtDate, fmtDateTime, withLoading } from './api.js';
+import { api, esc, toast, fmtDate, fmtDateTime, withLoading, invalidateApiCache, registerViewCleanup } from './api.js';
 import { icon } from './icons.js';
 
 const COLUMNS = [
@@ -13,10 +13,11 @@ let todosCache = [];
 let reposCache = [];
 let githubConfigured = false;
 let selectedSyncRepo = 'all';
+let lastAutoSyncAt = 0;
 
 // View & GitHub-aligned filter state
 let viewMode = 'list'; // 'list' (Google Tasks) | 'kanban'
-let showCompletedList = false;
+let showCompletedList = true;
 let showNewTaskForm = false;
 
 const filters = {
@@ -192,6 +193,7 @@ export async function renderTasksView(container, topbarRight, openModal) {
 
     const filtered = applyFilters(todosCache);
     const openCount = todosCache.filter((t) => !t.is_completed).length;
+    const inProgCount = todosCache.filter((t) => !t.is_completed && t.status === 'in_progress').length;
     const closedCount = todosCache.filter((t) => t.is_completed).length;
     const ghCount = todosCache.filter((t) => t.github_repo).length;
 
@@ -316,7 +318,7 @@ export async function renderTasksView(container, topbarRight, openModal) {
 
           <div class="os-chip-row">
             <button type="button" class="os-chip ${filters.state === 'open' ? 'active' : ''}" data-f-state="open">Abiertas (${openCount})</button>
-            <button type="button" class="os-chip ${filters.state === 'in_progress' ? 'active' : ''}" data-f-state="in_progress">En curso</button>
+            <button type="button" class="os-chip ${filters.state === 'in_progress' ? 'active' : ''}" data-f-state="in_progress">En curso (${inProgCount})</button>
             <button type="button" class="os-chip ${filters.state === 'closed' ? 'active' : ''}" data-f-state="closed">Cerradas (${closedCount})</button>
             <button type="button" class="os-chip ${filters.state === 'all' ? 'active' : ''}" data-f-state="all">Todas (${todosCache.length})</button>
           </div>
@@ -819,6 +821,7 @@ export async function renderTasksView(container, topbarRight, openModal) {
   };
   document.getElementById('btn-view-kanban').onclick = () => {
     viewMode = 'kanban';
+    if (filters.state === 'open') filters.state = 'all';
     document.getElementById('btn-view-kanban').classList.add('is-active');
     document.getElementById('btn-view-list').classList.remove('is-active');
     render();
@@ -839,7 +842,9 @@ export async function renderTasksView(container, topbarRight, openModal) {
           method: 'POST',
           body: { repo: selectedSyncRepo },
         });
-        toast(`Sincronizados: ${res.openCount ?? 0} abiertos, ${res.closedCount ?? 0} cerrados (${res.created} nuevos)`);
+        lastAutoSyncAt = Date.now();
+        invalidateApiCache('/api/todos');
+        toast(`Sincronizados: ${res.openCount ?? 0} abiertos, ${res.inProgressCount ?? 0} en curso, ${res.closedCount ?? 0} cerrados`);
         await fetchTodos();
       } catch (err) {
         toast(err.message, 'err');
@@ -849,4 +854,38 @@ export async function renderTasksView(container, topbarRight, openModal) {
 
   await loadRepos();
   await fetchTodos();
+
+  // Background auto-sync with GitHub on open (throttled to every 90s) so open/in-progress/closed are always fresh
+  async function silentGithubSync() {
+    if (!githubConfigured || navigator.onLine === false) return;
+    if (document.visibilityState === 'hidden') return;
+    try {
+      await api('/api/github/sync', {
+        method: 'POST',
+        body: { repo: selectedSyncRepo },
+        silent: true,
+        timeoutMs: 25000,
+      });
+      lastAutoSyncAt = Date.now();
+      invalidateApiCache('/api/todos');
+      const fresh = await api('/api/todos', { silent: true, cache: false });
+      if (Array.isArray(fresh)) {
+        todosCache = fresh;
+        render();
+      }
+    } catch {
+      // Preserve current cache on network error
+    }
+  }
+
+  if (githubConfigured && Date.now() - lastAutoSyncAt > 90000) {
+    silentGithubSync();
+  }
+
+  const tasksTimer = setInterval(() => {
+    if (document.visibilityState === 'hidden' || navigator.onLine === false) return;
+    if (document.getElementById('os-modal-backdrop')?.classList.contains('open')) return;
+    silentGithubSync();
+  }, 90000);
+  registerViewCleanup(() => clearInterval(tasksTimer));
 }
