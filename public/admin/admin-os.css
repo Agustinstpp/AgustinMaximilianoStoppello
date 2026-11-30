@@ -2391,13 +2391,12 @@ a { color: var(--os-accent); text-decoration: none; }
     inset 0 1px 0 rgba(255, 255, 255, 0.2),
     0 14px 36px rgba(0, 0, 0, 0.58);
   opacity: 0;
-  transform: translateY(-4px);
-  transition: opacity 0.12s ease, transform 0.12s ease;
+  will-change: transform, opacity;
+  transition: opacity 0.12s ease;
 }
 
 .an-chart-tooltip.visible {
   opacity: 1;
-  transform: translateY(0);
 }
 
 .an-day-inspector {

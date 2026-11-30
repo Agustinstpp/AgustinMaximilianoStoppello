@@ -588,6 +588,11 @@ export async function renderAnalyticsView(container, topbarRight) {
   let chartMode = 'both';
   let selectedDay = null;
   let customRange = null; // { start: 'YYYY-MM-DD', end: 'YYYY-MM-DD' }
+  let communityCache = null;
+  let hasRenderedOnce = false;
+  let loadSeq = 0;
+  const analyticsCache = new Map();
+  const dayDetailCache = new Map();
 
   topbarRight.innerHTML = `
     <select class="gtask-filter-select" id="an-days" title="Período de análisis">
@@ -619,9 +624,13 @@ export async function renderAnalyticsView(container, topbarRight) {
     const panel = document.getElementById('an-day-inspector');
     if (!panel) return;
     panel.style.display = 'block';
-    panel.innerHTML = `<div style="font-size:13px;color:var(--os-text-3);">Cargando detalle de ${esc(fmtDayLongAr(dayStr))}…</div>`;
+    const cached = dayDetailCache.get(dayStr);
+    if (!cached) {
+      panel.innerHTML = `<div style="font-size:13px;color:var(--os-text-3);">Cargando detalle de ${esc(fmtDayLongAr(dayStr))}…</div>`;
+    }
     try {
-      const det = await api(`/api/analytics?day=${encodeURIComponent(dayStr)}`);
+      const det = cached || (await api(`/api/analytics?day=${encodeURIComponent(dayStr)}`));
+      dayDetailCache.set(dayStr, det);
       const ds = det.summary || {};
       const dayPages = det.topPages || [];
       const dayRefs = det.referrers || [];
@@ -732,19 +741,33 @@ export async function renderAnalyticsView(container, topbarRight) {
     let brushPointerId = null;
     let brushStartIdx = -1;
     let brushEndIdx = -1;
+    let lastHoverIdx = -1;
+    let lastBrushKey = '';
+    let pendingClientX = null;
+    let rafId = 0;
+
+    // Cache bounding rects to eliminate layout thrashing on pointermove
+    let cachedSvgRect = null;
+    let cachedShellRect = null;
+    function refreshRects() {
+      cachedSvgRect = svg.getBoundingClientRect();
+      cachedShellRect = shell.getBoundingClientRect();
+    }
+    refreshRects();
 
     function positionTooltipAtSvgX(svgX) {
-      const shellRect = shell.getBoundingClientRect();
-      const svgRect = svg.getBoundingClientRect();
-      const pxX = svgRect.left - shellRect.left + (svgX / w) * svgRect.width;
+      if (!cachedSvgRect || !cachedShellRect || !cachedSvgRect.width) refreshRects();
+      const pxX = cachedSvgRect.left - cachedShellRect.left + (svgX / w) * cachedSvgRect.width;
       const tipW = 204;
-      const left = Math.max(8, Math.min(shellRect.width - tipW - 8, pxX - tipW / 2));
-      tooltip.style.left = `${Math.round(left)}px`;
-      tooltip.classList.add('visible');
+      const left = Math.max(8, Math.min(cachedShellRect.width - tipW - 8, pxX - tipW / 2));
+      tooltip.style.transform = `translate3d(${Math.round(left)}px, 0, 0)`;
+      if (!tooltip.classList.contains('visible')) tooltip.classList.add('visible');
     }
 
     function showIndex(idx) {
-      if (idx < 0 || idx >= daily.length) return;
+      if (idx < 0 || idx >= daily.length || idx === lastHoverIdx) return;
+      lastHoverIdx = idx;
+      lastBrushKey = '';
       const d = daily[idx];
       const prev = idx > 0 ? daily[idx - 1] : null;
       const vCurr = Number(d.pageviews || 0);
@@ -798,6 +821,11 @@ export async function renderAnalyticsView(container, topbarRight) {
         return;
       }
 
+      const key = `${i0}:${i1}`;
+      if (key === lastBrushKey) return;
+      lastBrushKey = key;
+      lastHoverIdx = -1;
+
       const x0 = xAt(i0);
       const x1 = xAt(i1);
       if (brushRect) {
@@ -832,20 +860,25 @@ export async function renderAnalyticsView(container, topbarRight) {
     }
 
     function indexFromClientX(clientX) {
-      const rect = svg.getBoundingClientRect();
-      const svgX = ((clientX - rect.left) / rect.width) * w;
+      if (!cachedSvgRect || !cachedSvgRect.width) refreshRects();
+      const svgX = ((clientX - cachedSvgRect.left) / cachedSvgRect.width) * w;
       if (daily.length === 1) return 0;
       const ratio = Math.max(0, Math.min(1, (svgX - padL) / plotW));
       return Math.round(ratio * (daily.length - 1));
     }
 
+    svg.addEventListener('pointerenter', refreshRects);
+
     svg.addEventListener('pointerdown', (e) => {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
+      refreshRects();
       const idx = indexFromClientX(e.clientX);
       isBrushing = true;
       brushPointerId = e.pointerId;
       brushStartIdx = idx;
       brushEndIdx = idx;
+      lastHoverIdx = -1;
+      lastBrushKey = '';
       try {
         svg.setPointerCapture(e.pointerId);
       } catch {}
@@ -853,31 +886,40 @@ export async function renderAnalyticsView(container, topbarRight) {
     });
 
     svg.addEventListener('pointermove', (e) => {
-      const idx = indexFromClientX(e.clientX);
-      if (isBrushing && e.pointerId === brushPointerId) {
-        brushEndIdx = idx;
-        updateBrushVisual();
-      } else if (!isBrushing) {
-        showIndex(idx);
-      }
+      if (isBrushing && e.pointerId !== brushPointerId) return;
+      pendingClientX = e.clientX;
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (pendingClientX === null) return;
+        const idx = indexFromClientX(pendingClientX);
+        if (isBrushing) {
+          brushEndIdx = idx;
+          updateBrushVisual();
+        } else {
+          showIndex(idx);
+        }
+      });
     });
 
     function finishBrush(e) {
       if (!isBrushing || (e && e.pointerId !== brushPointerId)) return;
       isBrushing = false;
       brushPointerId = null;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       const i0 = Math.min(brushStartIdx, brushEndIdx);
       const i1 = Math.max(brushStartIdx, brushEndIdx);
       if (brushRect) brushRect.style.display = 'none';
 
       if (i0 >= 0 && i1 >= 0) {
         if (i1 > i0 && daily[i0]?.day && daily[i1]?.day) {
-          // User dragged across a range: analyze ONLY that range!
           selectedDay = null;
           customRange = { start: daily[i0].day, end: daily[i1].day };
           load();
         } else if (daily[i0]?.day) {
-          // Single tap / click: inspect that specific day
           inspectDay(daily[i0].day);
         }
       }
@@ -892,6 +934,7 @@ export async function renderAnalyticsView(container, topbarRight) {
 
     svg.addEventListener('pointerleave', (e) => {
       if (!isBrushing && e.pointerType === 'mouse') {
+        lastHoverIdx = -1;
         tooltip.classList.remove('visible');
         if (crosshair) crosshair.style.display = 'none';
         if (ring) ring.style.display = 'none';
@@ -899,15 +942,32 @@ export async function renderAnalyticsView(container, topbarRight) {
     });
   }
 
-  async function load() {
-    container.innerHTML = renderSkeleton('stats');
+  async function load(forceRefresh = false) {
+    const seq = ++loadSeq;
     const queryUrl = customRange
       ? `/api/analytics?start=${encodeURIComponent(customRange.start)}&end=${encodeURIComponent(customRange.end)}`
       : `/api/analytics?days=${days}`;
+
+    const hasCachedAnalytics = !forceRefresh && analyticsCache.has(queryUrl);
+    if (!hasRenderedOnce && !hasCachedAnalytics) {
+      container.innerHTML = renderSkeleton('stats');
+    } else if (!hasCachedAnalytics) {
+      container.style.transition = 'opacity 0.14s ease';
+      container.style.opacity = '0.68';
+    }
+
     const [d, community] = await Promise.all([
-      api(queryUrl),
-      api('/api/admin/community-stats').catch(() => ({ users: [], totals: {} })),
+      hasCachedAnalytics ? Promise.resolve(analyticsCache.get(queryUrl)) : api(queryUrl),
+      !forceRefresh && communityCache
+        ? Promise.resolve(communityCache)
+        : api('/api/admin/community-stats').catch(() => ({ users: [], totals: {} })),
     ]);
+
+    if (seq !== loadSeq) return;
+    analyticsCache.set(queryUrl, d);
+    communityCache = community;
+    container.style.opacity = '1';
+    hasRenderedOnce = true;
     const s = d.summary || {};
     const cmp = d.comparison || {};
     const activeDays = Number(d.days || days);
@@ -1254,7 +1314,9 @@ export async function renderAnalyticsView(container, topbarRight) {
             body: { banned: willBan },
           });
           toast(willBan ? 'Cuenta suspendida e IP bloqueada' : 'Cuenta reactivada');
-          await load();
+          communityCache = null;
+          invalidateApiCache('/api/admin/community-stats');
+          await load(true);
         });
       };
     });
@@ -1268,16 +1330,22 @@ export async function renderAnalyticsView(container, topbarRight) {
   };
   document.getElementById('an-refresh').onclick = () =>
     withLoading(document.getElementById('an-refresh'), () => {
+      analyticsCache.clear();
+      dayDetailCache.clear();
+      communityCache = null;
       invalidateApiCache('/api/analytics');
       invalidateApiCache('/api/admin/community-stats');
-      return load();
+      return load(true);
     }, 'Actualizando…');
   document.getElementById('an-reset').onclick = () => {
     if (!confirm('¿Reiniciar todas las estadísticas? Esta acción no se puede deshacer.')) return;
     withLoading(document.getElementById('an-reset'), async () => {
       await api('/api/analytics', { method: 'DELETE' });
+      analyticsCache.clear();
+      dayDetailCache.clear();
+      invalidateApiCache('/api/analytics');
       toast('Estadísticas reiniciadas');
-      await load();
+      await load(true);
     }, 'Reiniciando…');
   };
 
