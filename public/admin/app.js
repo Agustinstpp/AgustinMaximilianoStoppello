@@ -6,6 +6,7 @@ import { renderWorkspacePageView } from './editor.js';
 import { renderCalendarView } from './calendar.js';
 import { renderMailView } from './mail.js';
 import { renderTasksView } from './tasks.js';
+import { initContextMenus } from './context-menu.js';
 import {
   renderProjectsView,
   renderBrandsView,
@@ -1309,6 +1310,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('btn-bnav-more')?.addEventListener('click', openMoreSheet);
   document.getElementById('btn-mobile-actions')?.addEventListener('click', openTopbarActionsSheet);
   initLiquidBottomNav();
+  initContextMenus({
+    getPages: () => pagesCache,
+    navigateTo,
+    refreshCurrentView: () => navigateTo(currentView, currentPageId),
+    refreshSidebarData,
+    createNewPage,
+    openModal,
+    openCommandPalette,
+  });
 
   // Observe topbar controls so mobile automatically collapses 2+ controls into the "Acciones" sheet
   const topbarRightEl = document.getElementById('os-topbar-right');
