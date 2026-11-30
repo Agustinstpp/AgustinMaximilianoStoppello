@@ -1,6 +1,6 @@
 // Dual-Account Gmail Client (Gmail-inspired UX in agustinst.code aesthetic)
 
-import { api, esc, toast, withLoading } from './api.js';
+import { api, esc, toast, withLoading, renderSkeleton, invalidateApiCache } from './api.js';
 import { icon } from './icons.js';
 
 const FOLDERS = [
@@ -334,7 +334,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
       nextPageTokens = {};
       hasMoreMail = false;
       mailErrors = [];
-      listEl.innerHTML = `<div style="padding:20px;color:var(--os-text-3);font-size:13px;">Cargando correos…</div>`;
+      listEl.innerHTML = `<div style="padding:12px;">${renderSkeleton('list')}</div>`;
     } else {
       const btn = document.getElementById('btn-mail-load-more');
       if (btn) { btn.disabled = true; btn.textContent = 'Cargando más…'; }
@@ -589,7 +589,10 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
 
   document.getElementById('btn-mail-accounts').onclick = openAccountsModal;
   document.getElementById('btn-mail-refresh').onclick = () =>
-    withLoading(document.getElementById('btn-mail-refresh'), () => loadMessages(false));
+    withLoading(document.getElementById('btn-mail-refresh'), () => {
+      invalidateApiCache('/api/mail');
+      return loadMessages(false);
+    });
   document.getElementById('btn-mail-compose').onclick = () => openComposeModal();
 
   await loadAccounts();

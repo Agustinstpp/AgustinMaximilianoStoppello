@@ -1,6 +1,6 @@
 // Unified Calendar View (Local D1 Events + Todos with due dates + Google Calendar Personal/Empresa)
 
-import { api, esc, toast, fmtDateTime, withLoading } from './api.js';
+import { api, esc, toast, fmtDateTime, withLoading, renderSkeleton, invalidateApiCache } from './api.js';
 import { icon } from './icons.js';
 
 const MONTHS = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
@@ -29,7 +29,7 @@ export async function renderCalendarView(container, topbarRight, openModal) {
     const startRange = new Date(firstDay.getTime() - 7 * 86400000).toISOString();
     const endRange = new Date(lastDay.getTime() + 14 * 86400000).toISOString();
 
-    container.innerHTML = `<p style="color:var(--os-text-3);">Cargando calendario…</p>`;
+    container.innerHTML = renderSkeleton('calendar');
 
     try {
       const [calData, accData] = await Promise.all([
@@ -279,7 +279,10 @@ export async function renderCalendarView(container, topbarRight, openModal) {
   }
 
   document.getElementById('btn-cal-refresh').onclick = () =>
-    withLoading(document.getElementById('btn-cal-refresh'), loadAndDraw, 'Sincronizando…');
+    withLoading(document.getElementById('btn-cal-refresh'), () => {
+      invalidateApiCache('/api/calendar');
+      return loadAndDraw();
+    }, 'Sincronizando…');
   document.getElementById('btn-cal-new').onclick = () => openEventFormModal();
 
   await loadAndDraw();

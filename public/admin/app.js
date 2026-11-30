@@ -1,6 +1,6 @@
 // Admin OS Main Application Shell (Sidebar, Auth, Home Dashboard, Command Palette Ctrl+K)
 
-import { api, esc, toast, fmtDateTime, withLoading } from './api.js';
+import { api, esc, toast, fmtDateTime, withLoading, renderSkeleton } from './api.js';
 import { icon, renderPageIcon } from './icons.js';
 import { renderWorkspacePageView } from './editor.js';
 import { renderCalendarView } from './calendar.js';
@@ -18,6 +18,15 @@ let googleAccountsCache = [];
 let currentView = 'home';
 let currentPageId = null;
 let deferredInstallPrompt = null;
+let navSeq = 0;
+
+function isAppInstalled() {
+  return Boolean(
+    window.matchMedia?.('(display-mode: standalone)').matches ||
+      window.navigator.standalone === true ||
+      document.referrer.startsWith('android-app://')
+  );
+}
 
 function urlBase64ToUint8Array(base64String) {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
@@ -243,14 +252,15 @@ function buildMiniSparkline(values, color = '#c8f31d') {
 }
 
 async function renderHomeView(container, topbarRight) {
+  const showInstall = !isAppInstalled();
   topbarRight.innerHTML = `
     <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-push-btn">${icon('sparkles', 14)} Notificaciones</button>
-    <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-install-btn">${icon('upload', 14)} Instalar App</button>
+    ${showInstall ? `<button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-install-btn">${icon('upload', 14)} Instalar App</button>` : ''}
     <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-new-note">${icon('plus', 14)} Nueva nota</button>
     <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="home-open-mail">${icon('mail', 14)} Correo</button>
   `;
 
-  container.innerHTML = `<p style="color:var(--os-text-3);">Cargando centro de mando…</p>`;
+  container.innerHTML = renderSkeleton('home');
 
   const [analytics, todos, calData, projData, postData] = await Promise.all([
     api('/api/analytics?days=7').catch(() => ({ summary: {}, daily: [], topPages: [] })),
@@ -527,6 +537,7 @@ const VIEW_LABELS = {
 };
 
 async function navigateTo(view, pageId = null) {
+  const seq = ++navSeq;
   currentView = view;
   currentPageId = pageId;
 
@@ -550,8 +561,13 @@ async function navigateTo(view, pageId = null) {
   const container = document.getElementById('os-content');
   const topbarRight = document.getElementById('os-topbar-right');
   const breadcrumb = document.getElementById('os-breadcrumb');
-  container.classList.remove('os-content--flush');
+  container.classList.remove('os-content--flush', 'os-view-enter');
+  void container.offsetWidth;
+  container.classList.add('os-view-enter');
   topbarRight.innerHTML = '';
+
+  // Bail out cleanly if another navigation started before async work finished
+  if (seq !== navSeq) return;
 
   if (view === 'page' && pageId) {
     const p = pagesCache.find((x) => x.id === pageId);
@@ -874,10 +890,14 @@ function openMoreSheet() {
         ${icon('sparkles', 19)}
         <span>Notificaciones</span>
       </button>
-      <button type="button" class="os-sheet-tile" id="more-install">
-        ${icon('upload', 19)}
-        <span>Instalar App</span>
-      </button>
+      ${
+        !isAppInstalled()
+          ? `<button type="button" class="os-sheet-tile" id="more-install">
+               ${icon('upload', 19)}
+               <span>Instalar App</span>
+             </button>`
+          : ''
+      }
       <a href="/" target="_blank" class="os-sheet-tile">
         ${icon('globe', 19)}
         <span>Ver sitio</span>
@@ -978,6 +998,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
     deferredInstallPrompt = e;
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    document.getElementById('home-install-btn')?.remove();
+    document.getElementById('more-install')?.remove();
   });
   // Show OAuth admin rejection error if redirected back with ?auth_error=...
   const initParams = new URLSearchParams(window.location.search);

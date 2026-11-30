@@ -1,6 +1,6 @@
 // Portfolio CMS (Projects, Brand Works, Blog Posts) + Site Analytics
 
-import { api, esc, toast, uploadImageR2, pickImage, fmtDate, fmtDateTime, withLoading } from './api.js';
+import { api, esc, toast, uploadImageR2, pickImage, fmtDate, fmtDateTime, withLoading, renderSkeleton, invalidateApiCache } from './api.js';
 import { icon } from './icons.js';
 
 // ─── Projects ─────────────────────────────────────────────────────────────────
@@ -544,7 +544,7 @@ export async function renderAnalyticsView(container, topbarRight) {
   }
 
   async function load() {
-    container.innerHTML = `<p style="color:var(--os-text-3);">Cargando estadísticas…</p>`;
+    container.innerHTML = renderSkeleton('stats');
     const [d, community] = await Promise.all([
       api(`/api/analytics?days=${days}`),
       api('/api/admin/community-stats').catch(() => ({ users: [], totals: {} })),
@@ -850,7 +850,11 @@ export async function renderAnalyticsView(container, topbarRight) {
     load();
   };
   document.getElementById('an-refresh').onclick = () =>
-    withLoading(document.getElementById('an-refresh'), load, 'Actualizando…');
+    withLoading(document.getElementById('an-refresh'), () => {
+      invalidateApiCache('/api/analytics');
+      invalidateApiCache('/api/admin/community-stats');
+      return load();
+    }, 'Actualizando…');
   document.getElementById('an-reset').onclick = () => {
     if (!confirm('¿Reiniciar todas las estadísticas? Esta acción no se puede deshacer.')) return;
     withLoading(document.getElementById('an-reset'), async () => {

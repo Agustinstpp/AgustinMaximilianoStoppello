@@ -1,6 +1,6 @@
 // Notion-style Block Editor with / slash command menu, drag-and-drop, image upload & Publish to Blog
 
-import { api, esc, toast, uploadImageR2, pickImage, fmtDateTime, withLoading } from './api.js';
+import { api, esc, toast, uploadImageR2, pickImage, fmtDateTime, withLoading, renderSkeleton } from './api.js';
 import { icon, renderPageIcon, PAGE_ICON_KEYS } from './icons.js';
 
 const BLOCK_TYPES = [
@@ -403,7 +403,7 @@ function renderBlocks(focusId = null) {
 
 export async function renderWorkspacePageView(container, topbarRight, pageId, callbacks = {}) {
   onPageMetaChanged = callbacks.onMetaChanged || null;
-  container.innerHTML = `<div class="notion-doc"><p style="color:var(--os-text-3);">Cargando página…</p></div>`;
+  container.innerHTML = renderSkeleton('doc');
 
   const { page } = await api(`/api/workspace/pages/${pageId}`);
   activePage = page;

@@ -1,6 +1,76 @@
 // Admin OS API client, global progress bar & button loading helpers
 
 let activeRequests = 0;
+const getCache = new Map();
+const DEFAULT_CACHE_TTL_MS = 25000;
+
+export function invalidateApiCache(prefix = '') {
+  if (!prefix) {
+    getCache.clear();
+    return;
+  }
+  for (const key of getCache.keys()) {
+    if (key.startsWith(prefix)) getCache.delete(key);
+  }
+}
+
+export function renderSkeleton(kind = 'list') {
+  if (kind === 'home') {
+    return `
+      <div style="max-width:1120px;margin:0 auto;">
+        <div class="os-skel os-skel-line" style="width:180px;height:14px;margin-bottom:10px;"></div>
+        <div class="os-skel os-skel-line" style="width:260px;height:28px;margin-bottom:20px;"></div>
+        <div class="os-grid-4" style="margin-bottom:18px;">
+          <div class="os-skel os-skel-card"></div>
+          <div class="os-skel os-skel-card"></div>
+          <div class="os-skel os-skel-card"></div>
+          <div class="os-skel os-skel-card"></div>
+        </div>
+        <div class="os-grid-2">
+          <div class="os-skel" style="height:240px;border-radius:14px;"></div>
+          <div class="os-skel" style="height:240px;border-radius:14px;"></div>
+        </div>
+      </div>`;
+  }
+  if (kind === 'stats') {
+    return `
+      <div style="max-width:1160px;margin:0 auto;">
+        <div class="os-grid-3" style="margin-bottom:16px;">
+          <div class="os-skel os-skel-card"></div>
+          <div class="os-skel os-skel-card"></div>
+          <div class="os-skel os-skel-card"></div>
+        </div>
+        <div class="os-skel" style="height:220px;border-radius:14px;margin-bottom:16px;"></div>
+        <div class="os-grid-2">
+          <div class="os-skel" style="height:190px;border-radius:14px;"></div>
+          <div class="os-skel" style="height:190px;border-radius:14px;"></div>
+        </div>
+      </div>`;
+  }
+  if (kind === 'calendar') {
+    return `
+      <div>
+        <div class="os-skel os-skel-line" style="width:220px;height:24px;margin-bottom:16px;"></div>
+        <div class="os-skel" style="height:420px;border-radius:14px;"></div>
+      </div>`;
+  }
+  if (kind === 'doc') {
+    return `
+      <div class="notion-doc">
+        <div class="os-skel os-skel-line" style="width:55%;height:34px;margin-bottom:18px;"></div>
+        <div class="os-skel os-skel-line" style="width:92%;margin-bottom:10px;"></div>
+        <div class="os-skel os-skel-line" style="width:84%;margin-bottom:10px;"></div>
+        <div class="os-skel os-skel-line" style="width:70%;margin-bottom:10px;"></div>
+      </div>`;
+  }
+  return `
+    <div>
+      <div class="os-skel os-skel-row"></div>
+      <div class="os-skel os-skel-row"></div>
+      <div class="os-skel os-skel-row"></div>
+      <div class="os-skel os-skel-row"></div>
+    </div>`;
+}
 
 function setTopProgress(visible) {
   let bar = document.getElementById('os-top-progress');
@@ -56,6 +126,17 @@ export async function withLoading(el, fn, loadingText = null) {
 }
 
 export async function api(path, options = {}) {
+  const method = (options.method || 'GET').toUpperCase();
+  const useCache = method === 'GET' && options.cache !== false;
+
+  if (useCache && getCache.has(path)) {
+    const hit = getCache.get(path);
+    if (Date.now() < hit.exp) {
+      return hit.data;
+    }
+    getCache.delete(path);
+  }
+
   activeRequests++;
   setTopProgress(true);
   try {
@@ -77,6 +158,13 @@ export async function api(path, options = {}) {
       err.status = res.status;
       err.data = data;
       throw err;
+    }
+    if (method === 'GET') {
+      const ttl = typeof options.cacheTtl === 'number' ? options.cacheTtl : DEFAULT_CACHE_TTL_MS;
+      getCache.set(path, { data, exp: Date.now() + ttl });
+    } else {
+      // Any mutation clears cached GET responses so fresh state is always loaded
+      getCache.clear();
     }
     return data;
   } finally {

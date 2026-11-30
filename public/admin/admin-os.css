@@ -1533,6 +1533,50 @@ a { color: var(--os-accent); text-decoration: none; }
 }
 .dash-table tr:last-child td { border-bottom: none; }
 
+/* ─── Smooth View Transitions & Liquid Glass Skeletons ─── */
+@keyframes os-view-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes os-shimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+
+.os-view-enter {
+  animation: os-view-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.os-skel {
+  border-radius: 10px;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.035) 25%,
+    rgba(200, 243, 29, 0.07) 50%,
+    rgba(255, 255, 255, 0.035) 75%
+  );
+  background-size: 220% 100%;
+  animation: os-shimmer 1.35s ease-in-out infinite;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.os-skel-line {
+  height: 12px;
+  border-radius: 6px;
+}
+
+.os-skel-card {
+  height: 112px;
+  border-radius: 14px;
+}
+
+.os-skel-row {
+  height: 62px;
+  border-radius: 12px;
+  margin-bottom: 10px;
+}
+
 /* ─── Global Loading Bar & Button Spinners ─── */
 @keyframes os-spin {
   to { transform: rotate(360deg); }
