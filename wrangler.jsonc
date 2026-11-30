@@ -28,5 +28,8 @@
       "binding": "MEDIA",
       "bucket_name": "agustinst-code-media"
     }
-  ]
+  ],
+  "triggers": {
+    "crons": ["*/10 * * * *"]
+  }
 }

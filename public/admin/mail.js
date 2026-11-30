@@ -79,11 +79,14 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
                   .map(
                     (a) => `
                   <div class="os-list-row" style="margin-bottom:8px;">
-                    <div style="display:flex;align-items:center;gap:10px;">
-                      ${a.picture ? `<img src="${esc(a.picture)}" style="width:32px;height:32px;border-radius:99px;">` : icon('mail', 18)}
-                      <div>
-                        <div style="font-weight:600;">${esc(a.name || a.email)} <span class="os-pill ${a.label === 'Empresa' ? 'os-pill--purple' : 'os-pill--blue'}">${esc(a.label)}</span></div>
-                        <div style="font-size:12px;color:var(--os-text-3);">${esc(a.email)}</div>
+                    <div style="display:flex;align-items:center;gap:10px;flex:1;min-width:0;">
+                      ${a.picture ? `<img src="${esc(a.picture)}" style="width:32px;height:32px;border-radius:99px;flex-shrink:0;">` : icon('mail', 18)}
+                      <div style="min-width:0;flex:1;">
+                        <div style="font-size:12px;color:var(--os-text-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(a.email)}</div>
+                        <div style="display:flex;gap:6px;margin-top:4px;align-items:center;">
+                          <input type="text" class="os-input" data-rename-input="${esc(a.id)}" value="${esc(a.label)}" placeholder="Nombre (ej: Smartechs)" style="padding:5px 9px;font-size:12.5px;max-width:190px;">
+                          <button type="button" class="os-btn os-btn-sm os-btn-pill" data-rename-save="${esc(a.id)}">Renombrar</button>
+                        </div>
                       </div>
                     </div>
                     <button type="button" class="os-btn os-btn-danger os-btn-sm os-btn-pill" data-disconnect-acc="${esc(a.id)}">Desconectar</button>
@@ -93,16 +96,36 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
               : `<p style="color:var(--os-text-2);font-size:13px;">Todavía no conectaste ninguna cuenta de Google.</p>`
           }
         </div>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;">
-          <button type="button" class="os-btn os-btn-accent os-btn-pill" id="modal-connect-personal" ${googleConfigured ? '' : 'disabled'}>+ Conectar Google Personal</button>
-          <button type="button" class="os-btn os-btn-pill" id="modal-connect-empresa" ${googleConfigured ? '' : 'disabled'}>+ Conectar Google Empresa</button>
+        <div class="os-card" style="background:var(--os-bg);padding:12px;">
+          <label style="display:block;font-size:12px;color:var(--os-text-2);margin-bottom:6px;">Conectar nueva cuenta con nombre personalizado</label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <input type="text" class="os-input" id="modal-new-acc-label" placeholder="Ej: Personal 2, Smartechs, Facultad…" style="flex:1;min-width:180px;">
+            <button type="button" class="os-btn os-btn-accent os-btn-pill" id="modal-connect-custom" ${googleConfigured ? '' : 'disabled'}>+ Conectar Google</button>
+          </div>
         </div>
       `,
       confirmText: 'Cerrar',
       onConfirm: async () => true,
       onOpen: () => {
-        document.getElementById('modal-connect-personal')?.addEventListener('click', () => startGoogleConnect('Personal'));
-        document.getElementById('modal-connect-empresa')?.addEventListener('click', () => startGoogleConnect('Empresa'));
+        document.getElementById('modal-connect-custom')?.addEventListener('click', () => {
+          const customLabel = document.getElementById('modal-new-acc-label')?.value.trim() || 'Personal';
+          startGoogleConnect(customLabel);
+        });
+        document.querySelectorAll('[data-rename-save]').forEach((btn) => {
+          btn.onclick = () => {
+            const id = btn.dataset.renameSave;
+            const inp = document.querySelector(`[data-rename-input="${id}"]`);
+            const label = (inp?.value || '').trim();
+            if (!label) return toast('Ingresá un nombre', 'err');
+            withLoading(btn, async () => {
+              await api(`/api/google/accounts/${id}`, { method: 'PATCH', body: { label } });
+              toast('Nombre actualizado');
+              await loadAccounts();
+              renderShell();
+              openAccountsModal();
+            });
+          };
+        });
         document.querySelectorAll('[data-disconnect-acc]').forEach((btn) => {
           btn.onclick = async () => {
             if (!confirm('¿Desconectar esta cuenta de Google?')) return;

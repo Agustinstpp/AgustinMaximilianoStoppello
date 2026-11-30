@@ -17,6 +17,81 @@ let pagesCache = [];
 let googleAccountsCache = [];
 let currentView = 'home';
 let currentPageId = null;
+let deferredInstallPrompt = null;
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+async function enablePushNotifications(btnEl = null) {
+  const run = async () => {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+      const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+      toast(
+        isIos
+          ? 'En iPhone: primero tocá Compartir → Agregar a pantalla de inicio, abrí la app instalada y volvé a activar.'
+          : 'Este navegador no soporta notificaciones Push.',
+        'err'
+      );
+      return;
+    }
+
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') {
+      toast('Permiso de notificaciones denegado.', 'err');
+      return;
+    }
+
+    const reg = await navigator.serviceWorker.register('/sw.js');
+    await navigator.serviceWorker.ready;
+
+    const { publicKey, configured } = await api('/api/admin/push/vapid-key');
+    if (!configured || !publicKey) {
+      toast('Claves Push no configuradas en el servidor.', 'err');
+      return;
+    }
+
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(publicKey),
+      });
+    }
+
+    await api('/api/admin/push/subscribe', {
+      method: 'POST',
+      body: sub.toJSON(),
+    });
+
+    await api('/api/admin/push/test', { method: 'POST' }).catch(() => {});
+    toast('Notificaciones 24/7 activadas en este dispositivo');
+  };
+
+  if (btnEl) return withLoading(btnEl, run, 'Activando…');
+  return run();
+}
+
+async function triggerPwaInstall() {
+  if (deferredInstallPrompt) {
+    deferredInstallPrompt.prompt();
+    const { outcome } = await deferredInstallPrompt.userChoice;
+    if (outcome === 'accepted') toast('App instalada');
+    deferredInstallPrompt = null;
+    return;
+  }
+  const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  toast(
+    isIos
+      ? 'En iPhone: tocá el botón Compartir (↑) de Safari y elegí "Agregar a pantalla de inicio".'
+      : 'Desde el menú del navegador elegí "Instalar aplicación" o "Agregar a pantalla de inicio".'
+  );
+}
 
 // ─── Modal Helper ─────────────────────────────────────────────────────────────
 
@@ -169,8 +244,9 @@ function buildMiniSparkline(values, color = '#c8f31d') {
 
 async function renderHomeView(container, topbarRight) {
   topbarRight.innerHTML = `
+    <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-push-btn">${icon('sparkles', 14)} Notificaciones</button>
+    <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-install-btn">${icon('upload', 14)} Instalar App</button>
     <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-new-note">${icon('plus', 14)} Nueva nota</button>
-    <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-open-tasks">${icon('checkSquare', 14)} Tareas</button>
     <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="home-open-mail">${icon('mail', 14)} Correo</button>
   `;
 
@@ -208,30 +284,43 @@ async function renderHomeView(container, topbarRight) {
   const avgDurLabel = avgSec < 60 ? `${avgSec}s` : `${Math.floor(avgSec / 60)}m ${avgSec % 60}s`;
 
   const now = new Date();
-  const hour = now.getHours();
-  const greeting = hour < 12 ? 'Buen día' : hour < 19 ? 'Buenas tardes' : 'Buenas noches';
-  const todayLabel = now.toLocaleDateString('es-AR', { weekday: 'long', day: 'numeric', month: 'long' });
+  const arHour = Number(
+    new Intl.DateTimeFormat('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', hour: '2-digit', hour12: false }).format(now)
+  );
+  const greeting = arHour < 12 ? 'Buen día' : arHour < 19 ? 'Buenas tardes' : 'Buenas noches';
+  const todayLabel = now.toLocaleDateString('es-AR', {
+    timeZone: 'America/Argentina/Buenos_Aires',
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+  });
+  const nowTimeLabel = now.toLocaleTimeString('es-AR', {
+    timeZone: 'America/Argentina/Buenos_Aires',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
 
   const formatDateBadge = (iso) => {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return { day: '--', mon: '' };
     return {
-      day: String(d.getDate()).padStart(2, '0'),
-      mon: d.toLocaleDateString('es-AR', { month: 'short' }).replace('.', ''),
+      day: d.toLocaleDateString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', day: '2-digit' }),
+      mon: d.toLocaleDateString('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', month: 'short' }).replace('.', ''),
     };
   };
 
   container.innerHTML = `
-    <div style="max-width:1120px;margin:0 auto;">
-      <div style="display:flex;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;gap:14px;margin-bottom:22px;">
-        <div>
-          <div style="font-size:12px;font-weight:600;text-transform:capitalize;color:var(--os-accent);letter-spacing:.02em;margin-bottom:4px;">${esc(todayLabel)}</div>
-          <h1 style="margin:0;font-size:26px;font-weight:800;letter-spacing:-0.03em;">${greeting}, Agustín</h1>
+    <div style="max-width:1120px;margin:0 auto;width:100%;min-width:0;">
+      <div style="display:flex;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:18px;">
+        <div style="min-width:0;">
+          <div style="font-size:12px;font-weight:600;text-transform:capitalize;color:var(--os-accent);letter-spacing:.02em;margin-bottom:4px;">${esc(todayLabel)} · ${esc(nowTimeLabel)} hs</div>
+          <h1 style="margin:0;font-size:clamp(22px, 5vw, 28px);font-weight:800;letter-spacing:-0.03em;">${greeting}, Agustín</h1>
         </div>
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="os-pill ${googleAccountsCache.length ? 'os-pill--blue' : ''}">${icon('mail', 11)} Google: ${googleAccountsCache.length ? `${googleAccountsCache.length} cuentas` : 'Sin conectar'}</span>
+        <div class="os-chip-row" style="max-width:100%;">
+          <span class="os-pill ${googleAccountsCache.length ? 'os-pill--blue' : ''}">${icon('mail', 11)} Google: ${googleAccountsCache.length ? `${googleAccountsCache.length} ctas` : 'Sin conectar'}</span>
           <span class="os-pill os-pill--purple">${icon('github', 11)} Issues: ${allTodos.filter((t) => t.github_repo).length}</span>
-          <span class="os-pill">${icon('layers', 11)} ${visibleProjects} proyectos · ${visiblePosts} posts</span>
+          <span class="os-pill">${icon('layers', 11)} ${visibleProjects} proy · ${visiblePosts} posts</span>
         </div>
       </div>
 
@@ -391,10 +480,13 @@ async function renderHomeView(container, topbarRight) {
     </div>
   `;
 
+  document.getElementById('home-push-btn')?.addEventListener('click', () =>
+    enablePushNotifications(document.getElementById('home-push-btn'))
+  );
+  document.getElementById('home-install-btn')?.addEventListener('click', triggerPwaInstall);
   document.getElementById('home-new-note').onclick = () => createNewPage();
   document.getElementById('home-add-page').onclick = () => createNewPage();
   document.getElementById('home-open-mail').onclick = () => navigateTo('mail');
-  document.getElementById('home-open-tasks').onclick = () => navigateTo('tasks');
   document.getElementById('home-go-tasks').onclick = () => navigateTo('tasks');
   document.getElementById('home-go-cal').onclick = () => navigateTo('calendar');
   document.getElementById('home-go-stats').onclick = () => navigateTo('stats');
@@ -778,6 +870,14 @@ function openMoreSheet() {
         ${icon('barChart', 19)}
         <span>Estadísticas</span>
       </button>
+      <button type="button" class="os-sheet-tile" id="more-push">
+        ${icon('sparkles', 19)}
+        <span>Notificaciones</span>
+      </button>
+      <button type="button" class="os-sheet-tile" id="more-install">
+        ${icon('upload', 19)}
+        <span>Instalar App</span>
+      </button>
       <a href="/" target="_blank" class="os-sheet-tile">
         ${icon('globe', 19)}
         <span>Ver sitio</span>
@@ -819,6 +919,14 @@ function openMoreSheet() {
     backdrop.classList.remove('open');
     openCommandPalette();
   };
+  document.getElementById('more-push')?.addEventListener('click', () => {
+    backdrop.classList.remove('open');
+    enablePushNotifications();
+  });
+  document.getElementById('more-install')?.addEventListener('click', () => {
+    backdrop.classList.remove('open');
+    triggerPwaInstall();
+  });
   document.getElementById('more-logout').onclick = async () => {
     await api('/api/admin/logout', { method: 'POST' }).catch(() => {});
     window.location.reload();
@@ -863,6 +971,14 @@ async function unlockWorkspace() {
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
+  // Register PWA Service Worker for 24/7 Push & Installability
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+  });
   // Show OAuth admin rejection error if redirected back with ?auth_error=...
   const initParams = new URLSearchParams(window.location.search);
   if (initParams.get('auth_error')) {

@@ -213,6 +213,21 @@ export async function deleteGoogleAccount(id, env) {
   return json({ ok: true, id });
 }
 
+export async function renameGoogleAccount(id, request, env) {
+  if (!id) return json({ error: 'Account ID required' }, 400);
+  const body = await readJson(request);
+  const label = String(body.label || '').trim().slice(0, 32);
+  if (!label) return json({ error: 'Ingresá un nombre para la cuenta.' }, 400);
+
+  const row = await env.DB.prepare(
+    `UPDATE google_accounts SET label = ?, updated_at = datetime('now') WHERE id = ? RETURNING id, label, email`
+  )
+    .bind(label, id)
+    .first();
+  if (!row) return json({ error: 'Cuenta no encontrada' }, 404);
+  return json({ ok: true, account: row });
+}
+
 async function getValidAccessToken(env, account) {
   if (account.access_token && Date.now() < Number(account.expires_at) - 120000) {
     return account.access_token;

@@ -175,11 +175,15 @@
   function fmtDate(iso) {
     if (!iso) return '';
     try {
-      return new Date(iso).toLocaleString('es-AR', {
+      const s = String(iso).trim();
+      const d = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s) ? new Date(s.replace(' ', 'T') + 'Z') : new Date(s);
+      return d.toLocaleString('es-AR', {
+        timeZone: 'America/Argentina/Buenos_Aires',
         day: '2-digit',
         month: 'short',
         hour: '2-digit',
         minute: '2-digit',
+        hour12: false,
       });
     } catch {
       return String(iso);

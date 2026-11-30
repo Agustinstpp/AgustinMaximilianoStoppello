@@ -10,6 +10,7 @@ import {
   getAdminEmail,
 } from './auth.js';
 import { moderateUserContent } from './moderation.js';
+import { sendPushToAllAdminDevices } from './push.js';
 
 const BLOG_SESSION_COOKIE = 'blog_user_session';
 const BLOG_SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
@@ -555,6 +556,17 @@ export async function handleCreateBlogComment(request, env) {
   )
     .bind(ip, user.id)
     .run();
+
+  // Notify Admin devices 24/7 via Web Push when a guest posts a comment
+  if (!user.is_admin) {
+    const labelType = targetType === 'project' ? 'Proyecto' : 'Blog';
+    await sendPushToAllAdminDevices(env, {
+      title: `Nuevo comentario en ${labelType} · ${user.alias_tag || user.full_name}`,
+      body: content.slice(0, 140),
+      url: '/admin.html#posts',
+      tag: `comment-${inserted.id}`,
+    }).catch(() => {});
+  }
 
   return json({ ok: true, comment: inserted }, 201);
 }

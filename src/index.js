@@ -23,6 +23,7 @@ import {
   handleGoogleCallback,
   listGoogleAccounts,
   deleteGoogleAccount,
+  renameGoogleAccount,
   listMailMessages,
   getMailMessage,
   sendMailMessage,
@@ -56,7 +57,14 @@ import {
   handleAdminBanUser,
 } from './blog-auth.js';
 
-const APP_VERSION = '3.2.0';
+import {
+  handlePushVapidKey,
+  handlePushSubscribe,
+  handlePushTest,
+  checkGithubUpdatesForPush,
+} from './push.js';
+
+const APP_VERSION = '3.3.0';
 
 const SECURITY_HEADERS = {
   'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
@@ -1048,6 +1056,22 @@ async function handleApi(request, url, env) {
     return method === 'POST' ? handleAdminBanUser(uid, request, env) : methodNotAllowed();
   }
 
+  if (route === 'admin/push/vapid-key') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    return method === 'GET' ? handlePushVapidKey(env) : methodNotAllowed();
+  }
+  if (route === 'admin/push/subscribe') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    return method === 'POST' ? handlePushSubscribe(request, env) : methodNotAllowed();
+  }
+  if (route === 'admin/push/test') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    return method === 'POST' ? handlePushTest(env) : methodNotAllowed();
+  }
+
   // ─── Blog Reader Auth, Comments & Likes Routes ────────────────────────────
   if (route === 'blog/auth-url') {
     return method === 'GET' ? handleBlogGoogleLoginUrl(url, env, request) : methodNotAllowed();
@@ -1151,7 +1175,9 @@ async function handleApi(request, url, env) {
     }
     if (route.startsWith('google/accounts/')) {
       const accId = route.slice('google/accounts/'.length);
-      return method === 'DELETE' ? deleteGoogleAccount(accId, env) : methodNotAllowed();
+      if (method === 'PATCH' || method === 'PUT') return renameGoogleAccount(accId, request, env);
+      if (method === 'DELETE') return deleteGoogleAccount(accId, env);
+      return methodNotAllowed();
     }
 
     if (route === 'mail/messages') {
@@ -1352,5 +1378,9 @@ export default {
       console.error('Worker error:', error);
       return jsonResponse({ error: 'Internal server error' }, 500);
     }
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(checkGithubUpdatesForPush(env));
   },
 };

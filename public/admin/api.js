@@ -102,12 +102,29 @@ export function pickImage(onPicked) {
   input.click();
 }
 
+const AR_TZ = 'America/Argentina/Buenos_Aires';
+
+export function parseDateUtcSafe(raw) {
+  if (!raw) return null;
+  if (raw instanceof Date) return raw;
+  const s = String(raw).trim();
+  // SQLite/D1 datetime('now') format: "YYYY-MM-DD HH:MM:SS" (UTC without Z)
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s)) {
+    return new Date(s.replace(' ', 'T') + 'Z');
+  }
+  // Date-only "YYYY-MM-DD" — keep at midday Argentina to avoid day shift
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    return new Date(`${s}T12:00:00-03:00`);
+  }
+  return new Date(s);
+}
+
 export function fmtDate(iso) {
   if (!iso) return '';
   try {
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return String(iso);
-    return d.toLocaleDateString('es-AR', { day: '2-digit', month: 'short', year: 'numeric' });
+    const d = parseDateUtcSafe(iso);
+    if (!d || Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleDateString('es-AR', { timeZone: AR_TZ, day: '2-digit', month: 'short', year: 'numeric' });
   } catch {
     return String(iso);
   }
@@ -116,9 +133,9 @@ export function fmtDate(iso) {
 export function fmtDateTime(iso) {
   if (!iso) return '';
   try {
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return String(iso);
-    return d.toLocaleString('es-AR', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+    const d = parseDateUtcSafe(iso);
+    if (!d || Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString('es-AR', { timeZone: AR_TZ, day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false });
   } catch {
     return String(iso);
   }

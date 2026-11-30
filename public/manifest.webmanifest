@@ -1,0 +1,25 @@
+{
+  "name": "agustinst.code Admin OS",
+  "short_name": "Admin OS",
+  "description": "Panel de administración personal: notas, tareas, GitHub Issues, calendario, correo y estadísticas.",
+  "start_url": "/admin.html",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0c0c0e",
+  "theme_color": "#0c0c0e",
+  "icons": [
+    {
+      "src": "/imag/IMG_0259.PNG",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/imag/IMG_0259.PNG",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

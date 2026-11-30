@@ -1419,6 +1419,9 @@ a { color: var(--os-accent); text-decoration: none; }
   flex-direction: column;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   transition: border-color 0.16s, transform 0.16s;
 }
 .dash-kpi:hover {
@@ -1817,6 +1820,23 @@ a { color: var(--os-accent); text-decoration: none; }
   .os-card {
     padding: 14px;
     border-radius: 14px;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  .dash-kpi {
+    padding: 13px 12px;
+  }
+  .dash-kpi-num {
+    font-size: 22px;
+  }
+  .dash-kpi-sub {
+    font-size: 11px;
+    flex-wrap: wrap;
+  }
+  .dash-event-row {
+    min-width: 0;
   }
 
   .stat-kpi-val {
