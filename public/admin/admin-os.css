@@ -2477,3 +2477,78 @@ a { color: var(--os-accent); text-decoration: none; }
     font-size: 10.5px;
   }
 }
+
+/* ─── Mail Multi-Select & Bulk Action Bar ─────────────────────────────────── */
+
+.mail-bulk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--os-border);
+  background: rgba(255, 255, 255, 0.02);
+  min-height: 40px;
+}
+
+.mail-bulk-bar.has-selection {
+  background: rgba(200, 243, 29, 0.08);
+  border-bottom-color: rgba(200, 243, 29, 0.25);
+}
+
+.mail-select-all-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--os-text-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.mail-check {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 17px;
+  height: 17px;
+  border-radius: 5px;
+  border: 1.5px solid rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.04);
+  cursor: pointer;
+  flex-shrink: 0;
+  display: inline-grid;
+  place-content: center;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.mail-check:hover {
+  border-color: var(--os-accent);
+}
+
+.mail-check:checked {
+  background: var(--os-accent);
+  border-color: var(--os-accent);
+}
+
+.mail-check:checked::after {
+  content: '';
+  width: 9px;
+  height: 5px;
+  border-left: 2px solid #0a0a0c;
+  border-bottom: 2px solid #0a0a0c;
+  transform: rotate(-45deg) translate(0.5px, -1px);
+}
+
+.mail-bulk-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.mail-row.is-selected {
+  background: rgba(200, 243, 29, 0.09) !important;
+  box-shadow: inset 3px 0 0 var(--os-accent);
+}

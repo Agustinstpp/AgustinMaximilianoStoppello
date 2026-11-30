@@ -535,44 +535,81 @@ export async function sendMailMessage(request, env) {
 
 export async function modifyMailMessage(request, env) {
   const body = await readJson(request);
-  const { account_id, id, action } = body;
-  if (!account_id || !id || !action) {
-    return json({ error: 'account_id, id y action son obligatorios' }, 400);
+  const { account_id, id, action, items } = body;
+
+  const targetItems = Array.isArray(items) && items.length
+    ? items.filter((x) => x && x.account_id && x.id)
+    : account_id && id
+      ? [{ account_id, id }]
+      : [];
+
+  if (!targetItems.length || !action) {
+    return json({ error: 'account_id/id (o items) y action son obligatorios' }, 400);
+  }
+
+  const mod = { addLabelIds: [], removeLabelIds: [] };
+  if (action === 'mark_read') mod.removeLabelIds.push('UNREAD');
+  else if (action === 'mark_unread') mod.addLabelIds.push('UNREAD');
+  else if (action === 'star') mod.addLabelIds.push('STARRED');
+  else if (action === 'unstar') mod.removeLabelIds.push('STARRED');
+  else if (action === 'archive') mod.removeLabelIds.push('INBOX');
+  else if (action === 'spam') {
+    mod.addLabelIds.push('SPAM');
+    mod.removeLabelIds.push('INBOX');
+  } else if (action !== 'trash') {
+    return json({ error: 'Acción no soportada' }, 400);
+  }
+
+  // Group items by account_id so each account executes in 1 fast batch
+  const byAccount = new Map();
+  for (const it of targetItems) {
+    const key = String(it.account_id);
+    if (!byAccount.has(key)) byAccount.set(key, []);
+    byAccount.get(key).push(String(it.id));
   }
 
   try {
-    const account = await getAccountById(env, account_id);
-    const token = await getValidAccessToken(env, account);
+    for (const [accId, ids] of byAccount.entries()) {
+      const account = await getAccountById(env, accId);
+      const token = await getValidAccessToken(env, account);
 
-    if (action === 'trash') {
-      const res = await fetch(
-        `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}/trash`,
-        { method: 'POST', headers: { Authorization: `Bearer ${token}` } }
-      );
-      if (!res.ok) throw new Error('Error moviendo a papelera');
-      return json({ ok: true });
+      if (action === 'trash') {
+        await Promise.all(
+          ids.map(async (msgId) => {
+            const res = await fetch(
+              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(msgId)}/trash`,
+              { method: 'POST', headers: { Authorization: `Bearer ${token}` } }
+            );
+            if (!res.ok) throw new Error('Error moviendo a papelera');
+          })
+        );
+      } else if (ids.length > 1) {
+        const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/batchModify', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ids, ...mod }),
+        });
+        if (!res.ok) throw new Error('Error actualizando correos en lote');
+      } else {
+        const res = await fetch(
+          `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(ids[0])}/modify`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(mod),
+          }
+        );
+        if (!res.ok) throw new Error('Error actualizando etiquetas');
+      }
     }
 
-    const mod = { addLabelIds: [], removeLabelIds: [] };
-    if (action === 'mark_read') mod.removeLabelIds.push('UNREAD');
-    if (action === 'mark_unread') mod.addLabelIds.push('UNREAD');
-    if (action === 'star') mod.addLabelIds.push('STARRED');
-    if (action === 'unstar') mod.removeLabelIds.push('STARRED');
-    if (action === 'archive') mod.removeLabelIds.push('INBOX');
-
-    const res = await fetch(
-      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}/modify`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(mod),
-      }
-    );
-    if (!res.ok) throw new Error('Error actualizando etiquetas');
-    return json({ ok: true });
+    return json({ ok: true, count: targetItems.length });
   } catch (err) {
     return json({ error: err.message }, 502);
   }

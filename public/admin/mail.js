@@ -216,39 +216,162 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
     });
   }
 
+  const selectedKeys = new Set();
+  let lastSelectedIndex = -1;
+
+  function msgKey(accountId, id) {
+    return `${accountId}:${id}`;
+  }
+
+  function applyLocalMailMutation(items, action) {
+    const keySet = new Set(items.map((x) => msgKey(x.account_id || x.accountId, x.id)));
+
+    if (action === 'archive' || action === 'trash' || action === 'spam') {
+      messagesCache = messagesCache.filter((m) => !keySet.has(msgKey(m.accountId, m.id)));
+      for (const k of keySet) selectedKeys.delete(k);
+      if (activeMsg && keySet.has(msgKey(activeMsg.accountId, activeMsg.id))) {
+        activeMsg = null;
+        const reader = document.getElementById('mail-reader-pane');
+        if (reader) {
+          reader.innerHTML = `<div style="padding:40px;color:var(--os-text-3);font-size:13.5px;text-align:center;">Seleccioná un correo de la lista para leerlo.</div>`;
+        }
+      }
+    } else if (action === 'star' || action === 'unstar') {
+      const nextStar = action === 'star';
+      for (const m of messagesCache) {
+        if (keySet.has(msgKey(m.accountId, m.id))) m.starred = nextStar;
+      }
+      if (activeMsg && keySet.has(msgKey(activeMsg.accountId, activeMsg.id))) {
+        activeMsg.starred = nextStar;
+        const starBtn = document.getElementById('mr-star');
+        if (starBtn) {
+          starBtn.classList.toggle('is-active', nextStar);
+          starBtn.innerHTML = nextStar ? icon('starFilled', 15) : icon('star', 15);
+        }
+      }
+    } else if (action === 'mark_read' || action === 'mark_unread') {
+      const nextUnread = action === 'mark_unread';
+      for (const m of messagesCache) {
+        if (keySet.has(msgKey(m.accountId, m.id))) m.unread = nextUnread;
+      }
+    }
+
+    renderMessagesList();
+  }
+
   async function quickModify(accountId, id, action, successMsg) {
+    const item = { account_id: accountId, id };
     try {
       await api('/api/mail/modify', {
         method: 'POST',
         body: { account_id: accountId, id, action },
       });
+      invalidateApiCache('/api/mail');
+      applyLocalMailMutation([item], action);
       if (successMsg) toast(successMsg);
-      if (action === 'archive' || action === 'trash') {
-        messagesCache = messagesCache.filter((m) => !(m.id === id && m.accountId === accountId));
-        if (activeMsg?.id === id) {
-          activeMsg = null;
-          const reader = document.getElementById('mail-reader-pane');
-          if (reader) reader.innerHTML = `<div style="padding:40px;color:var(--os-text-3);font-size:13.5px;">Seleccioná un correo de la lista para leerlo.</div>`;
-        }
-        renderMessagesList();
-      } else if (action === 'star' || action === 'unstar') {
-        const m = messagesCache.find((x) => x.id === id && x.accountId === accountId);
-        if (m) m.starred = action === 'star';
-        if (activeMsg?.id === id) activeMsg.starred = action === 'star';
-        renderMessagesList();
-      } else if (action === 'mark_unread') {
-        const m = messagesCache.find((x) => x.id === id && x.accountId === accountId);
-        if (m) m.unread = true;
-        renderMessagesList();
-      }
     } catch (err) {
       toast(err.message, 'err');
     }
   }
 
+  async function bulkModify(action, successLabel) {
+    const items = [];
+    for (const k of selectedKeys) {
+      const idx = k.indexOf(':');
+      if (idx > 0) items.push({ account_id: k.slice(0, idx), id: k.slice(idx + 1) });
+    }
+    if (!items.length) return;
+    if (action === 'trash' && items.length > 1 && !confirm(`¿Mover ${items.length} correos a la papelera?`)) return;
+
+    const bar = document.getElementById('mail-bulk-bar');
+    if (bar) bar.style.opacity = '0.6';
+    try {
+      await api('/api/mail/modify', {
+        method: 'POST',
+        body: { items, action },
+      });
+      invalidateApiCache('/api/mail');
+      selectedKeys.clear();
+      applyLocalMailMutation(items, action);
+      toast(`${items.length} correo${items.length > 1 ? 's' : ''} ${successLabel}`);
+    } catch (err) {
+      toast(err.message, 'err');
+    } finally {
+      if (bar) bar.style.opacity = '1';
+    }
+  }
+
+  function renderBulkBar() {
+    const bar = document.getElementById('mail-bulk-bar');
+    if (!bar) return;
+
+    // Keep only keys still present in messagesCache
+    const validKeys = new Set(messagesCache.map((m) => msgKey(m.accountId, m.id)));
+    for (const k of Array.from(selectedKeys)) {
+      if (!validKeys.has(k)) selectedKeys.delete(k);
+    }
+
+    const total = messagesCache.length;
+    const count = selectedKeys.size;
+    const allSelected = total > 0 && count === total;
+    bar.classList.toggle('has-selection', count > 0);
+
+    bar.innerHTML = `
+      <label class="mail-select-all-label">
+        <input type="checkbox" class="mail-check" id="mail-select-all" ${allSelected ? 'checked' : ''} ${total === 0 ? 'disabled' : ''}>
+        <span>${count > 0 ? `${count} seleccionado${count > 1 ? 's' : ''}` : `Seleccionar (${total})`}</span>
+      </label>
+      ${
+        count > 0
+          ? `<div class="mail-bulk-actions">
+               <button type="button" class="os-btn os-btn-sm" data-bulk-act="mark_read" title="Marcar como leído">${icon('checkSquare', 13)} Leído</button>
+               <button type="button" class="os-btn os-btn-sm" data-bulk-act="mark_unread" title="Marcar como no leído">${icon('mail', 13)} No leído</button>
+               <button type="button" class="os-btn os-btn-sm" data-bulk-act="star" title="Destacar">${icon('star', 13)}</button>
+               <button type="button" class="os-btn os-btn-sm" data-bulk-act="archive" title="Archivar">${icon('archive', 13)}</button>
+               <button type="button" class="os-btn os-btn-sm" data-bulk-act="spam" title="Marcar como Spam">${icon('info', 13)} Spam</button>
+               <button type="button" class="os-btn os-btn-danger os-btn-sm" data-bulk-act="trash" title="Mover a papelera">${icon('trash', 13)} Borrar</button>
+               <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="mail-bulk-clear" title="Quitar selección">×</button>
+             </div>`
+          : `<span style="font-size:11.5px;color:var(--os-text-3);">Marcá para acciones en lote</span>`
+      }
+    `;
+
+    const selAll = document.getElementById('mail-select-all');
+    if (selAll) {
+      selAll.indeterminate = count > 0 && count < total;
+      selAll.onchange = () => {
+        if (selAll.checked) {
+          messagesCache.forEach((m) => selectedKeys.add(msgKey(m.accountId, m.id)));
+        } else {
+          selectedKeys.clear();
+        }
+        renderMessagesList();
+      };
+    }
+
+    document.getElementById('mail-bulk-clear')?.addEventListener('click', () => {
+      selectedKeys.clear();
+      renderMessagesList();
+    });
+
+    const labels = {
+      mark_read: 'marcado(s) como leído',
+      mark_unread: 'marcado(s) como no leído',
+      star: 'destacado(s)',
+      archive: 'archivado(s)',
+      spam: 'movido(s) a Spam',
+      trash: 'movido(s) a papelera',
+    };
+    bar.querySelectorAll('[data-bulk-act]').forEach((btn) => {
+      btn.onclick = () => bulkModify(btn.dataset.bulkAct, labels[btn.dataset.bulkAct] || 'actualizado(s)');
+    });
+  }
+
   function renderMessagesList() {
     const listEl = document.getElementById('mail-list-scroll');
     if (!listEl) return;
+
+    renderBulkBar();
 
     const errorsHtml = mailErrors.length
       ? mailErrors
@@ -271,9 +394,12 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
     listEl.innerHTML =
       errorsHtml +
       messagesCache
-        .map(
-          (m) => `
-          <div class="mail-row ${m.unread ? 'unread' : ''} ${activeMsg?.id === m.id ? 'active' : ''}" data-mail-id="${esc(m.id)}" data-mail-acc="${esc(m.accountId)}">
+        .map((m, idx) => {
+          const k = msgKey(m.accountId, m.id);
+          const isSel = selectedKeys.has(k);
+          return `
+          <div class="mail-row ${m.unread ? 'unread' : ''} ${activeMsg?.id === m.id ? 'active' : ''} ${isSel ? 'is-selected' : ''}" data-mail-id="${esc(m.id)}" data-mail-acc="${esc(m.accountId)}" data-mail-idx="${idx}">
+            <input type="checkbox" class="mail-check" data-row-check="${esc(k)}" data-row-idx="${idx}" ${isSel ? 'checked' : ''} aria-label="Seleccionar correo" style="margin-top:4px;">
             <button type="button" class="os-icon-action ${m.starred ? 'is-active' : ''}" data-row-star="${esc(m.id)}" data-row-acc="${esc(m.accountId)}" data-starred="${m.starred ? '1' : '0'}" title="Destacar" style="width:24px;height:24px;margin-top:1px;">
               ${m.starred ? icon('starFilled', 13) : icon('star', 13)}
             </button>
@@ -289,11 +415,12 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
               <div class="mail-row-snippet">${esc(m.snippet)}</div>
             </div>
             <div class="mail-row-hover-actions">
+              <button type="button" class="os-icon-action" data-row-read="${esc(m.id)}" data-row-acc="${esc(m.accountId)}" data-unread="${m.unread ? '1' : '0'}" title="${m.unread ? 'Marcar como leído' : 'Marcar como no leído'}" style="width:26px;height:26px;">${m.unread ? icon('checkSquare', 13) : icon('mail', 13)}</button>
               <button type="button" class="os-icon-action" data-row-archive="${esc(m.id)}" data-row-acc="${esc(m.accountId)}" title="Archivar" style="width:26px;height:26px;">${icon('archive', 13)}</button>
               <button type="button" class="os-icon-action is-danger" data-row-trash="${esc(m.id)}" data-row-acc="${esc(m.accountId)}" title="Mover a papelera" style="width:26px;height:26px;">${icon('trash', 13)}</button>
             </div>
-          </div>`
-        )
+          </div>`;
+        })
         .join('') +
       (hasMoreMail
         ? `<div style="padding:12px;text-align:center;">
@@ -303,11 +430,48 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
 
     listEl.querySelectorAll('.mail-row').forEach((row) => {
       row.onclick = (e) => {
-        if (e.target.closest('button')) return;
+        if (e.target.closest('button, input.mail-check')) return;
         openMessage(row.dataset.mailAcc, row.dataset.mailId);
       };
     });
 
+    listEl.querySelectorAll('[data-row-check]').forEach((cb) => {
+      cb.onclick = (e) => {
+        e.stopPropagation();
+        const key = cb.dataset.rowCheck;
+        const idx = Number(cb.dataset.rowIdx);
+        if (e.shiftKey && lastSelectedIndex >= 0 && lastSelectedIndex !== idx) {
+          const i0 = Math.min(lastSelectedIndex, idx);
+          const i1 = Math.max(lastSelectedIndex, idx);
+          for (let i = i0; i <= i1; i++) {
+            const m = messagesCache[i];
+            if (m) {
+              const mk = msgKey(m.accountId, m.id);
+              if (cb.checked) selectedKeys.add(mk);
+              else selectedKeys.delete(mk);
+            }
+          }
+        } else {
+          if (cb.checked) selectedKeys.add(key);
+          else selectedKeys.delete(key);
+        }
+        lastSelectedIndex = idx;
+        renderMessagesList();
+      };
+    });
+
+    listEl.querySelectorAll('[data-row-read]').forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const isUnread = btn.dataset.unread === '1';
+        quickModify(
+          btn.dataset.rowAcc,
+          btn.dataset.rowRead,
+          isUnread ? 'mark_read' : 'mark_unread',
+          isUnread ? 'Marcado como leído' : 'Marcado como no leído'
+        );
+      };
+    });
     listEl.querySelectorAll('[data-row-star]').forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
@@ -330,7 +494,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
     document.getElementById('btn-mail-load-more')?.addEventListener('click', () => loadMessages(true));
   }
 
-  async function loadMessages(append = false) {
+  async function loadMessages(append = false, { silent = false } = {}) {
     const listEl = document.getElementById('mail-list-scroll');
     if (!listEl) return;
 
@@ -339,13 +503,14 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
       return;
     }
 
-    if (!append) {
+    if (!append && !silent) {
       messagesCache = [];
+      selectedKeys.clear();
       nextPageTokens = {};
       hasMoreMail = false;
       mailErrors = [];
       listEl.innerHTML = `<div style="padding:12px;">${renderSkeleton('list')}</div>`;
-    } else {
+    } else if (append) {
       const btn = document.getElementById('btn-mail-load-more');
       if (btn) { btn.disabled = true; btn.textContent = 'Cargando más…'; }
     }
@@ -360,7 +525,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
       if (append && Object.keys(nextPageTokens).length) {
         qs.set('page_tokens', JSON.stringify(nextPageTokens));
       }
-      const data = await api(`/api/mail/messages?${qs.toString()}`);
+      const data = await api(`/api/mail/messages?${qs.toString()}`, silent ? { silent: true, cache: false } : {});
       mailErrors = data.errors || [];
       nextPageTokens = data.nextPageTokens || {};
       hasMoreMail = Boolean(data.hasMore);
@@ -378,7 +543,9 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
 
       renderMessagesList();
     } catch (err) {
-      listEl.innerHTML = `<div style="padding:20px;color:#ff8a8a;font-size:13px;">${esc(err.message)}</div>`;
+      if (!silent) {
+        listEl.innerHTML = `<div style="padding:20px;color:#ff8a8a;font-size:13px;">${esc(err.message)}</div>`;
+      }
     }
   }
 
@@ -562,6 +729,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
               ).join('')}
             </div>
           </div>
+          <div id="mail-bulk-bar" class="mail-bulk-bar"></div>
           <div id="mail-list-scroll" class="mail-list-scroll"></div>
         </div>
         <div id="mail-reader-pane" class="mail-reader-pane">
@@ -600,15 +768,26 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
   document.getElementById('btn-mail-accounts').onclick = openAccountsModal;
   document.getElementById('btn-mail-compose').onclick = () => openComposeModal();
 
-  // Real-time 24/7 inbox auto-sync (every 30s when visible & online)
+  // Real-time 24/7 inbox auto-sync (every 30s when visible & online, in-place without flicker)
+  const onExternalMailMod = (e) => {
+    const det = e?.detail;
+    if (det && Array.isArray(det.items) && det.action) {
+      applyLocalMailMutation(det.items, det.action);
+    }
+  };
+  window.addEventListener('agustinst:mail-modified', onExternalMailMod);
+
   const mailTimer = setInterval(() => {
     if (document.visibilityState === 'hidden' || navigator.onLine === false) return;
     if (document.getElementById('os-modal-backdrop')?.classList.contains('open')) return;
     if (!accounts.length) return;
-    invalidateApiCache('/api/google/mail');
-    loadMessages(false).catch(() => {});
+    invalidateApiCache('/api/mail');
+    loadMessages(false, { silent: true }).catch(() => {});
   }, 30000);
-  registerViewCleanup(() => clearInterval(mailTimer));
+  registerViewCleanup(() => {
+    clearInterval(mailTimer);
+    window.removeEventListener('agustinst:mail-modified', onExternalMailMod);
+  });
 
   await loadAccounts();
   renderShell();

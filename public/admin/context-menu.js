@@ -247,7 +247,20 @@ export function initContextMenus(ctx) {
       const msgId = mailRow.dataset.mailId;
       const accId = mailRow.dataset.mailAcc;
       const isUnread = mailRow.classList.contains('unread');
+      const isStarred = mailRow.querySelector('[data-row-star]')?.dataset.starred === '1';
       const subject = mailRow.querySelector('.mail-row-subject')?.textContent?.trim() || 'Correo';
+      const runMailAction = async (action, msg) => {
+        await api('/api/mail/modify', {
+          method: 'POST',
+          body: { account_id: accId, id: msgId, action },
+        });
+        window.dispatchEvent(
+          new CustomEvent('agustinst:mail-modified', {
+            detail: { items: [{ account_id: accId, id: msgId }], action },
+          })
+        );
+        if (msg) toast(msg);
+      };
       return {
         title: subject.slice(0, 36),
         items: [
@@ -255,43 +268,29 @@ export function initContextMenus(ctx) {
           {
             icon: 'checkSquare',
             label: isUnread ? 'Marcar como leído' : 'Marcar como no leído',
-            action: async () => {
-              await api(`/api/google/mail/${encodeURIComponent(accId)}/messages/${encodeURIComponent(msgId)}/modify`, {
-                method: 'POST',
-                body: { action: isUnread ? 'mark_read' : 'mark_unread' },
-              });
-              invalidateApiCache('/api/google/mail');
-              toast(isUnread ? 'Marcado como leído' : 'Marcado como no leído');
-              refreshCurrentView();
-            },
+            action: () => runMailAction(isUnread ? 'mark_read' : 'mark_unread', isUnread ? 'Marcado como leído' : 'Marcado como no leído'),
+          },
+          {
+            icon: isStarred ? 'starFilled' : 'star',
+            label: isStarred ? 'Quitar destacado' : 'Destacar',
+            action: () => runMailAction(isStarred ? 'unstar' : 'star', isStarred ? 'Destacado quitado' : 'Correo destacado'),
           },
           {
             icon: 'archive',
             label: 'Archivar',
-            action: async () => {
-              await api(`/api/google/mail/${encodeURIComponent(accId)}/messages/${encodeURIComponent(msgId)}/modify`, {
-                method: 'POST',
-                body: { action: 'archive' },
-              });
-              invalidateApiCache('/api/google/mail');
-              toast('Correo archivado');
-              refreshCurrentView();
-            },
+            action: () => runMailAction('archive', 'Correo archivado'),
           },
           { divider: true },
+          {
+            icon: 'info',
+            label: 'Marcar como Spam',
+            action: () => runMailAction('spam', 'Movido a Spam'),
+          },
           {
             icon: 'trash',
             label: 'Mover a papelera',
             danger: true,
-            action: async () => {
-              await api(`/api/google/mail/${encodeURIComponent(accId)}/messages/${encodeURIComponent(msgId)}/modify`, {
-                method: 'POST',
-                body: { action: 'trash' },
-              });
-              invalidateApiCache('/api/google/mail');
-              toast('Movido a papelera');
-              refreshCurrentView();
-            },
+            action: () => runMailAction('trash', 'Movido a papelera'),
           },
         ],
       };
