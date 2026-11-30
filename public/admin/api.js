@@ -136,8 +136,15 @@ export function isNetworkError(err) {
 }
 
 export async function api(path, options = {}) {
-  const method = (options.method || 'GET').toUpperCase();
-  const useCache = method === 'GET' && options.cache !== false;
+  const {
+    cache: useApiCache,
+    cacheTtl,
+    silent,
+    timeoutMs: customTimeoutMs,
+    ...fetchOptions
+  } = options;
+  const method = (fetchOptions.method || 'GET').toUpperCase();
+  const useCache = method === 'GET' && useApiCache !== false;
 
   if (useCache && getCache.has(path)) {
     const hit = getCache.get(path);
@@ -153,22 +160,22 @@ export async function api(path, options = {}) {
     throw err;
   }
 
-  const isSilent = Boolean(options.silent);
+  const isSilent = Boolean(silent);
   if (!isSilent) {
     activeRequests++;
     setTopProgress(true);
   }
   const controller = new AbortController();
-  const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : 15000;
+  const timeoutMs = typeof customTimeoutMs === 'number' ? customTimeoutMs : 15000;
   const timerId = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const opts = {
       credentials: 'same-origin',
-      ...options,
-      signal: options.signal || controller.signal,
+      ...fetchOptions,
+      signal: fetchOptions.signal || controller.signal,
       headers: {
-        ...(options.body && !(options.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
-        ...(options.headers || {}),
+        ...(fetchOptions.body && !(fetchOptions.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
+        ...(fetchOptions.headers || {}),
       },
     };
     if (opts.body && typeof opts.body === 'object' && !(opts.body instanceof FormData)) {
@@ -183,7 +190,7 @@ export async function api(path, options = {}) {
       throw err;
     }
     if (method === 'GET') {
-      const ttl = typeof options.cacheTtl === 'number' ? options.cacheTtl : DEFAULT_CACHE_TTL_MS;
+      const ttl = typeof cacheTtl === 'number' ? cacheTtl : DEFAULT_CACHE_TTL_MS;
       getCache.set(path, { data, exp: Date.now() + ttl });
     } else {
       // Any mutation clears cached GET responses so fresh state is always loaded
