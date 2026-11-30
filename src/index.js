@@ -978,10 +978,37 @@ async function getAnalytics(url, env) {
     return getAnalyticsDayDetail(dayParam, env);
   }
 
+  const startParam = url.searchParams.get('start');
+  const endParam = url.searchParams.get('end');
+  const hasCustomRange =
+    Boolean(startParam && endParam) &&
+    /^\d{4}-\d{2}-\d{2}$/.test(startParam) &&
+    /^\d{4}-\d{2}-\d{2}$/.test(endParam) &&
+    startParam <= endParam;
+
   const rawDays = parseInt(url.searchParams.get('days'), 10);
   const days = [7, 30, 90, 365].includes(rawDays) ? rawDays : 30;
-  const sinceModifier = `-${days} days`;
-  const prevStartModifier = `-${days * 2} days`;
+
+  let currWhere = `created_at >= datetime('now', ?)`;
+  let currBind = [`-${days} days`];
+  let prevWhere = `created_at >= datetime('now', ?) AND created_at < datetime('now', ?)`;
+  let prevBind = [`-${days * 2} days`, `-${days} days`];
+  let spanDays = days;
+
+  if (hasCustomRange) {
+    const sDate = new Date(`${startParam}T00:00:00Z`);
+    const eDate = new Date(`${endParam}T00:00:00Z`);
+    spanDays = Math.max(1, Math.round((eDate.getTime() - sDate.getTime()) / 86400000) + 1);
+    const prevEndDate = new Date(sDate.getTime() - 86400000);
+    const prevStartDate = new Date(sDate.getTime() - spanDays * 86400000);
+    const prevStartStr = prevStartDate.toISOString().slice(0, 10);
+    const prevEndStr = prevEndDate.toISOString().slice(0, 10);
+
+    currWhere = `substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ?`;
+    currBind = [startParam, endParam];
+    prevWhere = `substr(created_at, 1, 10) >= ? AND substr(created_at, 1, 10) <= ?`;
+    prevBind = [prevStartStr, prevEndStr];
+  }
 
   const [
     summaryRow,
@@ -1002,9 +1029,9 @@ async function getAnalytics(url, env) {
          SUM(CASE WHEN event_type = 'section_view' THEN 1 ELSE 0 END) AS section_views,
          COUNT(DISTINCT session_id) AS unique_sessions
        FROM analytics_events
-       WHERE created_at >= datetime('now', ?)`
+       WHERE ${currWhere}`
     )
-      .bind(sinceModifier)
+      .bind(...currBind)
       .first(),
 
     env.DB.prepare(
@@ -1014,9 +1041,9 @@ async function getAnalytics(url, env) {
          SUM(CASE WHEN event_type = 'section_view' THEN 1 ELSE 0 END) AS section_views,
          COUNT(DISTINCT session_id) AS unique_sessions
        FROM analytics_events
-       WHERE created_at >= datetime('now', ?) AND created_at < datetime('now', ?)`
+       WHERE ${prevWhere}`
     )
-      .bind(prevStartModifier, sinceModifier)
+      .bind(...prevBind)
       .first(),
 
     env.DB.prepare(
@@ -1024,11 +1051,11 @@ async function getAnalytics(url, env) {
        FROM (
          SELECT session_id, SUM(duration_ms) AS session_ms
          FROM analytics_events
-         WHERE event_type = 'duration' AND duration_ms > 0 AND created_at >= datetime('now', ?)
+         WHERE event_type = 'duration' AND duration_ms > 0 AND ${currWhere}
          GROUP BY session_id
        )`
     )
-      .bind(sinceModifier)
+      .bind(...currBind)
       .first(),
 
     env.DB.prepare(
@@ -1036,11 +1063,11 @@ async function getAnalytics(url, env) {
        FROM (
          SELECT session_id, SUM(duration_ms) AS session_ms
          FROM analytics_events
-         WHERE event_type = 'duration' AND duration_ms > 0 AND created_at >= datetime('now', ?) AND created_at < datetime('now', ?)
+         WHERE event_type = 'duration' AND duration_ms > 0 AND ${prevWhere}
          GROUP BY session_id
        )`
     )
-      .bind(prevStartModifier, sinceModifier)
+      .bind(...prevBind)
       .first(),
 
     env.DB.prepare(
@@ -1050,43 +1077,43 @@ async function getAnalytics(url, env) {
          SUM(CASE WHEN event_type = 'click' THEN 1 ELSE 0 END) AS clicks,
          COUNT(DISTINCT session_id) AS sessions
        FROM analytics_events
-       WHERE created_at >= datetime('now', ?)
+       WHERE ${currWhere}
        GROUP BY day
        ORDER BY day ASC`
     )
-      .bind(sinceModifier)
+      .bind(...currBind)
       .all(),
 
     env.DB.prepare(
       `SELECT target, COUNT(*) AS views, COUNT(DISTINCT session_id) AS unique_views
        FROM analytics_events
-       WHERE event_type = 'section_view' AND target IS NOT NULL AND created_at >= datetime('now', ?)
+       WHERE event_type = 'section_view' AND target IS NOT NULL AND ${currWhere}
        GROUP BY target
        ORDER BY views DESC
        LIMIT 10`
     )
-      .bind(sinceModifier)
+      .bind(...currBind)
       .all(),
 
     env.DB.prepare(
       `SELECT path, COUNT(*) AS views, COUNT(DISTINCT session_id) AS sessions
        FROM analytics_events
-       WHERE event_type = 'pageview' AND created_at >= datetime('now', ?)
+       WHERE event_type = 'pageview' AND ${currWhere}
        GROUP BY path
        ORDER BY views DESC
        LIMIT 10`
     )
-      .bind(sinceModifier)
+      .bind(...currBind)
       .all(),
 
     env.DB.prepare(
       `SELECT device, COUNT(DISTINCT session_id) AS sessions
        FROM analytics_events
-       WHERE event_type = 'pageview' AND created_at >= datetime('now', ?)
+       WHERE event_type = 'pageview' AND ${currWhere}
        GROUP BY device
        ORDER BY sessions DESC`
     )
-      .bind(sinceModifier)
+      .bind(...currBind)
       .all(),
 
     env.DB.prepare(
@@ -1097,21 +1124,23 @@ async function getAnalytics(url, env) {
          MIN(path) AS top_landing,
          MAX(created_at) AS last_seen
        FROM analytics_events
-       WHERE event_type = 'pageview' AND created_at >= datetime('now', ?)
+       WHERE event_type = 'pageview' AND ${currWhere}
        GROUP BY referrer
        ORDER BY sessions DESC, pageviews DESC
        LIMIT 20`
     )
-      .bind(sinceModifier)
+      .bind(...currBind)
       .all(),
 
     env.DB.prepare(
       `SELECT id, event_type, path, target, category, duration_ms, device, referrer, created_at
        FROM analytics_events
-       WHERE event_type != 'duration'
+       WHERE event_type != 'duration' AND ${currWhere}
        ORDER BY id DESC
        LIMIT 25`
-    ).all(),
+    )
+      .bind(...currBind)
+      .all(),
   ]);
 
   const pageviews = Number(summaryRow?.pageviews || 0);
@@ -1127,7 +1156,8 @@ async function getAnalytics(url, env) {
   const prevAvgDurationSec = Math.round(Number(prevDurationRow?.avg_ms || 0) / 1000);
 
   return jsonResponse({
-    days,
+    days: spanDays,
+    range: hasCustomRange ? { start: startParam, end: endParam, spanDays } : null,
     summary: {
       pageviews,
       uniqueSessions,

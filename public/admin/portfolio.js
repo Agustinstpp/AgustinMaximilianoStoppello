@@ -573,6 +573,7 @@ function buildInteractiveChartMarkup(daily, mode = 'both') {
           <polygon points="${areaPts}" fill="url(#an-area-grad)" />
           ${mode !== 'views' ? `<polyline points="${sessPts}" fill="none" stroke="#60a5fa" stroke-width="2" stroke-dasharray="${mode === 'both' ? '4 3' : 'none'}" stroke-linecap="round" stroke-linejoin="round" />` : ''}
           ${mode !== 'sessions' ? `<polyline points="${viewPts}" fill="none" stroke="#c8f31d" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />` : ''}
+          <rect id="an-brush-rect" x="0" y="${padT}" width="0" height="${plotH}" rx="4" fill="rgba(200,243,29,0.18)" stroke="rgba(200,243,29,0.75)" stroke-width="1.2" style="display:none;pointer-events:none;" />
           <line id="an-crosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="rgba(200,243,29,0.45)" stroke-width="1.2" stroke-dasharray="3 3" style="display:none;" />
           <circle id="an-active-ring" cx="0" cy="0" r="7.5" fill="rgba(200,243,29,0.22)" stroke="#c8f31d" stroke-width="2" style="display:none;pointer-events:none;" />
           ${dots}
@@ -586,6 +587,7 @@ export async function renderAnalyticsView(container, topbarRight) {
   let days = 30;
   let chartMode = 'both';
   let selectedDay = null;
+  let customRange = null; // { start: 'YYYY-MM-DD', end: 'YYYY-MM-DD' }
 
   topbarRight.innerHTML = `
     <select class="gtask-filter-select" id="an-days" title="Período de análisis">
@@ -604,7 +606,8 @@ export async function renderAnalyticsView(container, topbarRight) {
     return `${Math.floor(s / 60)}m ${s % 60}s`;
   }
 
-  function periodLabel() {
+  function periodLabel(activeDays) {
+    if (customRange) return `vs ${activeDays}d ant.`;
     if (days === 7) return 'vs 7d ant.';
     if (days === 30) return 'vs 30d ant.';
     if (days === 90) return 'vs 90d ant.';
@@ -704,6 +707,7 @@ export async function renderAnalyticsView(container, topbarRight) {
     const tooltip = document.getElementById('an-chart-tooltip');
     const crosshair = document.getElementById('an-crosshair');
     const ring = document.getElementById('an-active-ring');
+    const brushRect = document.getElementById('an-brush-rect');
     if (!shell || !svg || !tooltip || !daily.length) return;
 
     const w = 780;
@@ -724,11 +728,23 @@ export async function renderAnalyticsView(container, topbarRight) {
     const xAt = (i) => (daily.length === 1 ? padL + plotW / 2 : padL + (i / (daily.length - 1)) * plotW);
     const yAt = (v) => padT + plotH - (v / maxVal) * plotH;
 
-    let activeIdx = -1;
+    let isBrushing = false;
+    let brushPointerId = null;
+    let brushStartIdx = -1;
+    let brushEndIdx = -1;
+
+    function positionTooltipAtSvgX(svgX) {
+      const shellRect = shell.getBoundingClientRect();
+      const svgRect = svg.getBoundingClientRect();
+      const pxX = svgRect.left - shellRect.left + (svgX / w) * svgRect.width;
+      const tipW = 204;
+      const left = Math.max(8, Math.min(shellRect.width - tipW - 8, pxX - tipW / 2));
+      tooltip.style.left = `${Math.round(left)}px`;
+      tooltip.classList.add('visible');
+    }
 
     function showIndex(idx) {
       if (idx < 0 || idx >= daily.length) return;
-      activeIdx = idx;
       const d = daily[idx];
       const prev = idx > 0 ? daily[idx - 1] : null;
       const vCurr = Number(d.pageviews || 0);
@@ -765,16 +781,54 @@ export async function renderAnalyticsView(container, topbarRight) {
           ${diffPct !== null ? renderDeltaBadge(diffPct, 'vs ayer') : '<span class="an-delta an-delta--flat">Inicio período</span>'}
           ${renderDeltaBadge(vsAvgPct, 'vs prom.')}
         </div>
-        <div style="font-size:10.5px;color:var(--os-text-3);">Tocá o hacé clic para ver detalle</div>
+        <div style="font-size:10.5px;color:var(--os-text-3);">Clic: detalle · Arrastrá: analizar rango</div>
       `;
 
-      const shellRect = shell.getBoundingClientRect();
-      const svgRect = svg.getBoundingClientRect();
-      const pxX = svgRect.left - shellRect.left + (cx / w) * svgRect.width;
-      const tipW = 196;
-      const left = Math.max(8, Math.min(shellRect.width - tipW - 8, pxX - tipW / 2));
-      tooltip.style.left = `${Math.round(left)}px`;
-      tooltip.classList.add('visible');
+      positionTooltipAtSvgX(cx);
+    }
+
+    function updateBrushVisual() {
+      const i0 = Math.min(brushStartIdx, brushEndIdx);
+      const i1 = Math.max(brushStartIdx, brushEndIdx);
+      if (i0 < 0 || i1 < 0) return;
+
+      if (i0 === i1) {
+        if (brushRect) brushRect.style.display = 'none';
+        showIndex(i0);
+        return;
+      }
+
+      const x0 = xAt(i0);
+      const x1 = xAt(i1);
+      if (brushRect) {
+        brushRect.setAttribute('x', x0.toFixed(1));
+        brushRect.setAttribute('width', Math.max(4, x1 - x0).toFixed(1));
+        brushRect.style.display = 'block';
+      }
+      if (crosshair) crosshair.style.display = 'none';
+      if (ring) ring.style.display = 'none';
+
+      let sumViews = 0;
+      let sumSess = 0;
+      for (let i = i0; i <= i1; i++) {
+        sumViews += views[i];
+        sumSess += sessions[i];
+      }
+      const countDays = i1 - i0 + 1;
+      tooltip.innerHTML = `
+        <div style="font-size:11px;font-weight:700;color:var(--os-accent);margin-bottom:5px;">Rango seleccionado (${countDays} días)</div>
+        <div style="font-size:11.5px;color:var(--os-text);margin-bottom:6px;text-transform:capitalize;">${esc(fmtDayShortAr(daily[i0].day))} → ${esc(fmtDayShortAr(daily[i1].day))}</div>
+        <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:3px;">
+          <span style="color:var(--os-text-2);">Visitas en rango</span>
+          <strong style="color:#c8f31d;">${sumViews}</strong>
+        </div>
+        <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:6px;">
+          <span style="color:var(--os-text-2);">Sesiones sumadas</span>
+          <strong style="color:#60a5fa;">${sumSess}</strong>
+        </div>
+        <div style="font-size:10.5px;color:var(--os-accent);">Soltá para analizar solo este rango</div>
+      `;
+      positionTooltipAtSvgX((x0 + x1) / 2);
     }
 
     function indexFromClientX(clientX) {
@@ -785,16 +839,59 @@ export async function renderAnalyticsView(container, topbarRight) {
       return Math.round(ratio * (daily.length - 1));
     }
 
-    svg.addEventListener('pointermove', (e) => {
-      showIndex(indexFromClientX(e.clientX));
-    });
     svg.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
       const idx = indexFromClientX(e.clientX);
-      showIndex(idx);
-      if (daily[idx]?.day) inspectDay(daily[idx].day);
+      isBrushing = true;
+      brushPointerId = e.pointerId;
+      brushStartIdx = idx;
+      brushEndIdx = idx;
+      try {
+        svg.setPointerCapture(e.pointerId);
+      } catch {}
+      updateBrushVisual();
     });
+
+    svg.addEventListener('pointermove', (e) => {
+      const idx = indexFromClientX(e.clientX);
+      if (isBrushing && e.pointerId === brushPointerId) {
+        brushEndIdx = idx;
+        updateBrushVisual();
+      } else if (!isBrushing) {
+        showIndex(idx);
+      }
+    });
+
+    function finishBrush(e) {
+      if (!isBrushing || (e && e.pointerId !== brushPointerId)) return;
+      isBrushing = false;
+      brushPointerId = null;
+      const i0 = Math.min(brushStartIdx, brushEndIdx);
+      const i1 = Math.max(brushStartIdx, brushEndIdx);
+      if (brushRect) brushRect.style.display = 'none';
+
+      if (i0 >= 0 && i1 >= 0) {
+        if (i1 > i0 && daily[i0]?.day && daily[i1]?.day) {
+          // User dragged across a range: analyze ONLY that range!
+          selectedDay = null;
+          customRange = { start: daily[i0].day, end: daily[i1].day };
+          load();
+        } else if (daily[i0]?.day) {
+          // Single tap / click: inspect that specific day
+          inspectDay(daily[i0].day);
+        }
+      }
+    }
+
+    svg.addEventListener('pointerup', finishBrush);
+    svg.addEventListener('pointercancel', () => {
+      isBrushing = false;
+      brushPointerId = null;
+      if (brushRect) brushRect.style.display = 'none';
+    });
+
     svg.addEventListener('pointerleave', (e) => {
-      if (e.pointerType === 'mouse') {
+      if (!isBrushing && e.pointerType === 'mouse') {
         tooltip.classList.remove('visible');
         if (crosshair) crosshair.style.display = 'none';
         if (ring) ring.style.display = 'none';
@@ -804,12 +901,16 @@ export async function renderAnalyticsView(container, topbarRight) {
 
   async function load() {
     container.innerHTML = renderSkeleton('stats');
+    const queryUrl = customRange
+      ? `/api/analytics?start=${encodeURIComponent(customRange.start)}&end=${encodeURIComponent(customRange.end)}`
+      : `/api/analytics?days=${days}`;
     const [d, community] = await Promise.all([
-      api(`/api/analytics?days=${days}`),
+      api(queryUrl),
       api('/api/admin/community-stats').catch(() => ({ users: [], totals: {} })),
     ]);
     const s = d.summary || {};
     const cmp = d.comparison || {};
+    const activeDays = Number(d.days || days);
     const communityUsers = community.users || [];
     const communityTotals = community.totals || {};
     const daily = d.daily || [];
@@ -828,12 +929,20 @@ export async function renderAnalyticsView(container, topbarRight) {
 
     const maxPage = Math.max(1, ...topPages.map((x) => Number(x.views || 0)));
     const maxSec = Math.max(1, ...topSections.map((x) => Number(x.views || 0)));
-    const pLbl = periodLabel();
+    const pLbl = periodLabel(activeDays);
 
     const ignoreOn = localStorage.getItem('agustinst_ignore_analytics') !== '0';
 
     container.innerHTML = `
       <div style="max-width:1160px;margin:0 auto;">
+        ${
+          customRange
+            ? `<div class="an-range-banner">
+                 <span><strong style="color:var(--os-accent);">Rango seleccionado activo:</strong> ${esc(fmtDayShortAr(customRange.start))} (${esc(customRange.start)}) → ${esc(fmtDayShortAr(customRange.end))} (${esc(customRange.end)}) · <strong>${activeDays} días</strong> analizados en todos los bloques</span>
+                 <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="btn-clear-range">× Volver a últimos ${days} días</button>
+               </div>`
+            : ''
+        }
         <div class="os-card" style="margin-bottom:16px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;border-color:rgba(200,243,29,0.22);padding:12px 16px;">
           <span style="font-size:12.5px;color:var(--os-text-2);">
             ${ignoreOn ? '<strong style="color:var(--os-accent);">Filtro Admin activo:</strong> tus visitas desde este dispositivo se excluyen para mantener métricas limpias.' : 'Modo pruebas: tus visitas desde este navegador se están contabilizando.'}
@@ -861,7 +970,7 @@ export async function renderAnalyticsView(container, topbarRight) {
           <div class="dash-kpi">
             <div class="dash-kpi-top"><span>Secciones vistas</span>${renderDeltaBadge(cmp.sectionsDeltaPct, pLbl)}</div>
             <div class="dash-kpi-num">${s.sectionViews || 0}</div>
-            <div class="dash-kpi-sub"><span>Anterior: ${cmp.prevSectionViews || 0}</span><strong>${days} días</strong></div>
+            <div class="dash-kpi-sub"><span>Anterior: ${cmp.prevSectionViews || 0}</span><strong>${activeDays} días</strong></div>
           </div>
           <div class="dash-kpi">
             <div class="dash-kpi-top"><span>Comunidad Blog</span>${icon('users', 14)}</div>
@@ -875,12 +984,12 @@ export async function renderAnalyticsView(container, topbarRight) {
           </div>
         </div>
 
-        <!-- Interactive SVG Chart with Scrubbing & Click-to-Inspect -->
+        <!-- Interactive SVG Chart with Brush Range Selection & Click-to-Inspect -->
         <div class="os-card" style="margin-bottom:16px;">
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
             <div>
               <h3 style="margin:0;font-size:15px;">Evolución interactiva de tráfico</h3>
-              <span style="font-size:12px;color:var(--os-text-3);">Pasá el cursor o el dedo para comparar día a día · hacé clic en cualquier fecha para ver el desglose</span>
+              <span style="font-size:12px;color:var(--os-text-3);">Arrastrá con el cursor o con el dedo sobre el gráfico para seleccionar un rango y analizar solo esa parte · clic en un día para ver detalle</span>
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <button type="button" class="os-chip ${chartMode === 'both' ? 'active' : ''}" data-chart-mode="both">Visitas + Sesiones</button>
@@ -1124,6 +1233,12 @@ export async function renderAnalyticsView(container, topbarRight) {
       inspectDay(selectedDay);
     }
 
+    document.getElementById('btn-clear-range')?.addEventListener('click', () => {
+      customRange = null;
+      selectedDay = null;
+      load();
+    });
+
     document.getElementById('btn-toggle-ignore').onclick = () => {
       localStorage.setItem('agustinst_ignore_analytics', ignoreOn ? '0' : '1');
       load();
@@ -1147,6 +1262,7 @@ export async function renderAnalyticsView(container, topbarRight) {
 
   document.getElementById('an-days').onchange = (e) => {
     days = Number(e.target.value);
+    customRange = null;
     selectedDay = null;
     load();
   };
