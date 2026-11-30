@@ -165,12 +165,152 @@
     }
 
     brandChips.forEach((chip) => {
-      chip.addEventListener('click', () => setActiveBrand(chip.dataset.brand));
+      chip.addEventListener('click', (e) => {
+        if (performance.now() < (window.__suppressBrandClickUntil || 0)) {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        setActiveBrand(chip.dataset.brand);
+      });
     });
 
     if (brandCloseBtn) {
       brandCloseBtn.addEventListener('click', clearActiveBrand);
     }
+
+    // Touch swipe & pointer drag with inertial momentum for Brands Marquee
+    (function initBrandsMarqueeSwipe() {
+      const marquee = document.getElementById('brands-marquee');
+      const track = document.getElementById('brands-track');
+      if (!marquee || !track) return;
+
+      const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      marquee.classList.add('is-js-marquee');
+
+      let halfWidth = 0;
+      let offset = 0;
+      let isDragging = false;
+      let activePointerId = null;
+      let lastX = 0;
+      let lastMoveTime = 0;
+      let dragDistance = 0;
+      let velocity = 0;
+      let isHovered = false;
+      let lastFrameTime = performance.now();
+
+      const AUTO_SPEED = prefersReduced ? 0 : -42;
+
+      function measure() {
+        const w = track.scrollWidth / 2;
+        if (w > 0) halfWidth = w;
+      }
+
+      function wrapOffset() {
+        if (halfWidth <= 0) return;
+        while (offset <= -halfWidth) offset += halfWidth;
+        while (offset > 0) offset -= halfWidth;
+      }
+
+      function applyTransform() {
+        track.style.transform = `translate3d(${offset.toFixed(2)}px, 0, 0)`;
+      }
+
+      measure();
+      window.addEventListener('resize', measure);
+      window.addEventListener('load', measure);
+
+      marquee.addEventListener('pointerenter', (e) => {
+        if (e.pointerType === 'mouse') isHovered = true;
+      });
+      marquee.addEventListener('pointerleave', (e) => {
+        if (e.pointerType === 'mouse') isHovered = false;
+      });
+
+      marquee.addEventListener('pointerdown', (e) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        measure();
+        isDragging = true;
+        activePointerId = e.pointerId;
+        lastX = e.clientX;
+        lastMoveTime = performance.now();
+        dragDistance = 0;
+        velocity = 0;
+        marquee.classList.add('is-dragging');
+      });
+
+      window.addEventListener('pointermove', (e) => {
+        if (!isDragging || e.pointerId !== activePointerId) return;
+        const now = performance.now();
+        const dx = e.clientX - lastX;
+        const dt = Math.max(now - lastMoveTime, 1);
+        dragDistance += Math.abs(dx);
+        offset += dx;
+        wrapOffset();
+        applyTransform();
+
+        const instantVel = (dx / dt) * 1000;
+        velocity = velocity * 0.45 + instantVel * 0.55;
+        lastX = e.clientX;
+        lastMoveTime = now;
+      });
+
+      function endDrag(e) {
+        if (!isDragging || (e && e.pointerId !== activePointerId)) return;
+        isDragging = false;
+        activePointerId = null;
+        marquee.classList.remove('is-dragging');
+
+        if (dragDistance > 6) {
+          window.__suppressBrandClickUntil = performance.now() + 220;
+          if (performance.now() - lastMoveTime > 90) {
+            velocity = 0;
+          } else {
+            velocity = Math.max(-2400, Math.min(2400, velocity * 1.15));
+          }
+        } else {
+          velocity = 0;
+        }
+      }
+
+      window.addEventListener('pointerup', endDrag);
+      window.addEventListener('pointercancel', endDrag);
+
+      marquee.addEventListener(
+        'wheel',
+        (e) => {
+          const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.shiftKey ? e.deltaY : 0;
+          if (!delta) return;
+          e.preventDefault();
+          measure();
+          offset -= delta * 1.2;
+          wrapOffset();
+          applyTransform();
+        },
+        { passive: false }
+      );
+
+      function tick(now) {
+        const dt = Math.min((now - lastFrameTime) / 1000, 0.05);
+        lastFrameTime = now;
+
+        if (!isDragging && halfWidth > 0) {
+          if (Math.abs(velocity) > 12) {
+            offset += velocity * dt;
+            velocity *= Math.pow(0.93, dt * 60);
+            if (Math.abs(velocity) <= 12) velocity = 0;
+          } else if (!isHovered) {
+            offset += AUTO_SPEED * dt;
+          }
+          wrapOffset();
+          applyTransform();
+        }
+
+        requestAnimationFrame(tick);
+      }
+
+      requestAnimationFrame(tick);
+    })();
 
     // Hacker code-typing + decode animation for Hero title
     (function initHeroHackerEffect() {

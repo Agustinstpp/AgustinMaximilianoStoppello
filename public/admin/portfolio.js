@@ -141,36 +141,41 @@ export async function renderProjectsView(container, topbarRight, openModal) {
 
 // ─── Brand Works ──────────────────────────────────────────────────────────────
 
+const KNOWN_BRANDS = ['Club Don Bosco', 'TCL', 'Wampa', 'ZenFit', 'Puma', 'Patagonia'];
+
 export async function renderBrandsView(container, topbarRight, openModal) {
   let cache = [];
   topbarRight.innerHTML = `<button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-new-brand">+ Nuevo trabajo</button>`;
 
   async function load() {
-    const { brand_works } = await api('/api/get-brand-works');
-    cache = brand_works || [];
+    const res = await api('/api/get-brand-works');
+    cache = res.works || res.brand_works || [];
     container.innerHTML = `
-      <h2 style="margin:0 0 16px;font-size:19px;">Trabajos por Marca (${cache.length})</h2>
+      <h2 style="margin:0 0 6px;font-size:19px;">Trabajos por Marca (${cache.length})</h2>
+      <p style="margin:0 0 16px;font-size:12.5px;color:var(--os-text-3);">Estos trabajos aparecen al hacer clic en cada logo de <strong>Marcas con las que trabajé</strong> en la página inicial.</p>
       ${
         cache.length
           ? cache
               .map(
                 (b) => `
               <div class="os-list-row">
-                <div style="display:flex;align-items:center;gap:14px;">
-                  ${b.image_url ? `<img src="${esc(b.image_url)}" style="width:52px;height:38px;object-fit:cover;border-radius:6px;">` : ''}
-                  <div>
-                    <div style="font-weight:700;">${esc(b.title)} <span class="os-pill">${esc(b.brand)}</span></div>
-                    <div style="font-size:12.5px;color:var(--os-text-2);">${esc(b.role || '')} ${b.year ? `· ${esc(b.year)}` : ''}</div>
+                <div style="min-width:0;flex:1;">
+                  <div style="font-weight:700;font-size:14px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <span class="os-pill os-pill--accent">${esc(b.brand)}</span>
+                    <span>${esc(b.title)}</span>
+                    ${b.tag ? `<span class="os-pill">${esc(b.tag)}</span>` : ''}
                   </div>
+                  <div style="font-size:12.5px;color:var(--os-text-2);margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:600px;">${esc(b.description || '')}</div>
+                  ${b.url ? `<div style="font-size:11.5px;color:var(--os-text-3);margin-top:2px;">${esc(b.url)}</div>` : ''}
                 </div>
-                <div style="display:flex;gap:6px;">
+                <div style="display:flex;gap:6px;flex-shrink:0;">
                   <button type="button" class="os-btn os-btn-sm" data-b-edit="${b.id}">Editar</button>
                   <button type="button" class="os-btn os-btn-danger os-btn-sm" data-b-del="${b.id}">Borrar</button>
                 </div>
               </div>`
               )
               .join('')
-          : `<p style="color:var(--os-text-3);">No hay trabajos de marca.</p>`
+          : `<p style="color:var(--os-text-3);">No hay trabajos de marca cargados.</p>`
       }
     `;
 
@@ -181,6 +186,7 @@ export async function renderBrandsView(container, topbarRight, openModal) {
       btn.onclick = async () => {
         if (!confirm('¿Eliminar este trabajo de marca?')) return;
         await api('/api/delete-brand-work', { method: 'DELETE', body: { id: Number(btn.dataset.bDel) } });
+        invalidateApiCache('/api/get-brand-works');
         toast('Trabajo eliminado');
         load();
       };
@@ -188,51 +194,40 @@ export async function renderBrandsView(container, topbarRight, openModal) {
   }
 
   function openBrandForm(b = null) {
+    const brandOptions = Array.from(new Set([...KNOWN_BRANDS, ...(b?.brand ? [b.brand] : [])]));
     openModal({
       title: b ? 'Editar trabajo de marca' : 'Nuevo trabajo de marca',
       body: `
         <div class="os-grid-2">
-          <div class="os-field"><label>Marca *</label><input class="os-input" id="bf-brand" value="${esc(b?.brand || '')}" placeholder="Ej: Puma, TCL"></div>
-          <div class="os-field"><label>Año</label><input class="os-input" id="bf-year" value="${esc(b?.year || '2025')}"></div>
-        </div>
-        <div class="os-field"><label>Título *</label><input class="os-input" id="bf-title" value="${esc(b?.title || '')}"></div>
-        <div class="os-field"><label>Rol</label><input class="os-input" id="bf-role" value="${esc(b?.role || '')}" placeholder="Diseño UX/UI"></div>
-        <div class="os-field"><label>Descripción</label><textarea class="os-textarea" id="bf-desc" rows="3">${esc(b?.description || '')}</textarea></div>
-        <div class="os-field">
-          <label>Imagen (URL o subir)</label>
-          <div style="display:flex;gap:6px;">
-            <input class="os-input" id="bf-img" value="${esc(b?.image_url || '')}">
-            <button type="button" class="os-btn os-btn-sm" id="bf-upload">${icon('upload', 13)} Subir</button>
+          <div class="os-field">
+            <label>Marca *</label>
+            <select class="os-input" id="bf-brand">
+              ${brandOptions.map((name) => `<option value="${esc(name)}" ${b?.brand === name ? 'selected' : ''}>${esc(name)}</option>`).join('')}
+            </select>
           </div>
+          <div class="os-field"><label>Etiqueta / Rol</label><input class="os-input" id="bf-tag" value="${esc(b?.tag || 'DISEÑO · DESARROLLO')}" placeholder="Ej: DISEÑO · CONTENIDO"></div>
         </div>
-        <div class="os-field"><label>Link externo</label><input class="os-input" id="bf-link" value="${esc(b?.link_url || '')}"></div>
+        <div class="os-field"><label>Título *</label><input class="os-input" id="bf-title" value="${esc(b?.title || '')}" placeholder="Ej: Plataforma web institucional"></div>
+        <div class="os-field"><label>Descripción *</label><textarea class="os-textarea" id="bf-desc" rows="3" placeholder="Describí el trabajo realizado y el resultado…">${esc(b?.description || '')}</textarea></div>
+        <div class="os-field"><label>Link externo (opcional)</label><input class="os-input" id="bf-link" value="${esc(b?.url || '')}" placeholder="https://…"></div>
       `,
-      confirmText: b ? 'Guardar' : 'Crear',
-      onOpen: () => {
-        document.getElementById('bf-upload').onclick = () =>
-          pickImage(async (file) => {
-            const url = await uploadImageR2(file);
-            document.getElementById('bf-img').value = url;
-            toast('Imagen subida');
-          });
-      },
+      confirmText: b ? 'Guardar cambios' : 'Crear trabajo',
       onConfirm: async () => {
         const payload = {
           brand: document.getElementById('bf-brand').value.trim(),
-          year: document.getElementById('bf-year').value.trim(),
+          tag: document.getElementById('bf-tag').value.trim() || 'DISEÑO · DESARROLLO',
           title: document.getElementById('bf-title').value.trim(),
-          role: document.getElementById('bf-role').value.trim(),
           description: document.getElementById('bf-desc').value.trim(),
-          image_url: document.getElementById('bf-img').value.trim(),
-          link_url: document.getElementById('bf-link').value.trim(),
+          url: document.getElementById('bf-link').value.trim() || null,
         };
-        if (!payload.brand || !payload.title) {
-          toast('Marca y título son obligatorios', 'err');
+        if (!payload.brand || !payload.title || !payload.description) {
+          toast('Marca, título y descripción son obligatorios', 'err');
           return false;
         }
         if (b) payload.id = b.id;
         await api(b ? '/api/update-brand-work' : '/api/create-brand-work', { method: b ? 'PUT' : 'POST', body: payload });
-        toast('Guardado');
+        invalidateApiCache('/api/get-brand-works');
+        toast(b ? 'Trabajo actualizado' : 'Trabajo creado');
         load();
         return true;
       },

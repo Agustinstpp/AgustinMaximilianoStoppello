@@ -669,8 +669,16 @@ img {
   overflow: hidden;
   width: 100%;
   padding: 8px 0;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
   -webkit-mask-image: linear-gradient(to right, transparent, #000 7%, #000 93%, transparent);
   mask-image: linear-gradient(to right, transparent, #000 7%, #000 93%, transparent);
+}
+
+.brands-marquee.is-dragging {
+  cursor: grabbing;
 }
 
 .brands-track {
@@ -678,12 +686,23 @@ img {
   align-items: center;
   gap: 14px;
   width: max-content;
+  will-change: transform;
   animation: brands-scroll 26s linear infinite;
+}
+
+.brands-marquee.is-js-marquee .brands-track {
+  animation: none;
 }
 
 .brands-marquee:hover .brands-track,
 .brands-marquee:focus-within .brands-track {
   animation-play-state: paused;
+}
+
+.brands-marquee img {
+  -webkit-user-drag: none;
+  user-drag: none;
+  pointer-events: none;
 }
 
 @keyframes brands-scroll {
