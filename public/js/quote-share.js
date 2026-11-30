@@ -55,7 +55,7 @@
   let modalEl = null;
   let canvasEl = null;
   let currentTheme = THEMES[0];
-  let currentFormat = 'square'; // 'square' (1080x1080) | 'story' (1080x1920)
+  let currentFormat = 'story'; // 'story' (1080x1920, 9:16 Story) | 'square' (1080x1080)
   let currentQuote = '';
   let currentMeta = null;
   let activeGetMeta = null;
@@ -151,8 +151,8 @@
     const gapHeaderToQuote = 44;
     const gapQuoteToFooter = 52;
     const footerH = 56;
-    const minCardH = isStory ? 760 : 620;
-    const maxCardH = isStory ? 1680 : 940;
+    const minCardH = isStory ? 820 : 620;
+    const maxCardH = isStory ? 1420 : 940;
     const maxQuoteH = maxCardH - padTop - headerH - gapHeaderToQuote - gapQuoteToFooter - footerH - padBottom;
 
     let fontSize = 54;
@@ -310,8 +310,8 @@
           <div class="quote-controls-row">
             <div class="quote-swatches" id="quote-swatches" aria-label="Color de tarjeta"></div>
             <div class="quote-format-toggle" role="group" aria-label="Formato">
-              <button type="button" class="quote-fmt-btn active" data-fmt="square">Post 1:1</button>
-              <button type="button" class="quote-fmt-btn" data-fmt="story">Story 9:16</button>
+              <button type="button" class="quote-fmt-btn active" data-fmt="story">Story 9:16</button>
+              <button type="button" class="quote-fmt-btn" data-fmt="square">Post 1:1</button>
             </div>
           </div>
           <div class="quote-modal-actions">
