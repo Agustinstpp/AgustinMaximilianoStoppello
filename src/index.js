@@ -36,6 +36,9 @@ import {
   createGithubIssue,
   updateGithubIssueState,
   getGithubIssueDetail,
+  getGithubBranchCommits,
+  getGithubCommitDetail,
+  getGithubPrFiles,
   addGithubIssueComment,
   editGithubIssue,
 } from './github.js';
@@ -1280,6 +1283,15 @@ async function handleApi(request, url, env) {
     }
     if (route === 'github/issue/comment') {
       return method === 'POST' ? addGithubIssueComment(request, env) : methodNotAllowed();
+    }
+    if (route === 'github/branch-commits') {
+      return method === 'GET' ? getGithubBranchCommits(url, env) : methodNotAllowed();
+    }
+    if (route === 'github/commit') {
+      return method === 'GET' ? getGithubCommitDetail(url, env) : methodNotAllowed();
+    }
+    if (route === 'github/pr-files') {
+      return method === 'GET' ? getGithubPrFiles(url, env) : methodNotAllowed();
     }
 
     if (route === 'workspace/pages') {

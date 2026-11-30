@@ -431,17 +431,72 @@ export async function getGithubIssueDetail(url, env) {
   if (!repo || !number) return json({ error: 'repo y number son obligatorios' }, 400);
 
   try {
-    const [issue, comments, events, repoLabels] = await Promise.all([
+    const [issue, comments, events, repoLabels, repoInfo, branches, timeline, recentCommits] = await Promise.all([
       ghFetchAny(env, `/repos/${repo}/issues/${number}`),
       ghFetchAny(env, `/repos/${repo}/issues/${number}/comments?per_page=100`).catch(() => []),
-      ghFetchAny(env, `/repos/${repo}/issues/${number}/events?per_page=30`).catch(() => []),
+      ghFetchAny(env, `/repos/${repo}/issues/${number}/events?per_page=40`).catch(() => []),
       ghFetchAny(env, `/repos/${repo}/labels?per_page=100`).catch(() => []),
+      ghFetchAny(env, `/repos/${repo}`).catch(() => ({})),
+      ghFetchAny(env, `/repos/${repo}/branches?per_page=30`).catch(() => []),
+      ghFetchAny(env, `/repos/${repo}/issues/${number}/timeline?per_page=60`).catch(() => []),
+      ghFetchAny(env, `/repos/${repo}/commits?per_page=15`).catch(() => []),
     ]);
+
+    const defaultBranch = repoInfo?.default_branch || 'main';
+    const numStr = String(number);
+
+    // Extract linked Pull Requests and referenced commits from timeline & events
+    const linkedPrMap = new Map();
+    const linkedCommitShas = new Set();
+
+    for (const ev of Array.isArray(timeline) ? timeline : []) {
+      if (ev.commit_id) linkedCommitShas.add(String(ev.commit_id));
+      const srcIss = ev.source?.issue;
+      if (srcIss && srcIss.pull_request) {
+        linkedPrMap.set(srcIss.number, {
+          number: srcIss.number,
+          title: srcIss.title || `PR #${srcIss.number}`,
+          state: srcIss.state || 'open',
+          merged: Boolean(srcIss.pull_request?.merged_at),
+          html_url: srcIss.html_url || '',
+          author: srcIss.user?.login || '',
+          updated_at: srcIss.updated_at || srcIss.created_at || '',
+        });
+      }
+    }
+    for (const ev of Array.isArray(events) ? events : []) {
+      if (ev.commit_id) linkedCommitShas.add(String(ev.commit_id));
+    }
+
+    const formattedBranches = (Array.isArray(branches) ? branches : []).map((b) => ({
+      name: b.name,
+      sha: b.commit?.sha ? b.commit.sha.slice(0, 7) : '',
+      full_sha: b.commit?.sha || '',
+      is_default: b.name === defaultBranch,
+      matches_issue: new RegExp(`(^|[^0-9])${numStr}([^0-9]|$)`).test(b.name),
+    }));
+    formattedBranches.sort((a, b) => Number(b.matches_issue) - Number(a.matches_issue) || Number(b.is_default) - Number(a.is_default));
+
+    const formattedCommits = (Array.isArray(recentCommits) ? recentCommits : []).map((c) => {
+      const msg = String(c.commit?.message || '').split('\n')[0];
+      const matchesIssue = linkedCommitShas.has(c.sha) || new RegExp(`#${numStr}([^0-9]|$)`).test(msg);
+      return {
+        sha: c.sha,
+        short_sha: c.sha ? c.sha.slice(0, 7) : '',
+        message: msg,
+        author: c.author?.login || c.commit?.author?.name || 'Autor',
+        avatar: c.author?.avatar_url || '',
+        date: c.commit?.author?.date || '',
+        html_url: c.html_url || '',
+        matches_issue: matchesIssue,
+      };
+    });
 
     return json({
       issue: {
         number: issue.number,
         repo,
+        default_branch: defaultBranch,
         title: issue.title,
         body: issue.body || '',
         state: issue.state,
@@ -471,12 +526,109 @@ export async function getGithubIssueDetail(url, env) {
           created_at: e.created_at,
           actor: e.actor?.login || '',
           commit_id: e.commit_id ? e.commit_id.slice(0, 7) : null,
+          full_commit_id: e.commit_id || null,
           label: e.label?.name || null,
           assignee: e.assignee?.login || null,
         })),
       availableLabels: (Array.isArray(repoLabels) ? repoLabels : []).map((l) => ({
         name: l.name,
         color: l.color || '',
+      })),
+      branches: formattedBranches,
+      linkedPrs: Array.from(linkedPrMap.values()),
+      commits: formattedCommits,
+    });
+  } catch (err) {
+    return json({ error: err.message }, 502);
+  }
+}
+
+export async function getGithubBranchCommits(url, env) {
+  const repo = (url.searchParams.get('repo') || '').trim();
+  const branch = (url.searchParams.get('branch') || '').trim();
+  if (!repo || !branch) return json({ error: 'repo y branch son obligatorios' }, 400);
+
+  try {
+    const raw = await ghFetchAny(
+      env,
+      `/repos/${repo}/commits?sha=${encodeURIComponent(branch)}&per_page=20`
+    );
+    const commits = (Array.isArray(raw) ? raw : []).map((c) => ({
+      sha: c.sha,
+      short_sha: c.sha ? c.sha.slice(0, 7) : '',
+      message: String(c.commit?.message || '').split('\n')[0],
+      author: c.author?.login || c.commit?.author?.name || 'Autor',
+      avatar: c.author?.avatar_url || '',
+      date: c.commit?.author?.date || '',
+      html_url: c.html_url || '',
+    }));
+    return json({ repo, branch, commits });
+  } catch (err) {
+    return json({ error: err.message }, 502);
+  }
+}
+
+export async function getGithubCommitDetail(url, env) {
+  const repo = (url.searchParams.get('repo') || '').trim();
+  const sha = (url.searchParams.get('sha') || '').trim();
+  if (!repo || !sha) return json({ error: 'repo y sha son obligatorios' }, 400);
+
+  try {
+    const c = await ghFetchAny(env, `/repos/${repo}/commits/${encodeURIComponent(sha)}`);
+    return json({
+      commit: {
+        sha: c.sha,
+        short_sha: c.sha ? c.sha.slice(0, 7) : '',
+        message: c.commit?.message || '',
+        author: c.author?.login || c.commit?.author?.name || 'Autor',
+        avatar: c.author?.avatar_url || '',
+        date: c.commit?.author?.date || '',
+        html_url: c.html_url || '',
+        stats: c.stats || { additions: 0, deletions: 0, total: 0 },
+        files: (c.files || []).slice(0, 30).map((f) => ({
+          filename: f.filename,
+          status: f.status,
+          additions: f.additions || 0,
+          deletions: f.deletions || 0,
+          patch: f.patch ? String(f.patch).slice(0, 12000) : '',
+        })),
+      },
+    });
+  } catch (err) {
+    return json({ error: err.message }, 502);
+  }
+}
+
+export async function getGithubPrFiles(url, env) {
+  const repo = (url.searchParams.get('repo') || '').trim();
+  const number = (url.searchParams.get('number') || '').trim();
+  if (!repo || !number) return json({ error: 'repo y number son obligatorios' }, 400);
+
+  try {
+    const [pr, files] = await Promise.all([
+      ghFetchAny(env, `/repos/${repo}/pulls/${encodeURIComponent(number)}`),
+      ghFetchAny(env, `/repos/${repo}/pulls/${encodeURIComponent(number)}/files?per_page=35`).catch(() => []),
+    ]);
+    return json({
+      pr: {
+        number: pr.number,
+        title: pr.title,
+        state: pr.state,
+        merged: Boolean(pr.merged),
+        head_ref: pr.head?.ref || '',
+        base_ref: pr.base?.ref || '',
+        additions: pr.additions || 0,
+        deletions: pr.deletions || 0,
+        changed_files: pr.changed_files || 0,
+        html_url: pr.html_url || '',
+        author: pr.user?.login || '',
+      },
+      files: (Array.isArray(files) ? files : []).map((f) => ({
+        filename: f.filename,
+        status: f.status,
+        additions: f.additions || 0,
+        deletions: f.deletions || 0,
+        patch: f.patch ? String(f.patch).slice(0, 12000) : '',
       })),
     });
   } catch (err) {
