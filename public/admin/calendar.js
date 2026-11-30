@@ -1,6 +1,6 @@
 // Unified Calendar View (Local D1 Events + Todos with due dates + Google Calendar Personal/Empresa)
 
-import { api, esc, toast, fmtDateTime, withLoading, renderSkeleton, invalidateApiCache } from './api.js';
+import { api, esc, toast, fmtDateTime, withLoading, renderSkeleton, invalidateApiCache, getArgentinaNow, registerViewCleanup } from './api.js';
 import { icon } from './icons.js';
 
 const MONTHS = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
@@ -18,8 +18,12 @@ function dateKey(d) {
 }
 
 export async function renderCalendarView(container, topbarRight, openModal) {
+  const arInit = getArgentinaNow();
+  currentYear = arInit.year;
+  currentMonth = arInit.month;
+
   topbarRight.innerHTML = `
-    <button type="button" class="os-btn os-btn-sm" id="btn-cal-refresh">↻ Sincronizar</button>
+    <span class="os-live-pill" title="Sincronización automática en tiempo real"><span class="os-live-dot"></span>En vivo</span>
     <button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-cal-new">+ Nuevo evento</button>
   `;
 
@@ -49,7 +53,7 @@ export async function renderCalendarView(container, topbarRight, openModal) {
 
       const startWeekday = (firstDay.getDay() + 6) % 7; // Monday = 0
       const gridStart = new Date(currentYear, currentMonth, 1 - startWeekday);
-      const todayKey = dateKey(new Date());
+      const todayKey = getArgentinaNow().dateIso;
 
       let cellsHtml = '';
       for (let i = 0; i < 42; i++) {
@@ -168,7 +172,7 @@ export async function renderCalendarView(container, topbarRight, openModal) {
   }
 
   function openEventFormModal(defaultDate = '') {
-    const startVal = defaultDate ? `${defaultDate}T10:00` : `${dateKey(new Date())}T10:00`;
+    const startVal = defaultDate ? `${defaultDate}T10:00` : `${getArgentinaNow().dateIso}T10:00`;
     const accountOptions = googleAccountsCache
       .map((a) => `<option value="${esc(a.id)}">Google Calendar — ${esc(a.label)} (${esc(a.email)})</option>`)
       .join('');
@@ -278,12 +282,16 @@ export async function renderCalendarView(container, topbarRight, openModal) {
     });
   }
 
-  document.getElementById('btn-cal-refresh').onclick = () =>
-    withLoading(document.getElementById('btn-cal-refresh'), () => {
-      invalidateApiCache('/api/calendar');
-      return loadAndDraw();
-    }, 'Sincronizando…');
   document.getElementById('btn-cal-new').onclick = () => openEventFormModal();
+
+  // Real-time 24/7 calendar auto-sync (every 60s when visible)
+  const calTimer = setInterval(() => {
+    if (document.visibilityState === 'hidden') return;
+    if (document.getElementById('os-modal-backdrop')?.classList.contains('open')) return;
+    invalidateApiCache('/api/calendar');
+    loadAndDraw().catch(() => {});
+  }, 60000);
+  registerViewCleanup(() => clearInterval(calTimer));
 
   await loadAndDraw();
 }

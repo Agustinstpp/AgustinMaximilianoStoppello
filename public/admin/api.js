@@ -137,8 +137,11 @@ export async function api(path, options = {}) {
     getCache.delete(path);
   }
 
-  activeRequests++;
-  setTopProgress(true);
+  const isSilent = Boolean(options.silent);
+  if (!isSilent) {
+    activeRequests++;
+    setTopProgress(true);
+  }
   try {
     const opts = {
       credentials: 'same-origin',
@@ -168,8 +171,10 @@ export async function api(path, options = {}) {
     }
     return data;
   } finally {
-    activeRequests = Math.max(0, activeRequests - 1);
-    if (activeRequests === 0) setTopProgress(false);
+    if (!isSilent) {
+      activeRequests = Math.max(0, activeRequests - 1);
+      if (activeRequests === 0) setTopProgress(false);
+    }
   }
 }
 
@@ -227,4 +232,65 @@ export function fmtDateTime(iso) {
   } catch {
     return String(iso);
   }
+}
+
+export function getArgentinaNow() {
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: AR_TZ,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+  const map = {};
+  for (const p of parts) map[p.type] = p.value;
+  const hour = Number(map.hour === '24' ? '0' : map.hour || 0);
+  const dateIso = `${map.year}-${map.month}-${map.day}`;
+  const timeLabel = `${String(hour).padStart(2, '0')}:${map.minute}:${map.second}`;
+  const timeShortLabel = `${String(hour).padStart(2, '0')}:${map.minute}`;
+  const dayLabel = now.toLocaleDateString('es-AR', {
+    timeZone: AR_TZ,
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
+  const shortDateLabel = now.toLocaleDateString('es-AR', {
+    timeZone: AR_TZ,
+    day: '2-digit',
+    month: 'short',
+  });
+  const greeting = hour < 12 ? 'Buen día' : hour < 19 ? 'Buenas tardes' : 'Buenas noches';
+  return {
+    now,
+    year: Number(map.year),
+    month: Number(map.month) - 1,
+    day: Number(map.day),
+    hour,
+    dateIso,
+    dayLabel,
+    shortDateLabel,
+    timeLabel,
+    timeShortLabel,
+    greeting,
+  };
+}
+
+const activeViewCleanups = new Set();
+
+export function registerViewCleanup(fn) {
+  if (typeof fn === 'function') activeViewCleanups.add(fn);
+}
+
+export function runViewCleanups() {
+  for (const fn of activeViewCleanups) {
+    try {
+      fn();
+    } catch {}
+  }
+  activeViewCleanups.clear();
 }

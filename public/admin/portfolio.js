@@ -1,6 +1,6 @@
 // Portfolio CMS (Projects, Brand Works, Blog Posts) + Site Analytics
 
-import { api, esc, toast, uploadImageR2, pickImage, fmtDate, fmtDateTime, withLoading, renderSkeleton, invalidateApiCache } from './api.js';
+import { api, esc, toast, uploadImageR2, pickImage, fmtDate, fmtDateTime, withLoading, renderSkeleton, invalidateApiCache, registerViewCleanup } from './api.js';
 import { icon } from './icons.js';
 
 // ─── Projects ─────────────────────────────────────────────────────────────────
@@ -595,13 +595,13 @@ export async function renderAnalyticsView(container, topbarRight) {
   const dayDetailCache = new Map();
 
   topbarRight.innerHTML = `
+    <span class="os-live-pill" title="Sincronización automática en tiempo real"><span class="os-live-dot"></span>En vivo</span>
     <select class="gtask-filter-select" id="an-days" title="Período de análisis">
       <option value="7">Últimos 7 días (vs sem. ant.)</option>
       <option value="30" selected>Últimos 30 días (vs mes ant.)</option>
       <option value="90">Últimos 90 días (vs trim. ant.)</option>
       <option value="365">Último año (vs año ant.)</option>
     </select>
-    <button type="button" class="os-btn os-btn-sm os-btn-pill" id="an-refresh">${icon('refresh', 14)} Actualizar</button>
     <button type="button" class="os-btn os-btn-danger os-btn-sm os-btn-pill" id="an-reset">${icon('trash', 14)} Reiniciar</button>
   `;
 
@@ -1328,15 +1328,6 @@ export async function renderAnalyticsView(container, topbarRight) {
     selectedDay = null;
     load();
   };
-  document.getElementById('an-refresh').onclick = () =>
-    withLoading(document.getElementById('an-refresh'), () => {
-      analyticsCache.clear();
-      dayDetailCache.clear();
-      communityCache = null;
-      invalidateApiCache('/api/analytics');
-      invalidateApiCache('/api/admin/community-stats');
-      return load(true);
-    }, 'Actualizando…');
   document.getElementById('an-reset').onclick = () => {
     if (!confirm('¿Reiniciar todas las estadísticas? Esta acción no se puede deshacer.')) return;
     withLoading(document.getElementById('an-reset'), async () => {
@@ -1348,6 +1339,27 @@ export async function renderAnalyticsView(container, topbarRight) {
       await load(true);
     }, 'Reiniciando…');
   };
+
+  // Real-time 24/7 auto-sync (every 15s when visible, zero skeleton flicker)
+  const silentSync = () => {
+    if (document.visibilityState === 'hidden') return;
+    if (document.getElementById('os-modal-backdrop')?.classList.contains('open')) return;
+    analyticsCache.clear();
+    dayDetailCache.clear();
+    communityCache = null;
+    invalidateApiCache('/api/analytics');
+    invalidateApiCache('/api/admin/community-stats');
+    load(true).catch(() => {});
+  };
+  const pollTimer = setInterval(silentSync, 15000);
+  const onVis = () => {
+    if (document.visibilityState === 'visible') silentSync();
+  };
+  document.addEventListener('visibilitychange', onVis);
+  registerViewCleanup(() => {
+    clearInterval(pollTimer);
+    document.removeEventListener('visibilitychange', onVis);
+  });
 
   await load();
 }

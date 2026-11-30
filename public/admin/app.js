@@ -1,6 +1,6 @@
 // Admin OS Main Application Shell (Sidebar, Auth, Home Dashboard, Command Palette Ctrl+K)
 
-import { api, esc, toast, fmtDateTime, withLoading, renderSkeleton, invalidateApiCache } from './api.js';
+import { api, esc, toast, fmtDateTime, withLoading, renderSkeleton, invalidateApiCache, getArgentinaNow, registerViewCleanup, runViewCleanups } from './api.js';
 import { icon, renderPageIcon } from './icons.js';
 import { renderWorkspacePageView } from './editor.js';
 import { renderCalendarView } from './calendar.js';
@@ -252,25 +252,27 @@ function buildMiniSparkline(values, color = '#c8f31d') {
   </svg>`;
 }
 
-async function renderHomeView(container, topbarRight) {
+async function renderHomeView(container, topbarRight, { silent = false } = {}) {
   const showInstall = !isAppInstalled();
-  topbarRight.innerHTML = `
-    <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-push-btn">${icon('sparkles', 14)} Notificaciones</button>
-    ${showInstall ? `<button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-install-btn">${icon('upload', 14)} Instalar App</button>` : ''}
-    <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-new-note">${icon('plus', 14)} Nueva nota</button>
-    <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="home-open-mail">${icon('mail', 14)} Correo</button>
-  `;
+  if (!silent) {
+    topbarRight.innerHTML = `
+      <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-push-btn">${icon('sparkles', 14)} Notificaciones</button>
+      ${showInstall ? `<button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-install-btn">${icon('upload', 14)} Instalar App</button>` : ''}
+      <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-new-note">${icon('plus', 14)} Nueva nota</button>
+      <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="home-open-mail">${icon('mail', 14)} Correo</button>
+    `;
+    container.innerHTML = renderSkeleton('home');
+  }
 
-  container.innerHTML = renderSkeleton('home');
-
+  const reqOpts = silent ? { silent: true, cache: false } : {};
   const [analytics, todos, calData, projData, postData, communityData, commentsData] = await Promise.all([
-    api('/api/analytics?days=7').catch(() => ({ summary: {}, daily: [], topPages: [] })),
-    api('/api/todos').catch(() => []),
-    api('/api/calendar/events').catch(() => ({ events: [] })),
-    api('/api/get-projects?include_hidden=true').catch(() => ({ projects: [] })),
-    api('/api/get-posts?include_hidden=true').catch(() => ({ posts: [] })),
-    api('/api/admin/community-stats').catch(() => ({ users: [], totals: {} })),
-    api('/api/admin/blog-comments').catch(() => ({ comments: [] })),
+    api('/api/analytics?days=7', reqOpts).catch(() => ({ summary: {}, daily: [], topPages: [] })),
+    api('/api/todos', reqOpts).catch(() => []),
+    api('/api/calendar/events', reqOpts).catch(() => ({ events: [] })),
+    api('/api/get-projects?include_hidden=true', reqOpts).catch(() => ({ projects: [] })),
+    api('/api/get-posts?include_hidden=true', reqOpts).catch(() => ({ posts: [] })),
+    api('/api/admin/community-stats', reqOpts).catch(() => ({ users: [], totals: {} })),
+    api('/api/admin/blog-comments', reqOpts).catch(() => ({ comments: [] })),
   ]);
 
   const communityUsers = communityData.users || [];
@@ -304,7 +306,8 @@ async function renderHomeView(container, topbarRight) {
     .sort((a, b) => (prioW[b.priority || 'medium'] || 2) - (prioW[a.priority || 'medium'] || 2) || Number(b.id) - Number(a.id))
     .slice(0, 6);
 
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const arNow = getArgentinaNow();
+  const todayStr = arNow.dateIso;
   const upcomingEvents = (calData.events || [])
     .filter((e) => String(e.start_at || '').slice(0, 10) >= todayStr)
     .slice(0, 5);
@@ -315,23 +318,9 @@ async function renderHomeView(container, topbarRight) {
   const avgSec = Number(analytics.summary?.avgDurationSec || 0);
   const avgDurLabel = avgSec < 60 ? `${avgSec}s` : `${Math.floor(avgSec / 60)}m ${avgSec % 60}s`;
 
-  const now = new Date();
-  const arHour = Number(
-    new Intl.DateTimeFormat('es-AR', { timeZone: 'America/Argentina/Buenos_Aires', hour: '2-digit', hour12: false }).format(now)
-  );
-  const greeting = arHour < 12 ? 'Buen día' : arHour < 19 ? 'Buenas tardes' : 'Buenas noches';
-  const todayLabel = now.toLocaleDateString('es-AR', {
-    timeZone: 'America/Argentina/Buenos_Aires',
-    weekday: 'long',
-    day: 'numeric',
-    month: 'long',
-  });
-  const nowTimeLabel = now.toLocaleTimeString('es-AR', {
-    timeZone: 'America/Argentina/Buenos_Aires',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+  const greeting = arNow.greeting;
+  const todayLabel = arNow.dayLabel;
+  const nowTimeLabel = arNow.timeLabel;
 
   const formatDateBadge = (iso) => {
     const d = new Date(iso);
@@ -346,8 +335,8 @@ async function renderHomeView(container, topbarRight) {
     <div style="max-width:1120px;margin:0 auto;width:100%;min-width:0;">
       <div style="display:flex;align-items:flex-end;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:18px;">
         <div style="min-width:0;">
-          <div style="font-size:12px;font-weight:600;text-transform:capitalize;color:var(--os-accent);letter-spacing:.02em;margin-bottom:4px;">${esc(todayLabel)} · ${esc(nowTimeLabel)} hs</div>
-          <h1 style="margin:0;font-size:clamp(22px, 5vw, 28px);font-weight:800;letter-spacing:-0.03em;">${greeting}, Agustín</h1>
+          <div id="home-live-date" style="font-size:12px;font-weight:600;text-transform:capitalize;color:var(--os-accent);letter-spacing:.02em;margin-bottom:4px;">${esc(todayLabel)} · ${esc(nowTimeLabel)} hs</div>
+          <h1 id="home-live-greeting" style="margin:0;font-size:clamp(22px, 5vw, 28px);font-weight:800;letter-spacing:-0.03em;">${greeting}, Agustín</h1>
         </div>
         <div class="os-chip-row" style="max-width:100%;">
           <span class="os-pill ${googleAccountsCache.length ? 'os-pill--blue' : ''}">${icon('mail', 11)} Google: ${googleAccountsCache.length ? `${googleAccountsCache.length} ctas` : 'Sin conectar'}</span>
@@ -790,9 +779,57 @@ async function renderHomeView(container, topbarRight) {
           body: { is_completed: true, status: 'done' },
         });
         toast('Tarea completada');
-        renderHomeView(container, topbarRight);
+        renderHomeView(container, topbarRight, { silent: true });
       });
   });
+
+  if (!silent) {
+    const homePoll = setInterval(() => {
+      if (currentView !== 'home' || document.visibilityState === 'hidden') return;
+      if (document.getElementById('os-modal-backdrop')?.classList.contains('open')) return;
+      const searchEl = document.getElementById('crm-search');
+      if (searchEl && (document.activeElement === searchEl || searchEl.value.trim())) return;
+      renderHomeView(container, topbarRight, { silent: true }).catch(() => {});
+    }, 30000);
+    registerViewCleanup(() => clearInterval(homePoll));
+  }
+}
+
+// ─── 24/7 Real-Time Clock & Midnight Rollover ────────────────────────────────
+
+let liveClockStarted = false;
+let lastArDateIso = getArgentinaNow().dateIso;
+
+function startLiveClock() {
+  if (liveClockStarted) return;
+  liveClockStarted = true;
+
+  function tick() {
+    const ar = getArgentinaNow();
+    const topEl = document.getElementById('os-live-clock-text');
+    if (topEl) {
+      topEl.textContent = window.innerWidth <= 640 ? ar.timeLabel : `${ar.shortDateLabel} · ${ar.timeLabel}`;
+    }
+    const homeDateEl = document.getElementById('home-live-date');
+    if (homeDateEl) {
+      homeDateEl.textContent = `${ar.dayLabel} · ${ar.timeLabel} hs`;
+    }
+    const homeGreetEl = document.getElementById('home-live-greeting');
+    if (homeGreetEl) {
+      homeGreetEl.textContent = `${ar.greeting}, Agustín`;
+    }
+    // Automatic midnight rollover for 24/7 operation
+    if (ar.dateIso !== lastArDateIso) {
+      lastArDateIso = ar.dateIso;
+      invalidateApiCache();
+      if (document.getElementById('os-shell')?.style.display !== 'none') {
+        navigateTo(currentView, currentPageId);
+      }
+    }
+  }
+
+  tick();
+  setInterval(tick, 1000);
 }
 
 // ─── Router ───────────────────────────────────────────────────────────────────
@@ -809,6 +846,7 @@ const VIEW_LABELS = {
 };
 
 async function navigateTo(view, pageId = null) {
+  runViewCleanups();
   const seq = ++navSeq;
   currentView = view;
   currentPageId = pageId;
@@ -1310,6 +1348,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('btn-bnav-more')?.addEventListener('click', openMoreSheet);
   document.getElementById('btn-mobile-actions')?.addEventListener('click', openTopbarActionsSheet);
   initLiquidBottomNav();
+  startLiveClock();
   initContextMenus({
     getPages: () => pagesCache,
     navigateTo,

@@ -1,6 +1,6 @@
 // Dual-Account Gmail Client (Gmail-inspired UX in agustinst.code aesthetic)
 
-import { api, esc, toast, withLoading, renderSkeleton, invalidateApiCache } from './api.js';
+import { api, esc, toast, withLoading, renderSkeleton, invalidateApiCache, registerViewCleanup, getArgentinaNow } from './api.js';
 import { icon } from './icons.js';
 
 const FOLDERS = [
@@ -32,19 +32,29 @@ function shortSender(from) {
 function shortDate(ms) {
   if (!ms) return '';
   const d = new Date(ms);
-  const now = new Date();
-  if (d.toDateString() === now.toDateString()) {
-    return d.toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' });
+  const arNow = getArgentinaNow();
+  const dIso = d.toLocaleDateString('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' });
+  if (dIso === arNow.dateIso) {
+    return d.toLocaleTimeString('es-AR', {
+      timeZone: 'America/Argentina/Buenos_Aires',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
   }
-  return d.toLocaleDateString('es-AR', { day: '2-digit', month: 'short' });
+  return d.toLocaleDateString('es-AR', {
+    timeZone: 'America/Argentina/Buenos_Aires',
+    day: '2-digit',
+    month: 'short',
+  });
 }
 
 export async function renderMailView(container, topbarRight, { openModal, onOpenPage }) {
   container.classList.add('os-content--flush');
 
   topbarRight.innerHTML = `
+    <span class="os-live-pill" title="Sincronización automática en tiempo real"><span class="os-live-dot"></span>En vivo</span>
     <div class="os-toolbar-group">
-      <button type="button" class="os-icon-action" id="btn-mail-refresh" title="Actualizar correos">${icon('refresh', 15)}</button>
       <button type="button" class="os-icon-action" id="btn-mail-accounts" title="Administrar cuentas de Google">${icon('settings', 15)}</button>
     </div>
     <button type="button" class="os-btn os-btn-accent os-btn-pill" id="btn-mail-compose">${icon('penTool', 14)} Redactar</button>
@@ -588,12 +598,17 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
   }
 
   document.getElementById('btn-mail-accounts').onclick = openAccountsModal;
-  document.getElementById('btn-mail-refresh').onclick = () =>
-    withLoading(document.getElementById('btn-mail-refresh'), () => {
-      invalidateApiCache('/api/mail');
-      return loadMessages(false);
-    });
   document.getElementById('btn-mail-compose').onclick = () => openComposeModal();
+
+  // Real-time 24/7 inbox auto-sync (every 30s when visible)
+  const mailTimer = setInterval(() => {
+    if (document.visibilityState === 'hidden') return;
+    if (document.getElementById('os-modal-backdrop')?.classList.contains('open')) return;
+    if (!accounts.length) return;
+    invalidateApiCache('/api/google/mail');
+    loadMessages(false).catch(() => {});
+  }, 30000);
+  registerViewCleanup(() => clearInterval(mailTimer));
 
   await loadAccounts();
   renderShell();
