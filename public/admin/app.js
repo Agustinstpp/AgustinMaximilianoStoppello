@@ -253,6 +253,7 @@ function buildMiniSparkline(values, color = '#c8f31d') {
 }
 
 async function renderHomeView(container, topbarRight, { silent = false } = {}) {
+  if (silent && typeof navigator !== 'undefined' && navigator.onLine === false) return;
   const showInstall = !isAppInstalled();
   if (!silent) {
     topbarRight.innerHTML = `
@@ -265,15 +266,25 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
   }
 
   const reqOpts = silent ? { silent: true, cache: false } : {};
+  let netErrors = 0;
+  const safeFetch = (url, fallback) =>
+    api(url, reqOpts).catch(() => {
+      netErrors++;
+      return fallback;
+    });
+
   const [analytics, todos, calData, projData, postData, communityData, commentsData] = await Promise.all([
-    api('/api/analytics?days=7', reqOpts).catch(() => ({ summary: {}, daily: [], topPages: [] })),
-    api('/api/todos', reqOpts).catch(() => []),
-    api('/api/calendar/events', reqOpts).catch(() => ({ events: [] })),
-    api('/api/get-projects?include_hidden=true', reqOpts).catch(() => ({ projects: [] })),
-    api('/api/get-posts?include_hidden=true', reqOpts).catch(() => ({ posts: [] })),
-    api('/api/admin/community-stats', reqOpts).catch(() => ({ users: [], totals: {} })),
-    api('/api/admin/blog-comments', reqOpts).catch(() => ({ comments: [] })),
+    safeFetch('/api/analytics?days=7', { summary: {}, daily: [], topPages: [] }),
+    safeFetch('/api/todos', []),
+    safeFetch('/api/calendar/events', { events: [] }),
+    safeFetch('/api/get-projects?include_hidden=true', { projects: [] }),
+    safeFetch('/api/get-posts?include_hidden=true', { posts: [] }),
+    safeFetch('/api/admin/community-stats', { users: [], totals: {} }),
+    safeFetch('/api/admin/blog-comments', { comments: [] }),
   ]);
+
+  // If offline / network failed during a background silent refresh, preserve current screen instead of wiping to zeros
+  if (silent && netErrors >= 3) return;
 
   const communityUsers = communityData.users || [];
   const communityTotals = communityData.totals || {};
@@ -555,7 +566,10 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
                            ${
                              u.is_admin
                                ? '<span style="color:var(--os-text-3);font-size:11.5px;">—</span>'
-                               : `<button type="button" class="os-btn os-btn-sm ${u.is_banned ? '' : 'os-btn-danger'}" data-home-ban="${esc(u.id)}" data-next-ban="${u.is_banned ? '0' : '1'}">${u.is_banned ? 'Reactivar' : 'Suspender + IP'}</button>`
+                               : `<div style="display:flex;gap:6px;flex-wrap:wrap;">
+                                    <button type="button" class="os-btn os-btn-sm ${u.is_banned ? '' : 'os-btn-danger'}" data-home-ban="${esc(u.id)}" data-next-ban="${u.is_banned ? '0' : '1'}">${u.is_banned ? 'Reactivar' : 'Suspender + IP'}</button>
+                                    <button type="button" class="os-btn os-btn-danger os-btn-sm" data-home-del-user="${esc(u.id)}" data-del-name="${esc(u.full_name || u.email)}">Borrar</button>
+                                  </div>`
                            }
                          </td>
                        </tr>`
@@ -744,7 +758,21 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
         invalidateApiCache('/api/admin/community-stats');
         invalidateApiCache('/api/admin/blog-comments');
         toast(willBan ? 'Cuenta suspendida e IP bloqueada' : 'Cuenta reactivada');
-        renderHomeView(container, topbarRight);
+        renderHomeView(container, topbarRight, { silent: true });
+      });
+    };
+  });
+
+  container.querySelectorAll('[data-home-del-user]').forEach((btn) => {
+    btn.onclick = () => {
+      const name = btn.dataset.delName || 'este usuario';
+      if (!confirm(`¿Eliminar definitivamente la cuenta de "${name}" junto con todos sus comentarios y likes? Esta acción no se puede deshacer.`)) return;
+      withLoading(btn, async () => {
+        await api(`/api/admin/blog-users/${encodeURIComponent(btn.dataset.homeDelUser)}`, { method: 'DELETE' });
+        invalidateApiCache('/api/admin/community-stats');
+        invalidateApiCache('/api/admin/blog-comments');
+        toast('Usuario eliminado definitivamente');
+        renderHomeView(container, topbarRight, { silent: true });
       });
     };
   });
@@ -795,21 +823,70 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
   }
 }
 
-// ─── 24/7 Real-Time Clock & Midnight Rollover ────────────────────────────────
+// ─── 24/7 Real-Time Clock, Midnight Rollover & Offline/Wakeup Recovery ───────
 
 let liveClockStarted = false;
 let lastArDateIso = getArgentinaNow().dateIso;
+let lastTickWallMs = Date.now();
+let wasOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+let reconnecting = false;
+
+async function recoverConnection(reason = 'online') {
+  if (reconnecting) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const shell = document.getElementById('os-shell');
+  if (!shell || shell.style.display === 'none') return;
+
+  reconnecting = true;
+  try {
+    // Verify real connectivity to server before refreshing UI
+    const sess = await api('/api/admin/session', { silent: true, cache: false, timeoutMs: 8000 });
+    if (!sess || !sess.authenticated) {
+      window.location.reload();
+      return;
+    }
+    wasOffline = false;
+    document.getElementById('os-live-clock')?.classList.remove('is-offline');
+    invalidateApiCache();
+    await refreshSidebarData().catch(() => {});
+    if (!document.getElementById('os-modal-backdrop')?.classList.contains('open')) {
+      await navigateTo(currentView, currentPageId);
+    }
+    if (reason === 'online') {
+      toast('Conexión restablecida · datos sincronizados');
+    }
+  } catch {
+    // Still no real signal; stay in offline mode and retry on next tick/online event
+    wasOffline = true;
+    document.getElementById('os-live-clock')?.classList.add('is-offline');
+  } finally {
+    reconnecting = false;
+  }
+}
 
 function startLiveClock() {
   if (liveClockStarted) return;
   liveClockStarted = true;
 
   function tick() {
+    const nowWall = Date.now();
+    const wakeJumpMs = nowWall - lastTickWallMs;
+    lastTickWallMs = nowWall;
+
     const ar = getArgentinaNow();
+    const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const pillEl = document.getElementById('os-live-clock');
     const topEl = document.getElementById('os-live-clock-text');
+
+    if (pillEl) pillEl.classList.toggle('is-offline', offlineNow || wasOffline);
     if (topEl) {
-      topEl.textContent = window.innerWidth <= 640 ? ar.timeLabel : `${ar.shortDateLabel} · ${ar.timeLabel}`;
+      if (offlineNow || wasOffline) {
+        topEl.textContent = 'Sin señal · reconectando';
+      } else {
+        topEl.textContent = window.innerWidth <= 640 ? ar.timeLabel : `${ar.shortDateLabel} · ${ar.timeLabel}`;
+      }
     }
+
     const homeDateEl = document.getElementById('home-live-date');
     if (homeDateEl) {
       homeDateEl.textContent = `${ar.dayLabel} · ${ar.timeLabel} hs`;
@@ -818,8 +895,15 @@ function startLiveClock() {
     if (homeGreetEl) {
       homeGreetEl.textContent = `${ar.greeting}, Agustín`;
     }
+
+    // If device woke up from sleep/inactivity (>20s timer jump) or regained signal, recover automatically
+    if (!offlineNow && (wasOffline || wakeJumpMs > 20000)) {
+      recoverConnection(wasOffline ? 'online' : 'wake');
+      return;
+    }
+
     // Automatic midnight rollover for 24/7 operation
-    if (ar.dateIso !== lastArDateIso) {
+    if (ar.dateIso !== lastArDateIso && !offlineNow) {
       lastArDateIso = ar.dateIso;
       invalidateApiCache();
       if (document.getElementById('os-shell')?.style.display !== 'none') {
@@ -827,6 +911,26 @@ function startLiveClock() {
       }
     }
   }
+
+  window.addEventListener('offline', () => {
+    wasOffline = true;
+    document.getElementById('os-live-clock')?.classList.add('is-offline');
+    const topEl = document.getElementById('os-live-clock-text');
+    if (topEl) topEl.textContent = 'Sin señal · reconectando';
+  });
+
+  window.addEventListener('online', () => {
+    recoverConnection('online');
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      const gap = Date.now() - lastTickWallMs;
+      if (wasOffline || gap > 15000) {
+        recoverConnection(wasOffline ? 'online' : 'wake');
+      }
+    }
+  });
 
   tick();
   setInterval(tick, 1000);

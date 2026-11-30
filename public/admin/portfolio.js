@@ -942,7 +942,8 @@ export async function renderAnalyticsView(container, topbarRight) {
     });
   }
 
-  async function load(forceRefresh = false) {
+  async function load(forceRefresh = false, { silent = false } = {}) {
+    if (silent && typeof navigator !== 'undefined' && navigator.onLine === false) return;
     const seq = ++loadSeq;
     const queryUrl = customRange
       ? `/api/analytics?start=${encodeURIComponent(customRange.start)}&end=${encodeURIComponent(customRange.end)}`
@@ -951,17 +952,29 @@ export async function renderAnalyticsView(container, topbarRight) {
     const hasCachedAnalytics = !forceRefresh && analyticsCache.has(queryUrl);
     if (!hasRenderedOnce && !hasCachedAnalytics) {
       container.innerHTML = renderSkeleton('stats');
-    } else if (!hasCachedAnalytics) {
+    } else if (!hasCachedAnalytics && !silent) {
       container.style.transition = 'opacity 0.14s ease';
       container.style.opacity = '0.68';
     }
 
-    const [d, community] = await Promise.all([
-      hasCachedAnalytics ? Promise.resolve(analyticsCache.get(queryUrl)) : api(queryUrl),
-      !forceRefresh && communityCache
-        ? Promise.resolve(communityCache)
-        : api('/api/admin/community-stats').catch(() => ({ users: [], totals: {} })),
-    ]);
+    const reqOpts = silent ? { silent: true, cache: false } : {};
+    let d;
+    let community;
+    try {
+      [d, community] = await Promise.all([
+        hasCachedAnalytics ? Promise.resolve(analyticsCache.get(queryUrl)) : api(queryUrl, reqOpts),
+        !forceRefresh && communityCache
+          ? Promise.resolve(communityCache)
+          : api('/api/admin/community-stats', reqOpts).catch((err) => {
+              if (silent && communityCache) return communityCache;
+              throw err;
+            }),
+      ]);
+    } catch {
+      container.style.opacity = '1';
+      // Keep last known good screen on offline / network failure instead of wiping to zeros
+      return;
+    }
 
     if (seq !== loadSeq) return;
     analyticsCache.set(queryUrl, d);
@@ -1221,7 +1234,10 @@ export async function renderAnalyticsView(container, topbarRight) {
                              ${
                                u.is_admin
                                  ? '<span style="color:var(--os-text-3);font-size:11.5px;">—</span>'
-                                 : `<button type="button" class="os-btn os-btn-sm ${u.is_banned ? '' : 'os-btn-danger'}" data-ban-user="${esc(u.id)}" data-next-ban="${u.is_banned ? '0' : '1'}">${u.is_banned ? 'Reactivar' : 'Suspender + IP'}</button>`
+                                 : `<div style="display:flex;gap:6px;flex-wrap:wrap;">
+                                      <button type="button" class="os-btn os-btn-sm ${u.is_banned ? '' : 'os-btn-danger'}" data-ban-user="${esc(u.id)}" data-next-ban="${u.is_banned ? '0' : '1'}">${u.is_banned ? 'Reactivar' : 'Suspender + IP'}</button>
+                                      <button type="button" class="os-btn os-btn-danger os-btn-sm" data-del-user="${esc(u.id)}" data-del-name="${esc(u.full_name || u.email)}">Borrar</button>
+                                    </div>`
                              }
                            </td>
                          </tr>`
@@ -1320,6 +1336,21 @@ export async function renderAnalyticsView(container, topbarRight) {
         });
       };
     });
+
+    container.querySelectorAll('[data-del-user]').forEach((btn) => {
+      btn.onclick = () => {
+        const name = btn.dataset.delName || 'este usuario';
+        if (!confirm(`¿Eliminar definitivamente la cuenta de "${name}" junto con todos sus comentarios y likes? Esta acción no se puede deshacer.`)) return;
+        withLoading(btn, async () => {
+          await api(`/api/admin/blog-users/${encodeURIComponent(btn.dataset.delUser)}`, { method: 'DELETE' });
+          communityCache = null;
+          invalidateApiCache('/api/admin/community-stats');
+          invalidateApiCache('/api/admin/blog-comments');
+          toast('Usuario eliminado definitivamente');
+          await load(true);
+        });
+      };
+    });
   }
 
   document.getElementById('an-days').onchange = (e) => {
@@ -1340,16 +1371,16 @@ export async function renderAnalyticsView(container, topbarRight) {
     }, 'Reiniciando…');
   };
 
-  // Real-time 24/7 auto-sync (every 15s when visible, zero skeleton flicker)
+  // Real-time 24/7 auto-sync (every 15s when visible & online, zero skeleton flicker)
   const silentSync = () => {
-    if (document.visibilityState === 'hidden') return;
+    if (document.visibilityState === 'hidden' || navigator.onLine === false) return;
     if (document.getElementById('os-modal-backdrop')?.classList.contains('open')) return;
     analyticsCache.clear();
     dayDetailCache.clear();
     communityCache = null;
     invalidateApiCache('/api/analytics');
     invalidateApiCache('/api/admin/community-stats');
-    load(true).catch(() => {});
+    load(true, { silent: true }).catch(() => {});
   };
   const pollTimer = setInterval(silentSync, 15000);
   const onVis = () => {

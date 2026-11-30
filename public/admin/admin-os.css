@@ -2448,6 +2448,18 @@ a { color: var(--os-accent); text-decoration: none; }
   animation: osLivePulse 2.2s ease-in-out infinite;
 }
 
+.os-live-pill.is-offline {
+  border-color: rgba(251, 113, 133, 0.4);
+  background: rgba(251, 113, 133, 0.12);
+  color: #fda4af;
+}
+
+.os-live-pill.is-offline .os-live-dot {
+  background: #fb7185;
+  box-shadow: 0 0 8px rgba(251, 113, 133, 0.85);
+  animation: none;
+}
+
 @keyframes osLivePulse {
   0%, 100% {
     opacity: 1;

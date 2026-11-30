@@ -55,6 +55,7 @@ import {
   handleAdminCommunityStats,
   handleAdminBlogComments,
   handleAdminBanUser,
+  handleAdminDeleteUser,
 } from './blog-auth.js';
 
 import {
@@ -1192,6 +1193,13 @@ async function handleApi(request, url, env) {
     if (authErr) return authErr;
     const uid = route.slice('admin/blog-users/'.length, -'/ban'.length);
     return method === 'POST' ? handleAdminBanUser(uid, request, env) : methodNotAllowed();
+  }
+  if (route.startsWith('admin/blog-users/')) {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    const uid = decodeURIComponent(route.slice('admin/blog-users/'.length));
+    if (!uid || uid.includes('/')) return jsonResponse({ error: 'ID inválido' }, 400);
+    return method === 'DELETE' ? handleAdminDeleteUser(uid, env) : methodNotAllowed();
   }
 
   if (route === 'admin/push/vapid-key') {

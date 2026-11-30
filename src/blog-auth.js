@@ -657,6 +657,29 @@ export async function handleAdminBanUser(userId, request, env) {
   return json({ ok: true, banned: ban });
 }
 
+export async function handleAdminDeleteUser(userId, env) {
+  const target = await env.DB.prepare('SELECT * FROM blog_users WHERE id = ?').bind(userId).first();
+  if (!target) return json({ error: 'Usuario no encontrado' }, 404);
+  if (target.is_admin) return json({ error: 'No se puede eliminar la cuenta del administrador' }, 400);
+
+  const stmts = [
+    env.DB.prepare('DELETE FROM blog_comment_likes WHERE user_id = ?').bind(userId),
+    env.DB.prepare(
+      'DELETE FROM blog_comment_likes WHERE comment_id IN (SELECT id FROM blog_comments WHERE user_id = ?)'
+    ).bind(userId),
+    env.DB.prepare('DELETE FROM blog_post_likes WHERE user_id = ?').bind(userId),
+    env.DB.prepare('DELETE FROM project_likes WHERE user_id = ?').bind(userId),
+    env.DB.prepare('DELETE FROM blog_comments WHERE user_id = ?').bind(userId),
+    env.DB.prepare('DELETE FROM blog_users WHERE id = ?').bind(userId),
+  ];
+  if (target.email) {
+    stmts.push(env.DB.prepare('DELETE FROM banned_ips WHERE user_email = ?').bind(target.email));
+  }
+
+  await env.DB.batch(stmts);
+  return json({ ok: true, deleted: true, id: userId });
+}
+
 // ─── Admin Community Stats ────────────────────────────────────────────────────
 
 export async function handleAdminCommunityStats(env) {

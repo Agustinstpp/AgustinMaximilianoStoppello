@@ -125,6 +125,16 @@ export async function withLoading(el, fn, loadingText = null) {
   }
 }
 
+export function isNetworkError(err) {
+  if (!err) return false;
+  return Boolean(
+    err.isOffline ||
+      err.name === 'AbortError' ||
+      err.name === 'TypeError' ||
+      /failed to fetch|network|load failed|offline|aborted/i.test(String(err.message || ''))
+  );
+}
+
 export async function api(path, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
   const useCache = method === 'GET' && options.cache !== false;
@@ -137,15 +147,25 @@ export async function api(path, options = {}) {
     getCache.delete(path);
   }
 
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const err = new Error('Sin conexión a internet');
+    err.isOffline = true;
+    throw err;
+  }
+
   const isSilent = Boolean(options.silent);
   if (!isSilent) {
     activeRequests++;
     setTopProgress(true);
   }
+  const controller = new AbortController();
+  const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : 15000;
+  const timerId = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const opts = {
       credentials: 'same-origin',
       ...options,
+      signal: options.signal || controller.signal,
       headers: {
         ...(options.body && !(options.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
         ...(options.headers || {}),
@@ -170,7 +190,13 @@ export async function api(path, options = {}) {
       getCache.clear();
     }
     return data;
+  } catch (err) {
+    if (err && (err.name === 'AbortError' || err.name === 'TypeError')) {
+      err.isOffline = true;
+    }
+    throw err;
   } finally {
+    clearTimeout(timerId);
     if (!isSilent) {
       activeRequests = Math.max(0, activeRequests - 1);
       if (activeRequests === 0) setTopProgress(false);

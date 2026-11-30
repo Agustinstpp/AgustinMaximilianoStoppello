@@ -600,9 +600,9 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
   document.getElementById('btn-mail-accounts').onclick = openAccountsModal;
   document.getElementById('btn-mail-compose').onclick = () => openComposeModal();
 
-  // Real-time 24/7 inbox auto-sync (every 30s when visible)
+  // Real-time 24/7 inbox auto-sync (every 30s when visible & online)
   const mailTimer = setInterval(() => {
-    if (document.visibilityState === 'hidden') return;
+    if (document.visibilityState === 'hidden' || navigator.onLine === false) return;
     if (document.getElementById('os-modal-backdrop')?.classList.contains('open')) return;
     if (!accounts.length) return;
     invalidateApiCache('/api/google/mail');

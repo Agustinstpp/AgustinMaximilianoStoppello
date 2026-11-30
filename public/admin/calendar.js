@@ -284,9 +284,9 @@ export async function renderCalendarView(container, topbarRight, openModal) {
 
   document.getElementById('btn-cal-new').onclick = () => openEventFormModal();
 
-  // Real-time 24/7 calendar auto-sync (every 60s when visible)
+  // Real-time 24/7 calendar auto-sync (every 60s when visible & online)
   const calTimer = setInterval(() => {
-    if (document.visibilityState === 'hidden') return;
+    if (document.visibilityState === 'hidden' || navigator.onLine === false) return;
     if (document.getElementById('os-modal-backdrop')?.classList.contains('open')) return;
     invalidateApiCache('/api/calendar');
     loadAndDraw().catch(() => {});
