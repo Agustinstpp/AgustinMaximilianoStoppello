@@ -447,30 +447,90 @@ export async function renderPostsView(container, topbarRight, openModal) {
 
 // ─── Site Analytics Studio ────────────────────────────────────────────────────
 
-function buildAreaChartSvg(daily) {
+function fmtDayShortAr(dayStr) {
+  if (!dayStr) return '';
+  const d = new Date(`${dayStr}T12:00:00Z`);
+  if (Number.isNaN(d.getTime())) return dayStr;
+  return d.toLocaleDateString('es-AR', {
+    timeZone: 'America/Argentina/Buenos_Aires',
+    day: 'numeric',
+    month: 'short',
+  });
+}
+
+function fmtDayLongAr(dayStr) {
+  if (!dayStr) return '';
+  const d = new Date(`${dayStr}T12:00:00Z`);
+  if (Number.isNaN(d.getTime())) return dayStr;
+  return d.toLocaleDateString('es-AR', {
+    timeZone: 'America/Argentina/Buenos_Aires',
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
+}
+
+function renderDeltaBadge(pct, suffix = '') {
+  const n = Number(pct || 0);
+  const cls = n > 0 ? 'an-delta--up' : n < 0 ? 'an-delta--down' : 'an-delta--flat';
+  const arrow = n > 0 ? '▲' : n < 0 ? '▼' : '•';
+  const sign = n > 0 ? '+' : '';
+  return `<span class="an-delta ${cls}">${arrow} ${sign}${n}%${suffix ? ` ${esc(suffix)}` : ''}</span>`;
+}
+
+function classifyReferrer(raw) {
+  const val = String(raw || '').trim();
+  if (!val || val.toLowerCase() === 'direct' || val.toLowerCase() === 'directo') {
+    return { name: 'Acceso Directo', host: 'URL directa / marcador', pill: '', raw: '' };
+  }
+  let host = val;
+  let path = '';
+  try {
+    const u = new URL(val.startsWith('http') ? val : `https://${val}`);
+    host = u.hostname.replace(/^www\./i, '');
+    path = u.pathname && u.pathname !== '/' ? u.pathname : '';
+  } catch {}
+  const h = host.toLowerCase();
+  if (h.includes('google.')) return { name: 'Google', host, pill: 'os-pill--blue', raw: val };
+  if (h.includes('instagram.') || h === 'l.instagram.com') return { name: 'Instagram', host, pill: 'os-pill--purple', raw: val };
+  if (h.includes('linkedin.') || h === 'lnkd.in') return { name: 'LinkedIn', host, pill: 'os-pill--blue', raw: val };
+  if (h.includes('github.')) return { name: 'GitHub', host, pill: 'os-pill--accent', raw: val };
+  if (h.includes('twitter.') || h === 't.co' || h === 'x.com') return { name: 'X / Twitter', host, pill: '', raw: val };
+  if (h.includes('whatsapp.') || h.includes('wa.me')) return { name: 'WhatsApp', host, pill: 'os-pill--accent', raw: val };
+  if (h.includes('facebook.') || h.includes('fb.')) return { name: 'Facebook', host, pill: 'os-pill--blue', raw: val };
+  if (h.includes('youtube.') || h === 'youtu.be') return { name: 'YouTube', host, pill: 'os-pill--danger', raw: val };
+  if (h.includes('tiktok.')) return { name: 'TikTok', host, pill: 'os-pill--purple', raw: val };
+  if (h.includes('agustincode.smartechs.dev') || h.includes('smartechs.')) return { name: 'Interno (Sitio)', host: host + path, pill: '', raw: val };
+  return { name: host, host: host + path, pill: 'os-pill--purple', raw: val };
+}
+
+function buildInteractiveChartMarkup(daily, mode = 'both') {
   if (!daily || !daily.length) {
     return `<p style="color:var(--os-text-3);font-size:13px;margin:10px 0;">Sin datos diarios en este período.</p>`;
   }
 
   const w = 780;
-  const h = 200;
-  const padL = 34;
-  const padR = 16;
-  const padT = 16;
-  const padB = 28;
+  const h = 220;
+  const padL = 36;
+  const padR = 18;
+  const padT = 18;
+  const padB = 30;
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
 
   const views = daily.map((d) => Number(d.pageviews || 0));
-  const clicks = daily.map((d) => Number(d.clicks || 0));
-  const maxVal = Math.max(4, ...views, ...clicks);
+  const sessions = daily.map((d) => Number(d.sessions || 0));
+  const activeVals = mode === 'sessions' ? sessions : mode === 'views' ? views : [...views, ...sessions];
+  const maxVal = Math.max(4, ...activeVals);
 
   const xAt = (i) => (daily.length === 1 ? padL + plotW / 2 : padL + (i / (daily.length - 1)) * plotW);
   const yAt = (v) => padT + plotH - (v / maxVal) * plotH;
 
   const viewPts = views.map((v, i) => `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
-  const clickPts = clicks.map((v, i) => `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
-  const areaPts = `${xAt(0).toFixed(1)},${(padT + plotH).toFixed(1)} ${viewPts} ${xAt(daily.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`;
+  const sessPts = sessions.map((v, i) => `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
+  const areaSource = mode === 'sessions' ? sessPts : viewPts;
+  const areaPts = `${xAt(0).toFixed(1)},${(padT + plotH).toFixed(1)} ${areaSource} ${xAt(daily.length - 1).toFixed(1)},${(padT + plotH).toFixed(1)}`;
 
   const gridLines = [0, 0.25, 0.5, 0.75, 1]
     .map((f) => {
@@ -485,48 +545,54 @@ function buildAreaChartSvg(daily) {
   const xLabels = daily
     .map((d, i) => {
       if (i % stepLabel !== 0 && i !== daily.length - 1) return '';
-      const short = String(d.day || '').slice(5);
-      return `<text x="${xAt(i).toFixed(1)}" y="${h - 6}" text-anchor="middle" fill="#6c6c75" font-size="10">${esc(short)}</text>`;
+      const short = fmtDayShortAr(d.day);
+      return `<text x="${xAt(i).toFixed(1)}" y="${h - 7}" text-anchor="middle" fill="#7c7c88" font-size="10">${esc(short)}</text>`;
     })
     .join('');
 
   const dots = daily
-    .map(
-      (d, i) =>
-        `<circle cx="${xAt(i).toFixed(1)}" cy="${yAt(views[i]).toFixed(1)}" r="3.2" fill="#c8f31d">
-           <title>${esc(d.day)}: ${views[i]} visitas · ${clicks[i]} clicks · ${d.sessions || 0} sesiones</title>
-         </circle>`
-    )
+    .map((d, i) => {
+      const primaryY = mode === 'sessions' ? yAt(sessions[i]) : yAt(views[i]);
+      const col = mode === 'sessions' ? '#60a5fa' : '#c8f31d';
+      return `<circle class="an-dot" data-idx="${i}" cx="${xAt(i).toFixed(1)}" cy="${primaryY.toFixed(1)}" r="3.4" fill="${col}" style="cursor:pointer;" />`;
+    })
     .join('');
 
   return `
-    <div class="dash-chart-wrap">
-      <svg viewBox="0 0 ${w} ${h}" style="width:100%;min-width:460px;height:auto;display:block;">
-        <defs>
-          <linearGradient id="an-area-grad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#c8f31d" stop-opacity="0.32" />
-            <stop offset="100%" stop-color="#c8f31d" stop-opacity="0.01" />
-          </linearGradient>
-        </defs>
-        ${gridLines}
-        <polygon points="${areaPts}" fill="url(#an-area-grad)" />
-        <polyline points="${clickPts}" fill="none" stroke="#60a5fa" stroke-width="1.8" stroke-dasharray="4 3" stroke-linecap="round" stroke-linejoin="round" />
-        <polyline points="${viewPts}" fill="none" stroke="#c8f31d" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
-        ${dots}
-        ${xLabels}
-      </svg>
+    <div class="an-chart-shell" id="an-chart-shell">
+      <div class="an-chart-tooltip" id="an-chart-tooltip"></div>
+      <div class="dash-chart-wrap" style="overflow-x:auto;">
+        <svg id="an-chart-svg" viewBox="0 0 ${w} ${h}" style="width:100%;min-width:420px;height:auto;display:block;cursor:crosshair;">
+          <defs>
+            <linearGradient id="an-area-grad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="${mode === 'sessions' ? '#60a5fa' : '#c8f31d'}" stop-opacity="0.32" />
+              <stop offset="100%" stop-color="${mode === 'sessions' ? '#60a5fa' : '#c8f31d'}" stop-opacity="0.01" />
+            </linearGradient>
+          </defs>
+          ${gridLines}
+          <polygon points="${areaPts}" fill="url(#an-area-grad)" />
+          ${mode !== 'views' ? `<polyline points="${sessPts}" fill="none" stroke="#60a5fa" stroke-width="2" stroke-dasharray="${mode === 'both' ? '4 3' : 'none'}" stroke-linecap="round" stroke-linejoin="round" />` : ''}
+          ${mode !== 'sessions' ? `<polyline points="${viewPts}" fill="none" stroke="#c8f31d" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />` : ''}
+          <line id="an-crosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="rgba(200,243,29,0.45)" stroke-width="1.2" stroke-dasharray="3 3" style="display:none;" />
+          <circle id="an-active-ring" cx="0" cy="0" r="7.5" fill="rgba(200,243,29,0.22)" stroke="#c8f31d" stroke-width="2" style="display:none;pointer-events:none;" />
+          ${dots}
+          ${xLabels}
+        </svg>
+      </div>
     </div>`;
 }
 
 export async function renderAnalyticsView(container, topbarRight) {
   let days = 30;
+  let chartMode = 'both';
+  let selectedDay = null;
 
   topbarRight.innerHTML = `
     <select class="gtask-filter-select" id="an-days" title="Período de análisis">
-      <option value="7">Últimos 7 días</option>
-      <option value="30" selected>Últimos 30 días</option>
-      <option value="90">Últimos 90 días</option>
-      <option value="365">Último año</option>
+      <option value="7">Últimos 7 días (vs sem. ant.)</option>
+      <option value="30" selected>Últimos 30 días (vs mes ant.)</option>
+      <option value="90">Últimos 90 días (vs trim. ant.)</option>
+      <option value="365">Último año (vs año ant.)</option>
     </select>
     <button type="button" class="os-btn os-btn-sm os-btn-pill" id="an-refresh">${icon('refresh', 14)} Actualizar</button>
     <button type="button" class="os-btn os-btn-danger os-btn-sm os-btn-pill" id="an-reset">${icon('trash', 14)} Reiniciar</button>
@@ -538,6 +604,204 @@ export async function renderAnalyticsView(container, topbarRight) {
     return `${Math.floor(s / 60)}m ${s % 60}s`;
   }
 
+  function periodLabel() {
+    if (days === 7) return 'vs 7d ant.';
+    if (days === 30) return 'vs 30d ant.';
+    if (days === 90) return 'vs 90d ant.';
+    return 'vs año ant.';
+  }
+
+  async function inspectDay(dayStr) {
+    selectedDay = dayStr;
+    const panel = document.getElementById('an-day-inspector');
+    if (!panel) return;
+    panel.style.display = 'block';
+    panel.innerHTML = `<div style="font-size:13px;color:var(--os-text-3);">Cargando detalle de ${esc(fmtDayLongAr(dayStr))}…</div>`;
+    try {
+      const det = await api(`/api/analytics?day=${encodeURIComponent(dayStr)}`);
+      const ds = det.summary || {};
+      const dayPages = det.topPages || [];
+      const dayRefs = det.referrers || [];
+      const dayDevs = det.devices || [];
+
+      panel.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+          <div>
+            <div style="font-size:11.5px;color:var(--os-accent);font-weight:700;text-transform:capitalize;">Detalle del día · ${esc(fmtDayLongAr(dayStr))}</div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:6px;">
+              <strong style="font-size:15px;">${ds.pageviews || 0} visitas</strong>
+              ${renderDeltaBadge(ds.pageviewsDeltaPct, 'vs día ant.')}
+              <strong style="font-size:15px;">${ds.uniqueSessions || 0} sesiones</strong>
+              ${renderDeltaBadge(ds.sessionsDeltaPct, 'vs día ant.')}
+              <span class="os-pill">Tiempo prom: ${fmtDur(ds.avgDurationSec)}</span>
+            </div>
+          </div>
+          <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="an-close-day">Cerrar ×</button>
+        </div>
+        <div class="an-day-inspector-grid">
+          <div>
+            <div style="font-size:12px;font-weight:700;color:var(--os-text-2);margin-bottom:6px;">De dónde ingresaron ese día</div>
+            ${
+              dayRefs.length
+                ? dayRefs
+                    .map((r) => {
+                      const info = classifyReferrer(r.referrer);
+                      return `<div class="dash-event-row" style="padding:5px 0;">
+                        <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
+                          <span class="os-pill ${info.pill}" style="font-size:10.5px;">${esc(info.name)}</span>
+                        </span>
+                        <span style="font-size:12px;"><strong>${r.sessions}</strong> ses · ${r.pageviews} vis</span>
+                      </div>`;
+                    })
+                    .join('')
+                : `<p style="font-size:12px;color:var(--os-text-3);margin:0;">Sin orígenes registrados.</p>`
+            }
+          </div>
+          <div>
+            <div style="font-size:12px;font-weight:700;color:var(--os-text-2);margin-bottom:6px;">Páginas visitadas ese día</div>
+            ${
+              dayPages.length
+                ? dayPages
+                    .map(
+                      (p) => `<div class="dash-event-row" style="padding:5px 0;">
+                        <span style="font-family:var(--font-mono);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.path)}</span>
+                        <strong style="font-size:12px;">${p.views}</strong>
+                      </div>`
+                    )
+                    .join('')
+                : `<p style="font-size:12px;color:var(--os-text-3);margin:0;">Sin páginas registradas.</p>`
+            }
+          </div>
+          <div>
+            <div style="font-size:12px;font-weight:700;color:var(--os-text-2);margin-bottom:6px;">Dispositivos</div>
+            ${
+              dayDevs.length
+                ? dayDevs
+                    .map(
+                      (dv) => `<div class="dash-event-row" style="padding:5px 0;">
+                        <span style="text-transform:capitalize;font-size:12.5px;">${esc(dv.device || 'desktop')}</span>
+                        <strong style="font-size:12px;">${dv.sessions} ses.</strong>
+                      </div>`
+                    )
+                    .join('')
+                : `<p style="font-size:12px;color:var(--os-text-3);margin:0;">Sin datos.</p>`
+            }
+          </div>
+        </div>
+      `;
+      document.getElementById('an-close-day')?.addEventListener('click', () => {
+        selectedDay = null;
+        panel.style.display = 'none';
+      });
+    } catch (err) {
+      panel.innerHTML = `<div style="font-size:12.5px;color:#fb7185;">No se pudo cargar el detalle: ${esc(err.message)}</div>`;
+    }
+  }
+
+  function wireInteractiveChart(daily) {
+    const shell = document.getElementById('an-chart-shell');
+    const svg = document.getElementById('an-chart-svg');
+    const tooltip = document.getElementById('an-chart-tooltip');
+    const crosshair = document.getElementById('an-crosshair');
+    const ring = document.getElementById('an-active-ring');
+    if (!shell || !svg || !tooltip || !daily.length) return;
+
+    const w = 780;
+    const h = 220;
+    const padL = 36;
+    const padR = 18;
+    const padT = 18;
+    const padB = 30;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+
+    const views = daily.map((d) => Number(d.pageviews || 0));
+    const sessions = daily.map((d) => Number(d.sessions || 0));
+    const avgViews = views.reduce((a, b) => a + b, 0) / Math.max(1, views.length);
+    const activeVals = chartMode === 'sessions' ? sessions : chartMode === 'views' ? views : [...views, ...sessions];
+    const maxVal = Math.max(4, ...activeVals);
+
+    const xAt = (i) => (daily.length === 1 ? padL + plotW / 2 : padL + (i / (daily.length - 1)) * plotW);
+    const yAt = (v) => padT + plotH - (v / maxVal) * plotH;
+
+    let activeIdx = -1;
+
+    function showIndex(idx) {
+      if (idx < 0 || idx >= daily.length) return;
+      activeIdx = idx;
+      const d = daily[idx];
+      const prev = idx > 0 ? daily[idx - 1] : null;
+      const vCurr = Number(d.pageviews || 0);
+      const sCurr = Number(d.sessions || 0);
+      const vPrev = prev ? Number(prev.pageviews || 0) : null;
+      const diffPct = vPrev === null ? null : vPrev === 0 ? (vCurr > 0 ? 100 : 0) : Math.round(((vCurr - vPrev) / vPrev) * 100);
+      const vsAvgPct = avgViews > 0 ? Math.round(((vCurr - avgViews) / avgViews) * 100) : 0;
+
+      const cx = xAt(idx);
+      const cy = chartMode === 'sessions' ? yAt(sCurr) : yAt(vCurr);
+
+      if (crosshair) {
+        crosshair.setAttribute('x1', cx.toFixed(1));
+        crosshair.setAttribute('x2', cx.toFixed(1));
+        crosshair.style.display = 'block';
+      }
+      if (ring) {
+        ring.setAttribute('cx', cx.toFixed(1));
+        ring.setAttribute('cy', cy.toFixed(1));
+        ring.style.display = 'block';
+      }
+
+      tooltip.innerHTML = `
+        <div style="font-size:11px;font-weight:700;color:var(--os-accent);margin-bottom:5px;text-transform:capitalize;">${esc(fmtDayShortAr(d.day))} · ${esc(d.day)}</div>
+        <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:3px;">
+          <span style="color:var(--os-text-2);">Visitas</span>
+          <strong style="color:#c8f31d;">${vCurr}</strong>
+        </div>
+        <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:6px;">
+          <span style="color:var(--os-text-2);">Sesiones</span>
+          <strong style="color:#60a5fa;">${sCurr}</strong>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:5px;">
+          ${diffPct !== null ? renderDeltaBadge(diffPct, 'vs ayer') : '<span class="an-delta an-delta--flat">Inicio período</span>'}
+          ${renderDeltaBadge(vsAvgPct, 'vs prom.')}
+        </div>
+        <div style="font-size:10.5px;color:var(--os-text-3);">Tocá o hacé clic para ver detalle</div>
+      `;
+
+      const shellRect = shell.getBoundingClientRect();
+      const svgRect = svg.getBoundingClientRect();
+      const pxX = svgRect.left - shellRect.left + (cx / w) * svgRect.width;
+      const tipW = 196;
+      const left = Math.max(8, Math.min(shellRect.width - tipW - 8, pxX - tipW / 2));
+      tooltip.style.left = `${Math.round(left)}px`;
+      tooltip.classList.add('visible');
+    }
+
+    function indexFromClientX(clientX) {
+      const rect = svg.getBoundingClientRect();
+      const svgX = ((clientX - rect.left) / rect.width) * w;
+      if (daily.length === 1) return 0;
+      const ratio = Math.max(0, Math.min(1, (svgX - padL) / plotW));
+      return Math.round(ratio * (daily.length - 1));
+    }
+
+    svg.addEventListener('pointermove', (e) => {
+      showIndex(indexFromClientX(e.clientX));
+    });
+    svg.addEventListener('pointerdown', (e) => {
+      const idx = indexFromClientX(e.clientX);
+      showIndex(idx);
+      if (daily[idx]?.day) inspectDay(daily[idx].day);
+    });
+    svg.addEventListener('pointerleave', (e) => {
+      if (e.pointerType === 'mouse') {
+        tooltip.classList.remove('visible');
+        if (crosshair) crosshair.style.display = 'none';
+        if (ring) ring.style.display = 'none';
+      }
+    });
+  }
+
   async function load() {
     container.innerHTML = renderSkeleton('stats');
     const [d, community] = await Promise.all([
@@ -545,6 +809,7 @@ export async function renderAnalyticsView(container, topbarRight) {
       api('/api/admin/community-stats').catch(() => ({ users: [], totals: {} })),
     ]);
     const s = d.summary || {};
+    const cmp = d.comparison || {};
     const communityUsers = community.users || [];
     const communityTotals = community.totals || {};
     const daily = d.daily || [];
@@ -552,19 +817,18 @@ export async function renderAnalyticsView(container, topbarRight) {
     const referrers = d.referrers || [];
     const topPages = d.topPages || [];
     const topSections = d.topSections || [];
-    const topClicks = d.topClicks || [];
     const recentEvents = d.recentEvents || [];
 
     const avgDailyViews = daily.length ? (Number(s.pageviews || 0) / daily.length).toFixed(1) : '0';
     const pagesPerSession = s.uniqueSessions > 0 ? (Number(s.pageviews || 0) / s.uniqueSessions).toFixed(1) : '0';
     const totalDevSessions = Math.max(1, devices.reduce((acc, x) => acc + Number(x.sessions || 0), 0));
+    const totalRefSessions = Math.max(1, referrers.reduce((acc, x) => acc + Number(x.sessions || 0), 0));
     const topDevice = devices[0] ? `${devices[0].device} (${Math.round((devices[0].sessions / totalDevSessions) * 100)}%)` : 'Sin datos';
     const devColors = { desktop: '#c8f31d', mobile: '#60a5fa', tablet: '#a78bfa' };
 
     const maxPage = Math.max(1, ...topPages.map((x) => Number(x.views || 0)));
     const maxSec = Math.max(1, ...topSections.map((x) => Number(x.views || 0)));
-    const maxClick = Math.max(1, ...topClicks.map((x) => Number(x.clicks || 0)));
-    const maxRef = Math.max(1, ...referrers.map((x) => Number(x.sessions || 0)));
+    const pLbl = periodLabel();
 
     const ignoreOn = localStorage.getItem('agustinst_ignore_analytics') !== '0';
 
@@ -577,59 +841,138 @@ export async function renderAnalyticsView(container, topbarRight) {
           <button type="button" class="os-btn os-btn-sm os-btn-pill" id="btn-toggle-ignore">${ignoreOn ? 'Contarme para pruebas' : 'Volver a excluir'}</button>
         </div>
 
-        <!-- 6 Executive KPIs -->
+        <!-- 6 Executive KPIs with Period-over-Period Comparison -->
         <div class="os-grid-3" style="margin-bottom:16px;">
           <div class="dash-kpi">
-            <div class="dash-kpi-top"><span>Visitas totales</span>${icon('barChart', 14)}</div>
+            <div class="dash-kpi-top"><span>Visitas totales</span>${renderDeltaBadge(cmp.pageviewsDeltaPct, pLbl)}</div>
             <div class="dash-kpi-num" style="color:var(--os-accent);">${s.pageviews || 0}</div>
-            <div class="dash-kpi-sub"><span>Promedio diario</span><strong>${avgDailyViews}/día</strong></div>
+            <div class="dash-kpi-sub"><span>Anterior: ${cmp.prevPageviews || 0}</span><strong>${avgDailyViews}/día</strong></div>
           </div>
           <div class="dash-kpi">
-            <div class="dash-kpi-top"><span>Sesiones únicas</span>${icon('globe', 14)}</div>
+            <div class="dash-kpi-top"><span>Sesiones únicas</span>${renderDeltaBadge(cmp.sessionsDeltaPct, pLbl)}</div>
             <div class="dash-kpi-num">${s.uniqueSessions || 0}</div>
-            <div class="dash-kpi-sub"><span>Páginas por sesión</span><strong>${pagesPerSession}</strong></div>
+            <div class="dash-kpi-sub"><span>Anterior: ${cmp.prevSessions || 0}</span><strong>${pagesPerSession} pág/ses</strong></div>
           </div>
           <div class="dash-kpi">
-            <div class="dash-kpi-top"><span>Clicks e interacción</span>${icon('sparkles', 14)}</div>
-            <div class="dash-kpi-num">${s.totalClicks || 0}</div>
-            <div class="dash-kpi-sub"><span>Clicks por sesión</span><strong>${s.clicksPerSession || 0}</strong></div>
-          </div>
-          <div class="dash-kpi">
-            <div class="dash-kpi-top"><span>Tiempo promedio</span>${icon('calendar', 14)}</div>
+            <div class="dash-kpi-top"><span>Tiempo promedio</span>${renderDeltaBadge(cmp.durationDeltaPct, pLbl)}</div>
             <div class="dash-kpi-num">${fmtDur(s.avgDurationSec)}</div>
-            <div class="dash-kpi-sub"><span>Sesión máxima</span><strong>${fmtDur(s.maxDurationSec)}</strong></div>
+            <div class="dash-kpi-sub"><span>Anterior: ${fmtDur(cmp.prevAvgDurationSec)}</span><strong>Máx ${fmtDur(s.maxDurationSec)}</strong></div>
           </div>
           <div class="dash-kpi">
-            <div class="dash-kpi-top"><span>Secciones vistas</span>${icon('layers', 14)}</div>
+            <div class="dash-kpi-top"><span>Secciones vistas</span>${renderDeltaBadge(cmp.sectionsDeltaPct, pLbl)}</div>
             <div class="dash-kpi-num">${s.sectionViews || 0}</div>
-            <div class="dash-kpi-sub"><span>Período activo</span><strong>${days} días</strong></div>
+            <div class="dash-kpi-sub"><span>Anterior: ${cmp.prevSectionViews || 0}</span><strong>${days} días</strong></div>
+          </div>
+          <div class="dash-kpi">
+            <div class="dash-kpi-top"><span>Comunidad Blog</span>${icon('users', 14)}</div>
+            <div class="dash-kpi-num">${communityTotals.totalUsers || 0}</div>
+            <div class="dash-kpi-sub"><span>${communityTotals.totalLogins || 0} ingresos</span><strong>${communityTotals.totalComments || 0} coments</strong></div>
           </div>
           <div class="dash-kpi">
             <div class="dash-kpi-top"><span>Dispositivo principal</span>${icon('grid', 14)}</div>
             <div class="dash-kpi-num" style="font-size:21px;text-transform:capitalize;">${esc(topDevice)}</div>
-            <div class="dash-kpi-sub"><span>Fuentes detectadas</span><strong>${referrers.length}</strong></div>
+            <div class="dash-kpi-sub"><span>Orígenes detectados</span><strong>${referrers.length}</strong></div>
           </div>
         </div>
 
-        <!-- Daily SVG Area + Line Chart -->
+        <!-- Interactive SVG Chart with Scrubbing & Click-to-Inspect -->
         <div class="os-card" style="margin-bottom:16px;">
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:10px;">
             <div>
-              <h3 style="margin:0;font-size:15px;">Evolución diaria de tráfico e interacción</h3>
-              <span style="font-size:12px;color:var(--os-text-3);">Últimos ${days} días · pasá el cursor o tocá los puntos para ver el detalle</span>
+              <h3 style="margin:0;font-size:15px;">Evolución interactiva de tráfico</h3>
+              <span style="font-size:12px;color:var(--os-text-3);">Pasá el cursor o el dedo para comparar día a día · hacé clic en cualquier fecha para ver el desglose</span>
             </div>
-            <div style="display:flex;gap:12px;font-size:12px;color:var(--os-text-2);">
-              <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:9px;height:9px;border-radius:99px;background:#c8f31d;"></span>Visitas</span>
-              <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:9px;height:9px;border-radius:99px;background:#60a5fa;"></span>Clicks</span>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button type="button" class="os-chip ${chartMode === 'both' ? 'active' : ''}" data-chart-mode="both">Visitas + Sesiones</button>
+              <button type="button" class="os-chip ${chartMode === 'views' ? 'active' : ''}" data-chart-mode="views">Solo Visitas</button>
+              <button type="button" class="os-chip ${chartMode === 'sessions' ? 'active' : ''}" data-chart-mode="sessions">Solo Sesiones</button>
             </div>
           </div>
-          ${buildAreaChartSvg(daily)}
+          <div id="an-chart-mount">${buildInteractiveChartMarkup(daily, chartMode)}</div>
+          <div id="an-day-inspector" class="an-day-inspector" style="display:none;"></div>
         </div>
 
-        <!-- Audience: Devices & Referrers -->
-        <div class="os-grid-2" style="margin-bottom:16px;">
+        <!-- Detailed Traffic Origins (De dónde ingresaron) -->
+        <div class="os-card" style="margin-bottom:16px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+            <div>
+              <h3 style="margin:0;font-size:15px;">De dónde ingresaron (Orígenes detallados)</h3>
+              <span style="font-size:12px;color:var(--os-text-3);">Redes sociales, buscadores, links externos y tráfico directo con página de entrada</span>
+            </div>
+            <span class="os-pill os-pill--purple">${referrers.length} orígenes</span>
+          </div>
+          ${
+            referrers.length
+              ? `<div class="dash-table-wrap">
+                   <table class="dash-table">
+                     <thead>
+                       <tr>
+                         <th>Origen</th>
+                         <th>Dominio / URL</th>
+                         <th>Página de entrada</th>
+                         <th>Sesiones</th>
+                         <th>Visitas</th>
+                         <th>Participación</th>
+                         <th>Último ingreso</th>
+                       </tr>
+                     </thead>
+                     <tbody>
+                       ${referrers
+                         .map((rf) => {
+                           const info = classifyReferrer(rf.referrer);
+                           const pct = Math.round((Number(rf.sessions || 0) / totalRefSessions) * 100);
+                           return `
+                           <tr>
+                             <td><span class="os-pill ${info.pill}">${esc(info.name)}</span></td>
+                             <td style="font-family:var(--font-mono);font-size:11.5px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(info.raw || info.host)}">${esc(info.host)}</td>
+                             <td style="font-family:var(--font-mono);font-size:11.5px;color:var(--os-text);">${esc(rf.top_landing || '/')}</td>
+                             <td><strong>${rf.sessions}</strong></td>
+                             <td>${rf.pageviews || rf.sessions}</td>
+                             <td style="min-width:110px;">
+                               <div style="display:flex;align-items:center;gap:6px;">
+                                 <div class="stat-bar-track" style="flex:1;margin:0;"><div class="stat-bar-fill" style="width:${Math.max(4, pct)}%;background:var(--os-purple);"></div></div>
+                                 <span style="font-size:11.5px;color:var(--os-text-3);">${pct}%</span>
+                               </div>
+                             </td>
+                             <td style="white-space:nowrap;color:var(--os-text-3);">${rf.last_seen ? fmtDateTime(rf.last_seen) : '—'}</td>
+                           </tr>`;
+                         })
+                         .join('')}
+                     </tbody>
+                   </table>
+                 </div>`
+              : `<p style="color:var(--os-text-3);font-size:13px;margin:0;">Sin orígenes registrados en este período.</p>`
+          }
+        </div>
+
+        <!-- Behavior & Devices (clean, without noisy internal nav clicks) -->
+        <div class="os-grid-3" style="margin-bottom:16px;">
           <div class="os-card">
-            <h3 style="margin:0 0 8px;font-size:14.5px;">Dispositivos</h3>
+            <h3 style="margin:0 0 12px;font-size:14px;">Páginas más visitadas</h3>
+            ${topPages.length ? topPages.map((r) => `
+              <div style="margin-bottom:10px;">
+                <div style="display:flex;justify-content:space-between;font-size:12.5px;gap:8px;">
+                  <span style="font-family:var(--font-mono);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--os-text);">${esc(r.path)}</span>
+                  <strong>${r.views} <span style="color:var(--os-text-3);font-weight:400;">(${r.sessions} ses.)</span></strong>
+                </div>
+                <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${Math.round((r.views / maxPage) * 100)}%;"></div></div>
+              </div>`).join('') : '<p style="color:var(--os-text-3);font-size:13px;">Sin datos.</p>'}
+          </div>
+
+          <div class="os-card">
+            <h3 style="margin:0 0 12px;font-size:14px;">Secciones más vistas</h3>
+            ${topSections.length ? topSections.map((r) => `
+              <div style="margin-bottom:10px;">
+                <div style="display:flex;justify-content:space-between;font-size:12.5px;gap:8px;">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--os-text);">${esc(r.target)}</span>
+                  <strong>${r.views}</strong>
+                </div>
+                <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${Math.round((r.views / maxSec) * 100)}%;background:#34d399;"></div></div>
+              </div>`).join('') : '<p style="color:var(--os-text-3);font-size:13px;">Sin datos.</p>'}
+          </div>
+
+          <div class="os-card">
+            <h3 style="margin:0 0 12px;font-size:14px;">Dispositivos</h3>
             ${
               devices.length
                 ? `<div class="dash-seg-bar">
@@ -654,65 +997,6 @@ export async function renderAnalyticsView(container, topbarRight) {
                      .join('')}`
                 : `<p style="color:var(--os-text-3);font-size:13px;">Sin datos de dispositivos.</p>`
             }
-          </div>
-
-          <div class="os-card">
-            <h3 style="margin:0 0 12px;font-size:14.5px;">Fuentes de tráfico (Referrers)</h3>
-            ${
-              referrers.length
-                ? referrers
-                    .map((rf) => {
-                      const pct = Math.round((Number(rf.sessions || 0) / maxRef) * 100);
-                      return `<div style="margin-bottom:10px;">
-                        <div style="display:flex;justify-content:space-between;font-size:12.5px;">
-                          <span style="color:var(--os-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(rf.referrer || 'Directo')}</span>
-                          <strong>${rf.sessions} ses.</strong>
-                        </div>
-                        <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${pct}%;background:var(--os-purple);"></div></div>
-                      </div>`;
-                    })
-                    .join('')
-                : `<p style="color:var(--os-text-3);font-size:13px;">Sin datos de referrers.</p>`
-            }
-          </div>
-        </div>
-
-        <!-- Behavior: Top Pages, Top Sections, Top Clicks -->
-        <div class="os-grid-3" style="margin-bottom:16px;">
-          <div class="os-card">
-            <h3 style="margin:0 0 12px;font-size:14px;">Páginas más visitadas</h3>
-            ${topPages.length ? topPages.map((r) => `
-              <div style="margin-bottom:10px;">
-                <div style="display:flex;justify-content:space-between;font-size:12.5px;gap:8px;">
-                  <span style="font-family:var(--font-mono);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--os-text);">${esc(r.path)}</span>
-                  <strong>${r.views}</strong>
-                </div>
-                <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${Math.round((r.views / maxPage) * 100)}%;"></div></div>
-              </div>`).join('') : '<p style="color:var(--os-text-3);font-size:13px;">Sin datos.</p>'}
-          </div>
-
-          <div class="os-card">
-            <h3 style="margin:0 0 12px;font-size:14px;">Secciones más vistas</h3>
-            ${topSections.length ? topSections.map((r) => `
-              <div style="margin-bottom:10px;">
-                <div style="display:flex;justify-content:space-between;font-size:12.5px;gap:8px;">
-                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--os-text);">${esc(r.target)}</span>
-                  <strong>${r.views}</strong>
-                </div>
-                <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${Math.round((r.views / maxSec) * 100)}%;background:#34d399;"></div></div>
-              </div>`).join('') : '<p style="color:var(--os-text-3);font-size:13px;">Sin datos.</p>'}
-          </div>
-
-          <div class="os-card">
-            <h3 style="margin:0 0 12px;font-size:14px;">Clicks más frecuentes</h3>
-            ${topClicks.length ? topClicks.map((r) => `
-              <div style="margin-bottom:10px;">
-                <div style="display:flex;justify-content:space-between;font-size:12.5px;gap:8px;">
-                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--os-text);">${esc(r.target)}</span>
-                  <strong>${r.clicks}</strong>
-                </div>
-                <div class="stat-bar-track"><div class="stat-bar-fill" style="width:${Math.round((r.clicks / maxClick) * 100)}%;background:var(--os-blue);"></div></div>
-              </div>`).join('') : '<p style="color:var(--os-text-3);font-size:13px;">Sin datos.</p>'}
           </div>
         </div>
 
@@ -791,24 +1075,27 @@ export async function renderAnalyticsView(container, topbarRight) {
                      <thead>
                        <tr>
                          <th>Evento</th>
-                         <th>Ruta / Objetivo</th>
+                         <th>Página / Sección</th>
+                         <th>De dónde ingresó</th>
                          <th>Dispositivo</th>
-                         <th>Origen</th>
                          <th>Fecha</th>
                        </tr>
                      </thead>
                      <tbody>
                        ${recentEvents
-                         .map(
-                           (ev) => `
+                         .map((ev) => {
+                           const refInfo = classifyReferrer(ev.referrer);
+                           return `
                          <tr>
-                           <td><span class="os-pill ${ev.event_type === 'click' ? 'os-pill--blue' : ev.event_type === 'pageview' ? 'os-pill--accent' : ''}">${esc(ev.event_type)}</span></td>
-                           <td style="color:var(--os-text);">${esc(ev.target || ev.path)}</td>
+                           <td><span class="os-pill ${ev.event_type === 'pageview' ? 'os-pill--accent' : ev.event_type === 'section_view' ? 'os-pill--blue' : ''}">${esc(ev.event_type)}</span></td>
+                           <td style="color:var(--os-text);font-family:var(--font-mono);font-size:11.5px;">${esc(ev.target || ev.path)}</td>
+                           <td>
+                             <span class="os-pill ${refInfo.pill}" title="${esc(refInfo.raw || refInfo.host)}">${esc(refInfo.name)}</span>
+                           </td>
                            <td style="text-transform:capitalize;">${esc(ev.device || 'desktop')}</td>
-                           <td>${esc(ev.referrer || 'Directo')}</td>
                            <td style="white-space:nowrap;color:var(--os-text-3);">${fmtDateTime(ev.created_at)}</td>
-                         </tr>`
-                         )
+                         </tr>`;
+                         })
                          .join('')}
                      </tbody>
                    </table>
@@ -818,6 +1105,24 @@ export async function renderAnalyticsView(container, topbarRight) {
         </div>
       </div>
     `;
+
+    wireInteractiveChart(daily);
+
+    container.querySelectorAll('[data-chart-mode]').forEach((btn) => {
+      btn.onclick = () => {
+        chartMode = btn.dataset.chartMode;
+        container.querySelectorAll('[data-chart-mode]').forEach((b) => b.classList.toggle('active', b === btn));
+        const mount = document.getElementById('an-chart-mount');
+        if (mount) {
+          mount.innerHTML = buildInteractiveChartMarkup(daily, chartMode);
+          wireInteractiveChart(daily);
+        }
+      };
+    });
+
+    if (selectedDay && daily.some((x) => x.day === selectedDay)) {
+      inspectDay(selectedDay);
+    }
 
     document.getElementById('btn-toggle-ignore').onclick = () => {
       localStorage.setItem('agustinst_ignore_analytics', ignoreOn ? '0' : '1');
@@ -842,6 +1147,7 @@ export async function renderAnalyticsView(container, topbarRight) {
 
   document.getElementById('an-days').onchange = (e) => {
     days = Number(e.target.value);
+    selectedDay = null;
     load();
   };
   document.getElementById('an-refresh').onclick = () =>

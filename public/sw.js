@@ -10,7 +10,7 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('push', (event) => {
   let payload = {
-    title: 'Admin OS · agustinst.code',
+    title: 'agustinst.code',
     body: 'Tenés una nueva actualización.',
     url: '/admin.html',
     tag: 'admin-os',

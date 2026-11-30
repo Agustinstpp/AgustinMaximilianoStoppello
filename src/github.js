@@ -283,7 +283,7 @@ export async function createGithubIssue(env, { repo, title, body }) {
     method: 'POST',
     body: JSON.stringify({
       title,
-      body: body || 'Creado desde Admin OS',
+      body: body || 'Creado desde agustinst.code',
     }),
   });
   return {

@@ -107,7 +107,7 @@ export async function isAdminAuthenticated(request, env) {
 export async function requireAdmin(request, env) {
   const ok = await isAdminAuthenticated(request, env);
   if (!ok) {
-    return new Response(JSON.stringify({ error: 'No autorizado. Iniciá sesión en Admin OS.' }), {
+    return new Response(JSON.stringify({ error: 'No autorizado. Iniciá sesión en agustinst.code.' }), {
       status: 401,
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
     });

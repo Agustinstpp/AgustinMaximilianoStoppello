@@ -867,17 +867,129 @@ async function trackAnalytics(request, env) {
   return jsonResponse({ ok: true, recorded: valid.length }, 201);
 }
 
+function calcDeltaPct(curr, prev) {
+  const c = Number(curr || 0);
+  const p = Number(prev || 0);
+  if (p === 0) return c > 0 ? 100 : 0;
+  return Math.round(((c - p) / p) * 100);
+}
+
+async function getAnalyticsDayDetail(day, env) {
+  const dObj = new Date(`${day}T00:00:00Z`);
+  const prevObj = new Date(dObj.getTime() - 86400000);
+  const prevDay = prevObj.toISOString().slice(0, 10);
+
+  const [sumRow, prevSumRow, durRow, pagesRes, refRes, devRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT
+         SUM(CASE WHEN event_type = 'pageview' THEN 1 ELSE 0 END) AS pageviews,
+         SUM(CASE WHEN event_type = 'click' THEN 1 ELSE 0 END) AS total_clicks,
+         SUM(CASE WHEN event_type = 'section_view' THEN 1 ELSE 0 END) AS section_views,
+         COUNT(DISTINCT session_id) AS unique_sessions
+       FROM analytics_events
+       WHERE substr(created_at, 1, 10) = ?`
+    )
+      .bind(day)
+      .first(),
+
+    env.DB.prepare(
+      `SELECT
+         SUM(CASE WHEN event_type = 'pageview' THEN 1 ELSE 0 END) AS pageviews,
+         COUNT(DISTINCT session_id) AS unique_sessions
+       FROM analytics_events
+       WHERE substr(created_at, 1, 10) = ?`
+    )
+      .bind(prevDay)
+      .first(),
+
+    env.DB.prepare(
+      `SELECT AVG(session_ms) AS avg_ms
+       FROM (
+         SELECT session_id, SUM(duration_ms) AS session_ms
+         FROM analytics_events
+         WHERE event_type = 'duration' AND duration_ms > 0 AND substr(created_at, 1, 10) = ?
+         GROUP BY session_id
+       )`
+    )
+      .bind(day)
+      .first(),
+
+    env.DB.prepare(
+      `SELECT path, COUNT(*) AS views, COUNT(DISTINCT session_id) AS sessions
+       FROM analytics_events
+       WHERE event_type = 'pageview' AND substr(created_at, 1, 10) = ?
+       GROUP BY path
+       ORDER BY views DESC
+       LIMIT 8`
+    )
+      .bind(day)
+      .all(),
+
+    env.DB.prepare(
+      `SELECT referrer, COUNT(*) AS pageviews, COUNT(DISTINCT session_id) AS sessions
+       FROM analytics_events
+       WHERE event_type = 'pageview' AND substr(created_at, 1, 10) = ?
+       GROUP BY referrer
+       ORDER BY sessions DESC, pageviews DESC
+       LIMIT 10`
+    )
+      .bind(day)
+      .all(),
+
+    env.DB.prepare(
+      `SELECT device, COUNT(DISTINCT session_id) AS sessions
+       FROM analytics_events
+       WHERE event_type = 'pageview' AND substr(created_at, 1, 10) = ?
+       GROUP BY device
+       ORDER BY sessions DESC`
+    )
+      .bind(day)
+      .all(),
+  ]);
+
+  const pageviews = Number(sumRow?.pageviews || 0);
+  const uniqueSessions = Number(sumRow?.unique_sessions || 0);
+  const prevPageviews = Number(prevSumRow?.pageviews || 0);
+  const prevSessions = Number(prevSumRow?.unique_sessions || 0);
+
+  return jsonResponse({
+    day,
+    prevDay,
+    summary: {
+      pageviews,
+      uniqueSessions,
+      totalClicks: Number(sumRow?.total_clicks || 0),
+      sectionViews: Number(sumRow?.section_views || 0),
+      avgDurationSec: Math.round(Number(durRow?.avg_ms || 0) / 1000),
+      prevPageviews,
+      prevSessions,
+      pageviewsDeltaPct: calcDeltaPct(pageviews, prevPageviews),
+      sessionsDeltaPct: calcDeltaPct(uniqueSessions, prevSessions),
+    },
+    topPages: pagesRes.results || [],
+    referrers: refRes.results || [],
+    devices: devRes.results || [],
+  });
+}
+
 async function getAnalytics(url, env) {
+  const dayParam = url.searchParams.get('day');
+  if (dayParam && /^\d{4}-\d{2}-\d{2}$/.test(dayParam)) {
+    return getAnalyticsDayDetail(dayParam, env);
+  }
+
   const rawDays = parseInt(url.searchParams.get('days'), 10);
   const days = [7, 30, 90, 365].includes(rawDays) ? rawDays : 30;
   const sinceModifier = `-${days} days`;
+  const prevStartModifier = `-${days * 2} days`;
 
   const [
     summaryRow,
+    prevSummaryRow,
     durationRow,
+    prevDurationRow,
     dailyRes,
     sectionsRes,
-    clicksRes,
     pagesRes,
     devicesRes,
     referrersRes,
@@ -896,6 +1008,18 @@ async function getAnalytics(url, env) {
       .first(),
 
     env.DB.prepare(
+      `SELECT
+         SUM(CASE WHEN event_type = 'pageview' THEN 1 ELSE 0 END) AS pageviews,
+         SUM(CASE WHEN event_type = 'click' THEN 1 ELSE 0 END) AS total_clicks,
+         SUM(CASE WHEN event_type = 'section_view' THEN 1 ELSE 0 END) AS section_views,
+         COUNT(DISTINCT session_id) AS unique_sessions
+       FROM analytics_events
+       WHERE created_at >= datetime('now', ?) AND created_at < datetime('now', ?)`
+    )
+      .bind(prevStartModifier, sinceModifier)
+      .first(),
+
+    env.DB.prepare(
       `SELECT AVG(session_ms) AS avg_ms, MAX(session_ms) AS max_ms
        FROM (
          SELECT session_id, SUM(duration_ms) AS session_ms
@@ -905,6 +1029,18 @@ async function getAnalytics(url, env) {
        )`
     )
       .bind(sinceModifier)
+      .first(),
+
+    env.DB.prepare(
+      `SELECT AVG(session_ms) AS avg_ms
+       FROM (
+         SELECT session_id, SUM(duration_ms) AS session_ms
+         FROM analytics_events
+         WHERE event_type = 'duration' AND duration_ms > 0 AND created_at >= datetime('now', ?) AND created_at < datetime('now', ?)
+         GROUP BY session_id
+       )`
+    )
+      .bind(prevStartModifier, sinceModifier)
       .first(),
 
     env.DB.prepare(
@@ -933,17 +1069,6 @@ async function getAnalytics(url, env) {
       .all(),
 
     env.DB.prepare(
-      `SELECT target, COALESCE(category, 'other') AS category, COUNT(*) AS clicks
-       FROM analytics_events
-       WHERE event_type = 'click' AND target IS NOT NULL AND created_at >= datetime('now', ?)
-       GROUP BY target, category
-       ORDER BY clicks DESC
-       LIMIT 12`
-    )
-      .bind(sinceModifier)
-      .all(),
-
-    env.DB.prepare(
       `SELECT path, COUNT(*) AS views, COUNT(DISTINCT session_id) AS sessions
        FROM analytics_events
        WHERE event_type = 'pageview' AND created_at >= datetime('now', ?)
@@ -965,12 +1090,17 @@ async function getAnalytics(url, env) {
       .all(),
 
     env.DB.prepare(
-      `SELECT referrer, COUNT(DISTINCT session_id) AS sessions
+      `SELECT
+         referrer,
+         COUNT(*) AS pageviews,
+         COUNT(DISTINCT session_id) AS sessions,
+         MIN(path) AS top_landing,
+         MAX(created_at) AS last_seen
        FROM analytics_events
        WHERE event_type = 'pageview' AND created_at >= datetime('now', ?)
        GROUP BY referrer
-       ORDER BY sessions DESC
-       LIMIT 8`
+       ORDER BY sessions DESC, pageviews DESC
+       LIMIT 20`
     )
       .bind(sinceModifier)
       .all(),
@@ -980,15 +1110,21 @@ async function getAnalytics(url, env) {
        FROM analytics_events
        WHERE event_type != 'duration'
        ORDER BY id DESC
-       LIMIT 15`
+       LIMIT 25`
     ).all(),
   ]);
 
   const pageviews = Number(summaryRow?.pageviews || 0);
   const totalClicks = Number(summaryRow?.total_clicks || 0);
   const uniqueSessions = Number(summaryRow?.unique_sessions || 0);
+  const sectionViews = Number(summaryRow?.section_views || 0);
   const avgDurationSec = Math.round(Number(durationRow?.avg_ms || 0) / 1000);
   const maxDurationSec = Math.round(Number(durationRow?.max_ms || 0) / 1000);
+
+  const prevPageviews = Number(prevSummaryRow?.pageviews || 0);
+  const prevSessions = Number(prevSummaryRow?.unique_sessions || 0);
+  const prevSectionViews = Number(prevSummaryRow?.section_views || 0);
+  const prevAvgDurationSec = Math.round(Number(prevDurationRow?.avg_ms || 0) / 1000);
 
   return jsonResponse({
     days,
@@ -996,14 +1132,23 @@ async function getAnalytics(url, env) {
       pageviews,
       uniqueSessions,
       totalClicks,
-      sectionViews: Number(summaryRow?.section_views || 0),
+      sectionViews,
       avgDurationSec,
       maxDurationSec,
       clicksPerSession: uniqueSessions > 0 ? Number((totalClicks / uniqueSessions).toFixed(1)) : 0,
     },
+    comparison: {
+      prevPageviews,
+      prevSessions,
+      prevSectionViews,
+      prevAvgDurationSec,
+      pageviewsDeltaPct: calcDeltaPct(pageviews, prevPageviews),
+      sessionsDeltaPct: calcDeltaPct(uniqueSessions, prevSessions),
+      sectionsDeltaPct: calcDeltaPct(sectionViews, prevSectionViews),
+      durationDeltaPct: calcDeltaPct(avgDurationSec, prevAvgDurationSec),
+    },
     daily: dailyRes.results || [],
     topSections: sectionsRes.results || [],
-    topClicks: clicksRes.results || [],
     topPages: pagesRes.results || [],
     devices: devicesRes.results || [],
     referrers: referrersRes.results || [],

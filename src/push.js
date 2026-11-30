@@ -210,7 +210,7 @@ export async function handlePushSubscribe(request, env) {
 
 export async function handlePushTest(env) {
   const res = await sendPushToAllAdminDevices(env, {
-    title: 'Admin OS · agustinst.code',
+    title: 'agustinst.code',
     body: 'Las notificaciones 24/7 están activas en este dispositivo.',
     url: '/admin.html',
     tag: 'test-push',

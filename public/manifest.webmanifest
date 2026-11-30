@@ -1,6 +1,6 @@
 {
-  "name": "agustinst.code Admin OS",
-  "short_name": "Admin OS",
+  "name": "agustinst.code",
+  "short_name": "agustinst.code",
   "description": "Panel de administración personal: notas, tareas, GitHub Issues, calendario, correo y estadísticas.",
   "start_url": "/admin.html",
   "scope": "/",

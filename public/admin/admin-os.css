@@ -2299,3 +2299,107 @@ a { color: var(--os-accent); text-decoration: none; }
 .dash-event-row {
   -webkit-touch-callout: none;
 }
+
+/* ─── Brand Logo (replaces letter "A") ────────────────────────────────────── */
+
+.os-brand-dot.os-brand-logo {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(200, 243, 29, 0.35);
+  padding: 2px;
+  overflow: hidden;
+}
+
+.os-brand-dot.os-brand-logo img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 6px;
+  display: block;
+}
+
+/* ─── Interactive Analytics Chart & Comparisons ───────────────────────────── */
+
+.an-delta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.an-delta--up {
+  background: rgba(200, 243, 29, 0.14);
+  color: #c8f31d;
+  border: 1px solid rgba(200, 243, 29, 0.28);
+}
+
+.an-delta--down {
+  background: rgba(251, 113, 133, 0.14);
+  color: #fb7185;
+  border: 1px solid rgba(251, 113, 133, 0.28);
+}
+
+.an-delta--flat {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--os-text-3);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.an-chart-shell {
+  position: relative;
+  width: 100%;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.an-chart-tooltip {
+  position: absolute;
+  top: 8px;
+  left: 0;
+  z-index: 20;
+  pointer-events: none;
+  min-width: 182px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  background: linear-gradient(180deg, rgba(36, 36, 44, 0.92) 0%, rgba(16, 16, 20, 0.96) 100%);
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 14px 36px rgba(0, 0, 0, 0.58);
+  opacity: 0;
+  transform: translateY(-4px);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+
+.an-chart-tooltip.visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.an-day-inspector {
+  margin-top: 14px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(200, 243, 29, 0.24);
+  animation: osCtxPop 0.18s ease;
+}
+
+.an-day-inspector-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 12px;
+}
+
+@media (max-width: 780px) {
+  .an-day-inspector-grid {
+    grid-template-columns: 1fr;
+  }
+}
