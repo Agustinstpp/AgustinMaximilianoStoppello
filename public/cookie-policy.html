@@ -16,13 +16,7 @@
 
     <!-- Google tag (gtag.js) -->
     <script async src="https://www.googletagmanager.com/gtag/js?id=G-MCEKKBBLHF"></script>
-    <script>
-      window.dataLayer = window.dataLayer || [];
-      function gtag(){dataLayer.push(arguments);}
-      gtag('js', new Date());
-
-      gtag('config', 'G-MCEKKBBLHF');
-    </script>
+    <script src="js/page-cookie-policy.js"></script>
 </head>
 <body>
     <div class="container-fluid">
@@ -159,31 +153,7 @@
         </div>
     </div>
 
-    <script>
-        const mobileMenu = document.getElementById('mobile-menu');
-        const navList = document.querySelector('.nav-list');
-
-        if (mobileMenu && navList) {
-            mobileMenu.addEventListener('click', () => {
-                navList.classList.toggle('active');
-            });
-
-            document.addEventListener('click', function(event) {
-                if (
-                    window.innerWidth <= 767.98 &&
-                    navList.classList.contains('active') &&
-                    !navList.contains(event.target) &&
-                    event.target !== mobileMenu
-                ) {
-                    navList.classList.remove('active');
-                }
-            });
-        }
-    </script>
-    <script>
-        window.onerror = function() {
-            window.location.href = "404.html";
-        };
-    </script>
+    <script src="js/page-cookie-policy-2.js"></script>
+    <script src="js/page-cookie-policy-3.js"></script>
 </body>
 </html>
