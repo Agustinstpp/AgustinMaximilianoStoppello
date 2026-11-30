@@ -1,6 +1,6 @@
 // Admin OS Main Application Shell (Sidebar, Auth, Home Dashboard, Command Palette Ctrl+K)
 
-import { api, esc, toast, fmtDateTime, withLoading, renderSkeleton } from './api.js';
+import { api, esc, toast, fmtDateTime, withLoading, renderSkeleton, invalidateApiCache } from './api.js';
 import { icon, renderPageIcon } from './icons.js';
 import { renderWorkspacePageView } from './editor.js';
 import { renderCalendarView } from './calendar.js';
@@ -262,13 +262,34 @@ async function renderHomeView(container, topbarRight) {
 
   container.innerHTML = renderSkeleton('home');
 
-  const [analytics, todos, calData, projData, postData] = await Promise.all([
+  const [analytics, todos, calData, projData, postData, communityData, commentsData] = await Promise.all([
     api('/api/analytics?days=7').catch(() => ({ summary: {}, daily: [], topPages: [] })),
     api('/api/todos').catch(() => []),
     api('/api/calendar/events').catch(() => ({ events: [] })),
     api('/api/get-projects?include_hidden=true').catch(() => ({ projects: [] })),
     api('/api/get-posts?include_hidden=true').catch(() => ({ posts: [] })),
+    api('/api/admin/community-stats').catch(() => ({ users: [], totals: {} })),
+    api('/api/admin/blog-comments').catch(() => ({ comments: [] })),
   ]);
+
+  const communityUsers = communityData.users || [];
+  const communityTotals = communityData.totals || {};
+  const allComments = commentsData.comments || [];
+
+  const fmtDurShort = (sec) => {
+    const s = Number(sec || 0);
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+    return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  };
+
+  // Track which top-level comments already received an Admin reply (for CRM status)
+  const repliedParentIds = new Set(
+    allComments.filter((c) => c.is_admin && c.parent_id).map((c) => Number(c.parent_id))
+  );
+  const pendingReplyCount = allComments.filter(
+    (c) => !c.is_admin && !c.parent_id && !repliedParentIds.has(Number(c.id))
+  ).length;
 
   const allTodos = Array.isArray(todos) ? todos : [];
   const pendingTodos = allTodos.filter((t) => !t.is_completed);
@@ -438,7 +459,7 @@ async function renderHomeView(container, topbarRight) {
       </div>
 
       <!-- Secondary Row: Recent Notes + Quick Analytics Snapshot -->
-      <div class="os-grid-2">
+      <div class="os-grid-2" style="margin-bottom:18px;">
         <div class="os-card">
           <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
             <h3 style="margin:0;font-size:14.5px;display:inline-flex;align-items:center;gap:7px;">${icon('fileText', 15)} Páginas recientes</h3>
@@ -487,8 +508,258 @@ async function renderHomeView(container, topbarRight) {
           }
         </div>
       </div>
+
+      <!-- Community / Newsletter & Blog Accounts -->
+      <div class="os-card" style="margin-bottom:18px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+          <div>
+            <h3 style="margin:0;font-size:15px;display:inline-flex;align-items:center;gap:7px;">${icon('users', 15)} Comunidad · Newsletter &amp; Cuentas del Blog</h3>
+            <div style="font-size:12px;color:var(--os-text-3);margin-top:2px;">Suscriptores y lectores registrados con Google · ingresos, tiempo en página y estado</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="os-pill os-pill--accent">${communityTotals.totalUsers || 0} cuentas</span>
+            <span class="os-pill os-pill--blue">${communityTotals.totalLogins || 0} ingresos</span>
+            <span class="os-pill">${fmtDurShort(communityTotals.totalTimeSec || 0)} total</span>
+            ${communityUsers.length ? `<button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-copy-emails">${icon('mail', 13)} Copiar correos</button>` : ''}
+            <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="home-go-stats-2">Ver todo →</button>
+          </div>
+        </div>
+        ${
+          communityUsers.length
+            ? `<div class="dash-table-wrap">
+                 <table class="dash-table">
+                   <thead>
+                     <tr>
+                       <th>Nombre completo</th>
+                       <th>Tag / Alias</th>
+                       <th>Correo</th>
+                       <th>Ingresos</th>
+                       <th>Tiempo</th>
+                       <th>Coments</th>
+                       <th>Estado</th>
+                       <th>Acción</th>
+                     </tr>
+                   </thead>
+                   <tbody>
+                     ${communityUsers
+                       .map(
+                         (u) => `
+                       <tr>
+                         <td>
+                           <div style="display:flex;align-items:center;gap:8px;">
+                             ${u.picture ? `<img src="${esc(u.picture)}" style="width:24px;height:24px;border-radius:99px;object-fit:cover;">` : ''}
+                             <strong style="color:var(--os-text);">${esc(u.full_name)}</strong>
+                             ${u.is_admin ? `<span class="os-pill os-pill--accent" style="font-size:10px;">Admin</span>` : ''}
+                           </div>
+                         </td>
+                         <td><span class="os-pill os-pill--purple">${esc(u.alias_tag || 'Sin alias')}</span></td>
+                         <td style="font-family:var(--font-mono);font-size:11.5px;">${esc(u.email)}</td>
+                         <td><strong>${u.login_count}</strong></td>
+                         <td><strong>${fmtDurShort(u.total_time_sec)}</strong></td>
+                         <td><strong>${u.comments_count || 0}</strong></td>
+                         <td>
+                           ${u.is_banned ? `<span class="os-pill os-pill--danger">Suspendida</span>` : `<span class="os-pill os-pill--accent">Activa</span>`}
+                           ${u.strikes ? `<span class="os-pill ${u.strikes >= 2 ? 'os-pill--danger' : 'os-pill--warn'}" style="margin-left:4px;">${u.strikes}/3</span>` : ''}
+                         </td>
+                         <td>
+                           ${
+                             u.is_admin
+                               ? '<span style="color:var(--os-text-3);font-size:11.5px;">—</span>'
+                               : `<button type="button" class="os-btn os-btn-sm ${u.is_banned ? '' : 'os-btn-danger'}" data-home-ban="${esc(u.id)}" data-next-ban="${u.is_banned ? '0' : '1'}">${u.is_banned ? 'Reactivar' : 'Suspender + IP'}</button>`
+                           }
+                         </td>
+                       </tr>`
+                       )
+                       .join('')}
+                   </tbody>
+                 </table>
+               </div>`
+            : `<p style="color:var(--os-text-3);font-size:13px;margin:4px 0 0;">Todavía no hay lectores registrados en el blog.</p>`
+        }
+      </div>
+
+      <!-- CRM: Complete Comments History -->
+      <div class="os-card" id="home-crm-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+          <div>
+            <h3 style="margin:0;font-size:15px;display:inline-flex;align-items:center;gap:7px;">${icon('messageSquare', 15)} CRM · Historial de Comentarios</h3>
+            <div style="font-size:12px;color:var(--os-text-3);margin-top:2px;">Seguimiento completo de consultas, dudas y feedback del Blog y Proyectos</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="os-pill">${allComments.length} total</span>
+            ${pendingReplyCount ? `<span class="os-pill os-pill--warn">${pendingReplyCount} sin responder</span>` : `<span class="os-pill os-pill--accent">Al día</span>`}
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+          <input type="search" class="os-input" id="crm-search" placeholder="Buscar por nombre, alias, correo, artículo o mensaje…" style="flex:1;min-width:200px;">
+          <select class="gtask-filter-select" id="crm-filter" title="Filtrar comentarios">
+            <option value="all">Todos (${allComments.length})</option>
+            <option value="pending">Sin responder (${pendingReplyCount})</option>
+            <option value="post">Solo Blog</option>
+            <option value="project">Solo Proyectos</option>
+            <option value="duda">Dudas y Consultas</option>
+            <option value="feedback">Feedback</option>
+          </select>
+        </div>
+        <div id="home-crm-list"></div>
+      </div>
     </div>
   `;
+
+  function renderCrmComments() {
+    const listEl = document.getElementById('home-crm-list');
+    if (!listEl) return;
+    const q = (document.getElementById('crm-search')?.value || '').trim().toLowerCase();
+    const filter = document.getElementById('crm-filter')?.value || 'all';
+
+    const filtered = allComments.filter((c) => {
+      if (filter === 'pending' && (c.is_admin || c.parent_id || repliedParentIds.has(Number(c.id)))) return false;
+      if (filter === 'post' && c.target_type === 'project') return false;
+      if (filter === 'project' && c.target_type !== 'project') return false;
+      if (filter === 'duda' && !['duda', 'consulta'].includes(c.kind)) return false;
+      if (filter === 'feedback' && c.kind !== 'feedback') return false;
+      if (q) {
+        const hay = `${c.full_name || ''} ${c.alias_tag || ''} ${c.email || ''} ${c.post_title || ''} ${c.content || ''} ${c.kind || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (!filtered.length) {
+      listEl.innerHTML = `<p style="color:var(--os-text-3);font-size:13px;margin:4px 0 0;">No hay comentarios que coincidan con el filtro.</p>`;
+      return;
+    }
+
+    listEl.innerHTML = filtered
+      .map((c) => {
+        const isReplied = !c.is_admin && !c.parent_id && repliedParentIds.has(Number(c.id));
+        const isPending = !c.is_admin && !c.parent_id && !isReplied;
+        return `
+        <div class="os-list-row" style="margin-bottom:8px;align-items:flex-start;gap:12px;">
+          <div style="flex:1;min-width:0;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:5px;">
+              <strong style="font-size:13.5px;color:var(--os-text);">${esc(c.full_name)}</strong>
+              <span class="os-pill os-pill--purple">${esc(c.alias_tag || '@lector')}</span>
+              ${c.is_admin ? `<span class="os-pill os-pill--accent">Admin</span>` : ''}
+              ${c.is_banned ? `<span class="os-pill os-pill--danger">Suspendida</span>` : ''}
+              ${isPending ? `<span class="os-pill os-pill--warn">Pendiente</span>` : ''}
+              ${isReplied ? `<span class="os-pill os-pill--accent">Respondido</span>` : ''}
+              ${c.parent_id ? `<span class="os-pill">Respuesta</span>` : ''}
+              <span class="os-pill">${c.target_type === 'project' ? 'Proyecto' : 'Blog'}</span>
+              <span class="os-pill">${esc(c.kind || 'general')}</span>
+            </div>
+            <div style="font-size:11.5px;color:var(--os-text-3);margin-bottom:6px;">
+              <span style="font-family:var(--font-mono);">${esc(c.email || '')}</span> · en <strong style="color:var(--os-text-2);">${esc(c.post_title || `#${c.post_id}`)}</strong> · ${fmtDateTime(c.created_at)}
+            </div>
+            <div style="font-size:13px;color:var(--os-text-2);white-space:pre-wrap;line-height:1.5;">${esc(c.content)}</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;">
+            <button type="button" class="os-btn os-btn-sm" data-crm-like="${c.id}" title="Dar Me gusta">♥ ${c.likes_count || 0}</button>
+            <button type="button" class="os-btn os-btn-accent os-btn-sm" data-crm-reply="${c.parent_id || c.id}" data-crm-post="${c.post_id}" data-crm-type="${esc(c.target_type || 'post')}" data-crm-author="${esc(c.alias_tag || c.full_name)}">Responder</button>
+            <button type="button" class="os-btn os-btn-danger os-btn-sm" data-crm-del="${c.id}">Borrar</button>
+          </div>
+        </div>`;
+      })
+      .join('');
+
+    listEl.querySelectorAll('[data-crm-like]').forEach((b) => {
+      b.onclick = () =>
+        withLoading(b, async () => {
+          await api('/api/blog/comment-like', { method: 'POST', body: { comment_id: Number(b.dataset.crmLike) } });
+          invalidateApiCache('/api/admin/blog-comments');
+          toast('Me gusta actualizado');
+          renderHomeView(container, topbarRight);
+        });
+    });
+
+    listEl.querySelectorAll('[data-crm-reply]').forEach((b) => {
+      b.onclick = () => {
+        const parentId = Number(b.dataset.crmReply);
+        const postId = Number(b.dataset.crmPost);
+        const targetType = b.dataset.crmType || 'post';
+        const authorLabel = b.dataset.crmAuthor || 'lector';
+        openModal({
+          title: `Responder a ${authorLabel}`,
+          body: `
+            <div class="os-field">
+              <label>Tu respuesta (se publicará con insignia Admin)</label>
+              <textarea class="os-textarea" id="crm-reply-txt" rows="4" placeholder="Escribí tu respuesta…"></textarea>
+            </div>
+          `,
+          confirmText: 'Publicar respuesta',
+          onConfirm: async () => {
+            const content = document.getElementById('crm-reply-txt').value.trim();
+            if (!content) {
+              toast('Escribí una respuesta', 'err');
+              return false;
+            }
+            await api('/api/blog/comments', {
+              method: 'POST',
+              body: { post_id: postId, type: targetType, parent_id: parentId, kind: 'general', content },
+            });
+            invalidateApiCache('/api/admin/blog-comments');
+            invalidateApiCache('/api/admin/community-stats');
+            toast('Respuesta publicada');
+            renderHomeView(container, topbarRight);
+            return true;
+          },
+        });
+      };
+    });
+
+    listEl.querySelectorAll('[data-crm-del]').forEach((b) => {
+      b.onclick = () => {
+        if (!confirm('¿Eliminar permanentemente este comentario? (Suma 1 aviso al usuario)')) return;
+        withLoading(b, async () => {
+          await api(`/api/blog/comments/${b.dataset.crmDel}`, { method: 'DELETE' });
+          invalidateApiCache('/api/admin/blog-comments');
+          invalidateApiCache('/api/admin/community-stats');
+          toast('Comentario eliminado');
+          renderHomeView(container, topbarRight);
+        });
+      };
+    });
+  }
+
+  renderCrmComments();
+  document.getElementById('crm-search')?.addEventListener('input', renderCrmComments);
+  document.getElementById('crm-filter')?.addEventListener('change', renderCrmComments);
+
+  document.getElementById('home-copy-emails')?.addEventListener('click', async () => {
+    const emails = communityUsers
+      .filter((u) => !u.is_admin && !u.is_banned && u.email)
+      .map((u) => u.email)
+      .join(', ');
+    if (!emails) {
+      toast('No hay correos de invitados activos para copiar', 'err');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(emails);
+      toast('Correos copiados al portapapeles');
+    } catch {
+      toast('No se pudo copiar automáticamente', 'err');
+    }
+  });
+
+  container.querySelectorAll('[data-home-ban]').forEach((btn) => {
+    btn.onclick = () => {
+      const willBan = btn.dataset.nextBan === '1';
+      if (willBan && !confirm('¿Suspender permanentemente esta cuenta y bloquear su IP?')) return;
+      withLoading(btn, async () => {
+        await api(`/api/admin/blog-users/${encodeURIComponent(btn.dataset.homeBan)}/ban`, {
+          method: 'POST',
+          body: { banned: willBan },
+        });
+        invalidateApiCache('/api/admin/community-stats');
+        invalidateApiCache('/api/admin/blog-comments');
+        toast(willBan ? 'Cuenta suspendida e IP bloqueada' : 'Cuenta reactivada');
+        renderHomeView(container, topbarRight);
+      });
+    };
+  });
+
+  document.getElementById('home-go-stats-2')?.addEventListener('click', () => navigateTo('stats'));
 
   document.getElementById('home-push-btn')?.addEventListener('click', () =>
     enablePushNotifications(document.getElementById('home-push-btn'))

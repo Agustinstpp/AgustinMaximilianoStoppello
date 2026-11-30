@@ -696,14 +696,14 @@ export async function handleAdminBlogComments(env) {
   const { results } = await env.DB.prepare(
     `SELECT c.id, c.post_id, c.target_type, c.parent_id, c.kind, c.content, c.created_at,
             CASE WHEN c.target_type = 'project' THEN pr.title ELSE p.title END AS post_title,
-            u.full_name, u.alias_tag, u.email, u.picture, u.is_admin,
+            u.id AS user_id, u.full_name, u.alias_tag, u.email, u.picture, u.is_admin, u.is_banned, u.strikes,
             (SELECT COUNT(*) FROM blog_comment_likes cl WHERE cl.comment_id = c.id) AS likes_count
      FROM blog_comments c
      JOIN blog_users u ON u.id = c.user_id
      LEFT JOIN posts p ON c.target_type = 'post' AND p.id = c.post_id
      LEFT JOIN projects pr ON c.target_type = 'project' AND pr.id = c.post_id
      ORDER BY c.created_at DESC, c.id DESC
-     LIMIT 80`
+     LIMIT 200`
   ).all();
 
   return json({ comments: results || [] });
