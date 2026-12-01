@@ -39,68 +39,93 @@ function urlBase64ToUint8Array(base64String) {
   return out;
 }
 
+function withTimeout(promise, ms, errMsg) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(errMsg)), ms)),
+  ]);
+}
+
 async function enablePushNotifications(btnEl = null) {
   const run = async () => {
-    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-      const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
-      toast(
-        isIos
-          ? 'En iPhone: primero tocá Compartir → Agregar a pantalla de inicio, abrí la app instalada y volvé a activar.'
-          : 'Este navegador no soporta notificaciones Push.',
-        'err'
-      );
-      return;
-    }
-
-    if (typeof Notification !== 'undefined' && Notification.permission === 'denied') {
-      toast('Notificaciones bloqueadas en el navegador. Habilitalas en Configuración del sitio / Android → Notificaciones.', 'err');
-      return;
-    }
-
-    const perm = await Notification.requestPermission();
-    if (perm !== 'granted') {
-      toast('Permiso de notificaciones denegado. Habilitalo en Configuración del navegador.', 'err');
-      return;
-    }
-
-    const reg = await navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' });
-    reg.update().catch(() => {});
-    const readyReg = await navigator.serviceWorker.ready;
-
-    const { publicKey, configured } = await api('/api/admin/push/vapid-key', { cache: false });
-    if (!configured || !publicKey) {
-      toast('Claves Push no configuradas en el servidor.', 'err');
-      return;
-    }
-
-    // Renew any stale Android/iOS subscription so the current VAPID key & endpoint are guaranteed fresh
-    let sub = await readyReg.pushManager.getSubscription();
-    if (sub) {
-      try {
-        await sub.unsubscribe();
-      } catch {
-        // ignore and proceed to re-subscribe
-      }
-    }
-    sub = await readyReg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(publicKey),
-    });
-
-    await api('/api/admin/push/subscribe', {
-      method: 'POST',
-      body: sub.toJSON(),
-    });
-
-    const testRes = await api('/api/admin/push/test', { method: 'POST' }).catch(() => null);
-    if (testRes?.results?.length) {
-      const failed = testRes.results.filter((r) => !r.ok);
-      if (failed.length) {
-        toast(`Suscripto · ${testRes.sent} OK, error en ${failed.map((f) => `${f.device} (${f.status})`).join(', ')}`, 'err');
+    try {
+      if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+        const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+        toast(
+          isIos
+            ? 'En iPhone: primero tocá Compartir → Agregar a pantalla de inicio, abrí la app instalada y volvé a activar.'
+            : 'Este navegador no soporta notificaciones Push.',
+          'err'
+        );
         return;
       }
+
+      if (typeof Notification !== 'undefined' && Notification.permission === 'denied') {
+        toast('Notificaciones bloqueadas en el navegador. Habilitalas en Ajustes del sitio / Android → Notificaciones.', 'err');
+        return;
+      }
+
+      const perm = await withTimeout(
+        Notification.requestPermission(),
+        15000,
+        'No se respondió el permiso de notificaciones. Revisá los permisos del sitio en el navegador.'
+      );
+      if (perm !== 'granted') {
+        toast('Permiso de notificaciones denegado. Habilitalo en Configuración del navegador.', 'err');
+        return;
+      }
+
+      const reg = await withTimeout(
+        navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }),
+        10000,
+        'No se pudo registrar el Service Worker.'
+      );
+      reg.update().catch(() => {});
+      const readyReg = reg.active
+        ? reg
+        : await withTimeout(
+            navigator.serviceWorker.ready,
+            8000,
+            'El Service Worker tardó demasiado. Cerrá y volvé a abrir la app.'
+          );
+
+      const { publicKey, configured } = await api('/api/admin/push/vapid-key', { cache: false, timeoutMs: 10000 });
+      if (!configured || !publicKey) {
+        toast('Claves Push no configuradas en el servidor.', 'err');
+        return;
+      }
+
+      // Reuse existing subscription if valid; only re-subscribe if missing or if push fails
+      let sub = await withTimeout(readyReg.pushManager.getSubscription(), 8000, 'No se pudo consultar la suscripción Push.');
+      if (!sub) {
+        sub = await withTimeout(
+          readyReg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(publicKey),
+          }),
+          15000,
+          'El navegador (Samsung Internet / FCM) no respondió al activar Push. Revisá Batería "Sin restricciones" o probá en Chrome.'
+        );
+      }
+
+      await api('/api/admin/push/subscribe', {
+        method: 'POST',
+        timeoutMs: 12000,
+        body: sub.toJSON(),
+      });
+
+      const testRes = await api('/api/admin/push/test', { method: 'POST', timeoutMs: 12000 }).catch(() => null);
+      if (testRes?.results?.length) {
+        const failed = testRes.results.filter((r) => !r.ok);
+        if (failed.length) {
+          toast(`Suscripto · ${testRes.sent} OK, error en ${failed.map((f) => `${f.device} (${f.status})`).join(', ')}`, 'err');
+          return;
+        }
+      }
+      toast('Notificaciones 24/7 activadas en este dispositivo');
+    } catch (err) {
+      toast(err?.message || 'No se pudieron activar las notificaciones Push.', 'err');
     }
-    toast('Notificaciones 24/7 activadas en este dispositivo');
   };
 
   if (btnEl) return withLoading(btnEl, run, 'Activando…');

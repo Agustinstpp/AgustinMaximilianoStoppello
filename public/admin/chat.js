@@ -455,8 +455,10 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     messages.push({
       id: `tmp-${Date.now()}`,
       role: 'user',
-      content: text || `Archivo adjunto: ${attToSend?.name}`,
+      content: text || (attToSend?.type === 'image' ? 'Analizá esta imagen.' : `Archivo adjunto: ${attToSend?.name}`),
       attachment_name: attToSend?.name || null,
+      attachment_type: attToSend?.type || null,
+      attachment_url: attToSend?.type === 'image' ? attToSend.data : null,
       created_at: new Date().toISOString(),
     });
     render();
@@ -578,36 +580,78 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     recognition.start();
   }
 
+  function fmtFileSize(bytes) {
+    const b = Number(bytes) || 0;
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    if (b >= 1024) return `${Math.round(b / 1024)} KB`;
+    return b ? `${b} B` : '';
+  }
+
+  function loadFileIntoAttachment(file, sourceLabel = '') {
+    if (!file) return;
+    if (file.size > 6 * 1024 * 1024) {
+      toast('El archivo supera el límite de 6 MB', 'err');
+      return;
+    }
+    const isImg = Boolean(file.type && file.type.startsWith('image/'));
+    const isBinary =
+      isImg ||
+      file.type === 'application/pdf' ||
+      /\.(pdf|png|jpe?g|webp|gif|bmp|avif|zip|docx?|xlsx?)$/i.test(file.name || '');
+
+    let safeName = file.name || '';
+    if (!safeName || safeName === 'image.png') {
+      const ext = isImg ? (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg') : 'bin';
+      const stamp = new Date().toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).replace(/:/g, '');
+      safeName = isImg ? `imagen-${stamp}.${ext}` : `archivo-${stamp}.${ext}`;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      pendingAttachment = {
+        name: safeName,
+        type: isImg ? 'image' : file.type || 'text/plain',
+        size: file.size || 0,
+        data: reader.result,
+      };
+      renderAttachmentBar();
+      if (sourceLabel) {
+        toast(`${sourceLabel}: ${safeName}`);
+      }
+    };
+    if (isBinary) reader.readAsDataURL(file);
+    else reader.readAsText(file);
+  }
+
   function pickAttachment() {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = 'image/*,.pdf,.txt,.md,.js,.ts,.json,.html,.css,.py,.sql';
+    input.accept = '*/*';
     input.onchange = () => {
       const file = input.files?.[0];
-      if (!file) return;
-      if (file.size > 4 * 1024 * 1024) {
-        toast('El archivo supera el límite de 4 MB', 'err');
-        return;
-      }
-      const reader = new FileReader();
-      const isImg = file.type.startsWith('image/');
-      reader.onload = () => {
-        pendingAttachment = {
-          name: file.name,
-          type: isImg ? 'image' : file.type || 'text/plain',
-          data: reader.result,
-        };
-        if (isImg && !selectedModel.startsWith('gemini:')) {
-          selectedModel = '@cf/meta/llama-3.2-11b-vision-instruct';
-          const sel = document.getElementById('yvy-model-select');
-          if (sel) sel.value = selectedModel;
-        }
-        renderAttachmentBar();
-      };
-      if (isImg || file.type === 'application/pdf') reader.readAsDataURL(file);
-      else reader.readAsText(file);
+      if (file) loadFileIntoAttachment(file);
     };
     input.click();
+  }
+
+  function openImageLightbox(src, title) {
+    document.getElementById('yvy-img-lightbox')?.remove();
+    const box = document.createElement('div');
+    box.id = 'yvy-img-lightbox';
+    box.className = 'os-modal-backdrop';
+    box.innerHTML = `
+      <div class="yvy-lightbox-card">
+        <div class="yvy-lightbox-head">
+          <span>${esc(title || 'Imagen')}</span>
+          <button type="button" class="os-icon-action" id="yvy-lb-close">×</button>
+        </div>
+        <img src="${esc(src)}" alt="${esc(title || 'Imagen')}" class="yvy-lightbox-img">
+      </div>
+    `;
+    document.body.appendChild(box);
+    const close = () => box.remove();
+    box.onclick = (e) => { if (e.target === box) close(); };
+    document.getElementById('yvy-lb-close').onclick = close;
   }
 
   function renderAttachmentBar() {
@@ -619,14 +663,28 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
       return;
     }
     el.style.display = 'flex';
+    const isImg = pendingAttachment.type === 'image' && typeof pendingAttachment.data === 'string' && pendingAttachment.data.startsWith('data:image/');
+    const sizeTxt = fmtFileSize(pendingAttachment.size);
     el.innerHTML = `
-      <span class="os-pill os-pill--accent">${icon('paperclip', 12)} ${esc(pendingAttachment.name)}</span>
-      <button type="button" class="os-icon-action" id="yvy-att-remove" style="width:22px;height:22px;">×</button>
+      <div class="yvy-att-mini-card">
+        ${
+          isImg
+            ? `<img src="${esc(pendingAttachment.data)}" alt="${esc(pendingAttachment.name)}" class="yvy-att-thumb" id="yvy-att-zoom">`
+            : `<div class="yvy-att-file-icon">${icon('fileText', 18)}</div>`
+        }
+        <div class="yvy-att-meta">
+          <strong>${esc(pendingAttachment.name)}</strong>
+          <span>${isImg ? 'Imagen' : 'Archivo'}${sizeTxt ? ` · ${esc(sizeTxt)}` : ''}</span>
+        </div>
+        <button type="button" class="os-icon-action" id="yvy-att-remove" title="Quitar adjunto" style="width:24px;height:24px;">×</button>
+      </div>
     `;
     document.getElementById('yvy-att-remove').onclick = () => {
       pendingAttachment = null;
       renderAttachmentBar();
     };
+    const zoomEl = document.getElementById('yvy-att-zoom');
+    if (zoomEl) zoomEl.onclick = () => openImageLightbox(pendingAttachment.data, pendingAttachment.name);
   }
 
   function render() {
@@ -636,10 +694,20 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
 
     const renderedMsgs = messages.map((m, idx) => {
       if (m.role === 'user') {
+        const hasImgCard = Boolean(m.attachment_url && (m.attachment_type === 'image' || /^(\/media\/|data:image\/)/.test(String(m.attachment_url))));
         return `
           <div class="yvy-msg yvy-msg--user">
             <div class="yvy-bubble-user">
-              ${m.attachment_name ? `<div style="margin-bottom:6px;"><span class="os-pill os-pill--accent" style="font-size:10.5px;">${icon('paperclip', 11)} ${esc(m.attachment_name)}</span></div>` : ''}
+              ${
+                hasImgCard
+                  ? `<button type="button" class="yvy-msg-img-card" data-yvy-zoom-src="${esc(m.attachment_url)}" data-yvy-zoom-title="${esc(m.attachment_name || 'Imagen')}" title="Ver imagen completa">
+                       <img src="${esc(m.attachment_url)}" alt="${esc(m.attachment_name || 'Imagen')}" loading="lazy">
+                       <span class="yvy-msg-img-cap">${icon('image', 11)} ${esc(m.attachment_name || 'Imagen')}</span>
+                     </button>`
+                  : m.attachment_name
+                    ? `<div class="yvy-msg-file-card">${icon('paperclip', 12)} <span>${esc(m.attachment_name)}</span></div>`
+                    : ''
+              }
               <div style="white-space:pre-wrap;">${esc(m.content)}</div>
             </div>
           </div>`;
@@ -876,7 +944,45 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
           handleSend();
         }
       };
+      inp.onpaste = (e) => {
+        const dt = e.clipboardData;
+        if (!dt) return;
+        const files = [];
+        if (dt.files && dt.files.length) {
+          for (const f of dt.files) files.push(f);
+        } else if (dt.items && dt.items.length) {
+          for (const item of dt.items) {
+            if (item.kind === 'file') {
+              const f = item.getAsFile();
+              if (f) files.push(f);
+            }
+          }
+        }
+        if (files.length) {
+          e.preventDefault();
+          loadFileIntoAttachment(files[0], files[0].type?.startsWith('image/') ? 'Imagen pegada' : 'Archivo pegado');
+        }
+      };
     }
+
+    const composerEl = container.querySelector('.yvy-composer');
+    if (composerEl) {
+      composerEl.ondragover = (e) => {
+        e.preventDefault();
+        composerEl.classList.add('is-dragover');
+      };
+      composerEl.ondragleave = () => composerEl.classList.remove('is-dragover');
+      composerEl.ondrop = (e) => {
+        e.preventDefault();
+        composerEl.classList.remove('is-dragover');
+        const file = e.dataTransfer?.files?.[0];
+        if (file) loadFileIntoAttachment(file, file.type?.startsWith('image/') ? 'Imagen adjuntada' : 'Archivo adjuntado');
+      };
+    }
+
+    container.querySelectorAll('[data-yvy-zoom-src]').forEach((btn) => {
+      btn.onclick = () => openImageLightbox(btn.dataset.yvyZoomSrc, btn.dataset.yvyZoomTitle);
+    });
 
     document.getElementById('yvy-btn-send').onclick = () => handleSend();
     document.getElementById('yvy-btn-attach').onclick = pickAttachment;
@@ -907,11 +1013,6 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
       if (chatMode === next) return;
       chatMode = next;
       topbarRight.querySelectorAll('[data-yvy-mode]').forEach((b) => b.classList.toggle('active', b.dataset.yvyMode === chatMode));
-      if (chatMode === 'code' && selectedModel === '@cf/meta/llama-3.1-8b-instruct-fast') {
-        selectedModel = '@cf/qwen/qwen2.5-coder-32b-instruct';
-        const sel = document.getElementById('yvy-model-select');
-        if (sel) sel.value = selectedModel;
-      }
       render();
     };
   });

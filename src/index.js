@@ -113,7 +113,7 @@ import {
   publishCodeToGithub,
 } from './yvy-code.js';
 
-const APP_VERSION = '3.4.0';
+const APP_VERSION = '3.4.1';
 
 const SECURITY_HEADERS = {
   'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',

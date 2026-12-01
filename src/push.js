@@ -79,15 +79,17 @@ function parseDeviceLabel(ua) {
             : /Linux/i.test(s)
               ? 'Linux'
               : 'Dispositivo';
-  const browser = /Edg\//i.test(s)
-    ? 'Edge'
-    : /Chrome\//i.test(s) && !/Edg\//i.test(s)
-      ? 'Chrome'
-      : /Firefox\//i.test(s)
-        ? 'Firefox'
-        : /Safari\//i.test(s)
-          ? 'Safari'
-          : 'Navegador';
+  const browser = /SamsungBrowser\//i.test(s)
+    ? 'Samsung Internet'
+    : /Edg\//i.test(s)
+      ? 'Edge'
+      : /Chrome\//i.test(s) && !/Edg\//i.test(s)
+        ? 'Chrome'
+        : /Firefox\//i.test(s)
+          ? 'Firefox'
+          : /Safari\//i.test(s)
+            ? 'Safari'
+            : 'Navegador';
   return `${os} · ${browser}`;
 }
 

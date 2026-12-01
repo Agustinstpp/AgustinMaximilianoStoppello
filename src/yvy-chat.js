@@ -276,7 +276,9 @@ export async function createYvyChat(request, env) {
 export async function getYvyChat(chatId, env) {
   const [chatRes, msgsRes] = await env.DB.batch([
     env.DB.prepare('SELECT * FROM yvy_chats WHERE id = ?').bind(chatId),
-    env.DB.prepare('SELECT id, role, content, attachment_name, created_at FROM yvy_messages WHERE chat_id = ? ORDER BY id ASC').bind(chatId),
+    env.DB.prepare(
+      'SELECT id, role, content, attachment_name, attachment_url, attachment_type, created_at FROM yvy_messages WHERE chat_id = ? ORDER BY id ASC'
+    ).bind(chatId),
   ]);
   const chat = chatRes.results?.[0];
   if (!chat) return json({ error: 'Chat no encontrado' }, 404);
@@ -524,6 +526,23 @@ export async function runYvyCompletion(env, { model, systemPrompt, messages, att
       rawReply = '⚠️ Hubo un error de conexión al consultar Google Gemini. Intentá nuevamente o seleccioná un motor Yvy.';
     }
   } else {
+    const isImageAtt = Boolean(attachment && attachment.type === 'image' && typeof attachment.data === 'string' && attachment.data.startsWith('data:image/'));
+    const isTextAtt = Boolean(attachment && !isImageAtt && typeof attachment.data === 'string' && !attachment.data.startsWith('data:'));
+
+    // For text/code attachments on Yvy, append file text into last user message
+    const effectiveMessages = isTextAtt
+      ? messages.map((m, idx) =>
+          idx === messages.length - 1
+            ? {
+                ...m,
+                content: `${m.content}\n\n[Archivo adjunto: ${attachment.name || 'archivo'}]\n${attachment.data.slice(0, 24000)}`,
+              }
+            : m
+        )
+      : messages;
+
+    const effectiveModel = isImageAtt ? '@cf/meta/llama-3.2-11b-vision-instruct' : model;
+
     if (env?.YVY) {
       try {
         const yvyRes = await env.YVY.fetch('https://yvyspace.internal/api/chat', {
@@ -531,8 +550,8 @@ export async function runYvyCompletion(env, { model, systemPrompt, messages, att
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             systemPrompt,
-            messages,
-            model,
+            messages: effectiveMessages,
+            model: effectiveModel,
             max_tokens: maxTokens,
             ...(attachment ? { attachment } : {}),
           }),
@@ -554,12 +573,31 @@ export async function runYvyCompletion(env, { model, systemPrompt, messages, att
 
     if (!rawReply && env?.AI) {
       try {
-        const fallbackModel = ALLOWED_MODELS.includes(model) && !model.startsWith('gemini:') ? model : '@cf/meta/llama-3.1-8b-instruct-fast';
-        const aiRes = await env.AI.run(fallbackModel, {
-          messages: [{ role: 'system', content: systemPrompt }, ...messages],
-          max_tokens: Math.min(maxTokens, 4096),
-        });
-        rawReply = String(aiRes?.response || '').trim();
+        if (isImageAtt) {
+          const lastUserText = effectiveMessages[effectiveMessages.length - 1]?.content || 'Analizá esta imagen en detalle.';
+          const aiRes = await env.AI.run('@cf/meta/llama-3.2-11b-vision-instruct', {
+            messages: [
+              { role: 'system', content: systemPrompt },
+              ...effectiveMessages.slice(0, -1),
+              {
+                role: 'user',
+                content: [
+                  { type: 'text', text: lastUserText },
+                  { type: 'image_url', image_url: { url: attachment.data } },
+                ],
+              },
+            ],
+            max_tokens: Math.min(maxTokens, 2048),
+          });
+          rawReply = String(aiRes?.response || '').trim();
+        } else {
+          const fallbackModel = ALLOWED_MODELS.includes(model) && !model.startsWith('gemini:') ? model : '@cf/meta/llama-3.1-8b-instruct-fast';
+          const aiRes = await env.AI.run(fallbackModel, {
+            messages: [{ role: 'system', content: systemPrompt }, ...effectiveMessages],
+            max_tokens: Math.min(maxTokens, 4096),
+          });
+          rawReply = String(aiRes?.response || '').trim();
+        }
       } catch (err) {
         console.error('Direct Workers AI fallback error:', err);
       }
@@ -643,6 +681,27 @@ function extractGeneratedFiles(rawReply, mode) {
   return { files, cleanedReply: cleaned.trim() };
 }
 
+async function saveChatAttachmentToR2(attachment, env) {
+  if (!attachment || !env?.MEDIA || typeof attachment.data !== 'string') return null;
+  const m = attachment.data.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+  if (!m) return null;
+  try {
+    const mime = m[1].toLowerCase();
+    const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : mime.includes('gif') ? 'gif' : 'jpg';
+    const bin = atob(m[2]);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const key = `yvy-uploads/${crypto.randomUUID()}.${ext}`;
+    await env.MEDIA.put(key, bytes, {
+      httpMetadata: { contentType: mime },
+    });
+    return `/media/${key}`;
+  } catch (err) {
+    console.error('saveChatAttachmentToR2 error:', err);
+    return null;
+  }
+}
+
 export async function sendYvyChatMessage(chatId, request, env) {
   const body = await readJson(request);
   const content = String(body.content || '').trim().slice(0, 12000);
@@ -663,13 +722,16 @@ export async function sendYvyChatMessage(chatId, request, env) {
   if (!chat) return json({ error: 'Chat no encontrado' }, 404);
 
   const model = ALLOWED_MODELS.includes(body.model) ? body.model : chat.model || ALLOWED_MODELS[0];
-  const userText = content || `Analizá el archivo adjunto: ${attachment?.name || 'archivo'}`;
+  const userText = content || (attachment?.type === 'image' ? 'Analizá esta imagen.' : `Analizá el archivo adjunto: ${attachment?.name || 'archivo'}`);
+  const attachmentUrl = await saveChatAttachmentToR2(attachment, env);
+  const attachmentType = attachment ? String(attachment.type || 'file').slice(0, 60) : null;
 
-  // Save user message
+  // Save user message (with persistent R2 image URL if image)
   const userMsg = await env.DB.prepare(
-    `INSERT INTO yvy_messages (chat_id, role, content, attachment_name) VALUES (?, 'user', ?, ?) RETURNING *`
+    `INSERT INTO yvy_messages (chat_id, role, content, attachment_name, attachment_url, attachment_type)
+     VALUES (?, 'user', ?, ?, ?, ?) RETURNING *`
   )
-    .bind(chatId, userText, attachment?.name || null)
+    .bind(chatId, userText, attachment?.name || null, attachmentUrl, attachmentType)
     .first();
 
   // Auto-generate contextual AI chat title on first message

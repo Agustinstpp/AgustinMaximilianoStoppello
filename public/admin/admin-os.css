@@ -4019,6 +4019,153 @@ a { color: var(--os-accent); text-decoration: none; }
   font-size: 12px;
 }
 
+/* ── Chat IA · Mini Image & File Cards + Paste / Lightbox ── */
+.yvy-composer.is-dragover {
+  border-color: var(--os-accent);
+  box-shadow: 0 0 0 2px rgba(200, 243, 29, 0.25), 0 14px 36px rgba(0, 0, 0, 0.45);
+}
+
+.yvy-att-mini-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 6px 6px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  max-width: 100%;
+}
+
+.yvy-att-thumb {
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  cursor: zoom-in;
+  flex-shrink: 0;
+}
+
+.yvy-att-file-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--os-accent);
+  background: rgba(200, 243, 29, 0.12);
+  border: 1px solid rgba(200, 243, 29, 0.28);
+  flex-shrink: 0;
+}
+
+.yvy-att-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.yvy-att-meta strong {
+  font-size: 12px;
+  color: var(--os-text);
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.yvy-att-meta span {
+  font-size: 10.5px;
+  color: var(--os-text-3);
+}
+
+.yvy-msg-img-card {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  width: 170px;
+  max-width: 100%;
+  padding: 4px;
+  margin-bottom: 8px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(0, 0, 0, 0.3);
+  color: var(--os-text-2);
+  cursor: zoom-in;
+  text-align: left;
+  transition: transform 0.15s ease, border-color 0.15s ease;
+}
+
+.yvy-msg-img-card:hover {
+  transform: translateY(-1px);
+  border-color: rgba(200, 243, 29, 0.45);
+}
+
+.yvy-msg-img-card img {
+  width: 100%;
+  height: 112px;
+  object-fit: cover;
+  border-radius: 8px;
+  display: block;
+}
+
+.yvy-msg-img-cap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 5px;
+  padding: 0 3px;
+  font-size: 10.5px;
+  color: var(--os-text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.yvy-msg-file-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  margin-bottom: 7px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 11.5px;
+  color: var(--os-text);
+  max-width: 100%;
+}
+
+.yvy-lightbox-card {
+  background: rgba(16, 17, 22, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 16px;
+  padding: 12px;
+  max-width: min(92vw, 900px);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.72);
+}
+
+.yvy-lightbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.yvy-lightbox-img {
+  max-width: 100%;
+  max-height: 76vh;
+  object-fit: contain;
+  border-radius: 10px;
+}
+
 .cs-plugins-grid {
   display: flex;
   flex-direction: column;
