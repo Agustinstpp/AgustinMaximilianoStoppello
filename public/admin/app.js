@@ -257,7 +257,6 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
   const showInstall = !isAppInstalled();
   if (!silent) {
     topbarRight.innerHTML = `
-      <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-push-btn">${icon('sparkles', 14)} Notificaciones</button>
       ${showInstall ? `<button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-install-btn">${icon('upload', 14)} Instalar App</button>` : ''}
       <button type="button" class="os-btn os-btn-sm os-btn-pill" id="home-new-note">${icon('plus', 14)} Nueva nota</button>
       <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="home-open-mail">${icon('mail', 14)} Correo</button>
@@ -779,7 +778,6 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
 
   document.getElementById('home-go-stats-2')?.addEventListener('click', () => navigateTo('stats'));
 
-  document.getElementById('home-push-btn')?.addEventListener('click', openNotificationCenterModal);
   document.getElementById('home-install-btn')?.addEventListener('click', triggerPwaInstall);
   document.getElementById('home-new-note').onclick = () => createNewPage();
   document.getElementById('home-add-page').onclick = () => createNewPage();
@@ -1760,10 +1758,6 @@ function openMoreSheet() {
         ${icon('barChart', 19)}
         <span>Estadísticas</span>
       </button>
-      <button type="button" class="os-sheet-tile" id="more-push">
-        ${icon('sparkles', 19)}
-        <span>Notificaciones</span>
-      </button>
       ${
         !isAppInstalled()
           ? `<button type="button" class="os-sheet-tile" id="more-install">
@@ -1813,10 +1807,6 @@ function openMoreSheet() {
     backdrop.classList.remove('open');
     openCommandPalette();
   };
-  document.getElementById('more-push')?.addEventListener('click', () => {
-    backdrop.classList.remove('open');
-    enablePushNotifications();
-  });
   document.getElementById('more-install')?.addEventListener('click', () => {
     backdrop.classList.remove('open');
     triggerPwaInstall();
