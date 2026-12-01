@@ -26,12 +26,11 @@ self.addEventListener('push', (event) => {
   }
 
   event.waitUntil(
-    self.registration.showNotification(payload.title, {
-      body: payload.body,
+    self.registration.showNotification(payload.title || 'agustinst.code', {
+      body: payload.body || 'Tenés una nueva notificación.',
       icon: '/imag/IMG_0259.PNG',
       badge: '/imag/IMG_0259.PNG',
-      tag: payload.tag || 'admin-os',
-      renotify: true,
+      tag: payload.tag || `agustinst-${Date.now()}`,
       data: { url: payload.url || '/admin.html' },
     })
   );

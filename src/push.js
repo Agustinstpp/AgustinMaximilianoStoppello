@@ -213,16 +213,18 @@ async function encryptPushPayload(payloadStr, userP256dhB64u, userAuthB64u) {
 }
 
 export async function sendPushToAllAdminDevices(env, { title, body, url = '/admin.html', tag = 'admin-os' }) {
-  if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_JWK) return { sent: 0 };
+  if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_JWK) return { sent: 0, results: [] };
 
   const { results: subs } = await env.DB.prepare('SELECT * FROM push_subscriptions').all();
-  if (!subs || !subs.length) return { sent: 0 };
+  if (!subs || !subs.length) return { sent: 0, results: [] };
 
   const payloadJson = JSON.stringify({ title, body, url, tag });
   let sent = 0;
+  const results = [];
 
   await Promise.all(
     subs.map(async (sub) => {
+      const deviceLabel = parseDeviceLabel(sub.user_agent);
       try {
         const endpointUrl = new URL(sub.endpoint);
         const audience = `${endpointUrl.protocol}//${endpointUrl.host}`;
@@ -236,24 +238,44 @@ export async function sendPushToAllAdminDevices(env, { title, body, url = '/admi
             Urgency: 'high',
             'Content-Encoding': 'aes128gcm',
             'Content-Type': 'application/octet-stream',
+            'Content-Length': String(encrypted.byteLength),
             Authorization: `vapid t=${jwt}, k=${env.VAPID_PUBLIC_KEY}`,
           },
           body: encrypted,
         });
+
+        const errText = res.ok ? '' : (await res.text().catch(() => '')).slice(0, 180);
 
         if (res.status === 404 || res.status === 410) {
           // Expired/unsubscribed device — clean up
           await env.DB.prepare('DELETE FROM push_subscriptions WHERE id = ?').bind(sub.id).run();
         } else if (res.ok) {
           sent++;
+        } else {
+          console.error(`Push failed (${res.status}) for ${deviceLabel} (${endpointUrl.host}):`, errText);
         }
+
+        results.push({
+          device: deviceLabel,
+          host: endpointUrl.host,
+          status: res.status,
+          ok: res.ok,
+          error: errText || null,
+        });
       } catch (err) {
         console.error('Push send error:', err);
+        results.push({
+          device: deviceLabel,
+          host: 'unknown',
+          status: 0,
+          ok: false,
+          error: err.message,
+        });
       }
     })
   );
 
-  return { sent };
+  return { sent, results };
 }
 
 // ─── API Handlers ─────────────────────────────────────────────────────────────
@@ -305,7 +327,7 @@ export async function handlePushTest(env) {
     url: '/admin.html',
     tag: 'test-push',
   });
-  return json({ ok: true, sent: res.sent });
+  return json({ ok: true, sent: res.sent, results: res.results || [] });
 }
 
 // ─── Scheduled Cron Checks (GitHub Org/Repo Issues + Gmail Inbox 24/7) ────────
@@ -587,10 +609,10 @@ export async function handleUpdateNotifPrefs(request, env) {
 }
 
 export async function handleDeletePushDevice(id, env) {
-  const numId = parseInt(id, 10);
-  if (!numId) return json({ error: 'ID inválido' }, 400);
-  await env.DB.prepare('DELETE FROM push_subscriptions WHERE id = ?').bind(numId).run();
-  return json({ ok: true, id: numId });
+  const cleanId = decodeURIComponent(String(id || '')).trim();
+  if (!cleanId) return json({ error: 'ID inválido' }, 400);
+  await env.DB.prepare('DELETE FROM push_subscriptions WHERE id = ?').bind(cleanId).run();
+  return json({ ok: true, id: cleanId });
 }
 
 export async function handleAdminLiveSummary(env) {

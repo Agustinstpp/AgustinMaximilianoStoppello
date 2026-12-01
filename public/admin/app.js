@@ -1236,7 +1236,16 @@ function openNotificationCenterModal() {
         document.getElementById('nc-test-push'),
         async () => {
           const r = await api('/api/admin/push/test', { method: 'POST' });
-          toast(r.sent ? `Notificación de prueba enviada (${r.sent})` : 'No hay dispositivos suscriptos aún');
+          const summary = (r.results || [])
+            .map((x) => `${x.device}: ${x.ok ? 'OK' : `Error ${x.status}${x.error ? ` (${x.error})` : ''}`}`)
+            .join(' · ');
+          toast(
+            r.sent
+              ? `Prueba enviada (${r.sent}/${(r.results || []).length})${summary ? ` — ${summary}` : ''}`
+              : summary || 'No hay dispositivos suscriptos aún',
+            r.sent ? 'ok' : 'err'
+          );
+          await loadCenter();
         },
         'Enviando…'
       )
@@ -1245,9 +1254,9 @@ function openNotificationCenterModal() {
     root.querySelectorAll('[data-nc-del-dev]').forEach((b) => {
       b.onclick = async () => {
         if (!confirm('¿Desconectar este dispositivo de las notificaciones push?')) return;
-        const id = Number(b.dataset.ncDelDev);
-        await api(`/api/admin/push/devices/${id}`, { method: 'DELETE' });
-        state.devices = state.devices.filter((d) => d.id !== id);
+        const id = b.dataset.ncDelDev;
+        await api(`/api/admin/push/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        state.devices = state.devices.filter((d) => String(d.id) !== String(id));
         renderCenter();
         toast('Dispositivo desconectado');
       };
