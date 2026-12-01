@@ -180,6 +180,15 @@ export function createCodeStudioState() {
       loadingTree: false,
       lastPr: null,
     },
+    sandbox: {
+      quota: null,
+      loaded: false,
+      running: false,
+      cwd: '/workspace',
+      syncBeforeExec: true,
+      history: [],
+      histIdx: -1,
+    },
   };
 }
 
@@ -398,13 +407,49 @@ export function renderCodeStudioHtml(studio) {
       </div>
     `;
   } else if (studio.tab === 'console') {
+    const q = studio.sandbox.quota;
+    const pctAvail = q ? q.pctAvailable : 100;
+    const usedMin = q ? q.usedMinutes : 0;
+    const capMin = q ? q.capMinutes : 4200;
+    const tone = pctAvail <= 10 ? 'danger' : pctAvail <= 30 ? 'warn' : 'ok';
+    const isWarm = Boolean(q?.isWarm);
+    const isBlocked = Boolean(q?.blocked);
+
     bodyHtml = `
       <div class="cs-console-wrap">
-        <div class="cs-preview-bar">
-          <span style="font-size:12px;color:var(--os-text-2);display:inline-flex;align-items:center;gap:6px;">${icon('terminal', 13)} Consola de Preview &amp; Actividad (${studio.consoleLogs.length})</span>
-          <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="cs-clear-console">Limpiar</button>
+        <div class="cs-sandbox-bar">
+          <div class="cs-sandbox-bar-top">
+            <span style="font-size:12px;font-weight:600;display:inline-flex;align-items:center;gap:6px;">
+              ${icon('terminal', 13)} Terminal Linux (Sandbox)
+              <span class="os-pill ${isWarm ? 'os-pill--accent' : ''}" style="font-size:10px;">${isWarm ? 'Activo · auto-sleep 2m' : 'En reposo · $0'}</span>
+            </span>
+            <div style="display:flex;align-items:center;gap:4px;">
+              <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="cs-sb-sync" title="Copiar archivos del Studio a /workspace" ${studio.sandbox.running || isBlocked ? 'disabled' : ''}>${icon('upload', 12)} Sync</button>
+              <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="cs-sb-stop" title="Apagar contenedor ahora para ahorrar cuota" ${studio.sandbox.running ? 'disabled' : ''}>Apagar</button>
+              <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="cs-clear-console">Limpiar</button>
+            </div>
+          </div>
+          <div class="cs-sandbox-quota">
+            <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--os-text-2);margin-bottom:4px;">
+              <span>Cuota mensual segura (<strong>$0 extra</strong> · tope 70h de 100h Workers Paid)</span>
+              <span style="font-family:var(--font-mono);">${usedMin} / ${capMin} min (${pctAvail}% disp.)</span>
+            </div>
+            <div class="yvy-usage-track">
+              <div class="yvy-usage-fill is-${tone}" style="width:${Math.max(2, Math.min(100, pctAvail))}%;"></div>
+            </div>
+          </div>
+          <div class="cs-sandbox-chips">
+            <button type="button" class="cs-cmd-chip" data-sb-quick="node -v && npm -v && python3 --version">node / python</button>
+            <button type="button" class="cs-cmd-chip" data-sb-quick="ls -la /workspace">ls /workspace</button>
+            <button type="button" class="cs-cmd-chip" data-sb-quick="node /workspace/app.js">node app.js</button>
+            <label style="margin-left:auto;display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--os-text-3);cursor:pointer;">
+              <input type="checkbox" id="cs-sb-autosync" ${studio.sandbox.syncBeforeExec ? 'checked' : ''} style="accent-color:var(--os-accent);">
+              Sync archivos
+            </label>
+          </div>
         </div>
-        <div class="cs-console-body">
+
+        <div class="cs-console-body" id="cs-console-body">
           ${
             studio.consoleLogs.length
               ? studio.consoleLogs
@@ -417,8 +462,16 @@ export function renderCodeStudioHtml(studio) {
                   </div>`
                   )
                   .join('')
-              : `<div style="padding:18px;font-size:12px;color:var(--os-text-3);">Los logs de <code>console.log</code>, errores del Preview y operaciones de archivos/GitHub aparecerán acá en tiempo real.</div>`
+              : `<div style="padding:16px;font-size:12px;color:var(--os-text-3);">Escribí un comando Linux abajo (ej: <code>node -v</code>, <code>python3 -c "print(2+2)"</code>, <code>ls -la</code>). El contenedor <strong>lite</strong> se apaga solo a los 2 minutos y está protegido por un tope mensual de 70h para no superar tus $5 USD.</div>`
           }
+        </div>
+
+        <div class="cs-term-input-bar">
+          <span class="cs-term-prompt">agustin@sandbox:${esc(studio.sandbox.cwd)}$</span>
+          <input type="text" id="cs-term-input" class="cs-term-input" placeholder="${isBlocked ? 'Tope mensual de seguridad alcanzado ($0 extra)' : 'Escribí un comando bash y presioná Enter…'}" ${studio.sandbox.running || isBlocked ? 'disabled' : ''} autocomplete="off" spellcheck="false">
+          <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="cs-term-run" ${studio.sandbox.running || isBlocked ? 'disabled' : ''}>
+            ${studio.sandbox.running ? 'Corriendo…' : `${icon('play', 12)} Ejecutar`}
+          </button>
         </div>
       </div>
     `;
@@ -481,7 +534,7 @@ export function renderCodeStudioHtml(studio) {
           <button type="button" class="cs-tab ${studio.tab === 'preview' ? 'active' : ''}" data-cs-tab="preview">${icon('eye', 13)} Preview</button>
           <button type="button" class="cs-tab ${studio.tab === 'files' ? 'active' : ''}" data-cs-tab="files">${icon('folder', 13)} Files ${allFiles.length ? `<span class="cs-tab-badge">${allFiles.length}</span>` : ''}</button>
           <button type="button" class="cs-tab ${studio.tab === 'review' ? 'active' : ''}" data-cs-tab="review">${icon('diff', 13)} Review ${modFiles.length ? `<span class="cs-tab-badge is-accent">${modFiles.length}</span>` : ''}</button>
-          <button type="button" class="cs-tab ${studio.tab === 'console' ? 'active' : ''}" data-cs-tab="console">${icon('terminal', 13)} Consola ${studio.consoleLogs.length ? `<span class="cs-tab-badge">${studio.consoleLogs.length}</span>` : ''}</button>
+          <button type="button" class="cs-tab ${studio.tab === 'console' ? 'active' : ''}" data-cs-tab="console">${icon('terminal', 13)} Terminal ${studio.consoleLogs.length ? `<span class="cs-tab-badge">${studio.consoleLogs.length}</span>` : ''}</button>
           <button type="button" class="cs-tab ${studio.tab === 'plugins' ? 'active' : ''}" data-cs-tab="plugins">${icon('puzzle', 13)} Plugins</button>
         </div>
       </div>
@@ -631,6 +684,11 @@ export function wireCodeStudioEvents(container, studio, onRerender) {
         studio.github.reposLoaded = true;
         const r = await api('/api/github/repos').catch(() => ({ repos: [] }));
         studio.github.repos = r.repos || [];
+      }
+      if (studio.tab === 'console' && !studio.sandbox.loaded) {
+        studio.sandbox.loaded = true;
+        const st = await api('/api/sandbox/status', { cache: false }).catch(() => null);
+        if (st?.quota) studio.sandbox.quota = st.quota;
       }
       onRerender();
     };
@@ -817,6 +875,113 @@ export function wireCodeStudioEvents(container, studio, onRerender) {
     clearLogBtn.onclick = () => {
       studio.consoleLogs = [];
       onRerender();
+    };
+  }
+
+  const runSandboxCmd = async (cmdText) => {
+    const cmd = String(cmdText || '').trim();
+    if (!cmd || studio.sandbox.running) return;
+    studio.sandbox.running = true;
+    studio.sandbox.history.unshift(cmd);
+    if (studio.sandbox.history.length > 40) studio.sandbox.history.pop();
+    studio.sandbox.histIdx = -1;
+    addStudioLog(studio, 'cmd', `$ ${cmd}`);
+    onRerender();
+
+    try {
+      const filesPayload = studio.sandbox.syncBeforeExec
+        ? Array.from(studio.files.values()).map((f) => ({ path: f.path, content: f.content }))
+        : [];
+      const res = await api('/api/sandbox/exec', {
+        method: 'POST',
+        timeoutMs: 60000,
+        body: { command: cmd, cwd: studio.sandbox.cwd, files: filesPayload },
+      });
+      if (res.quota) studio.sandbox.quota = res.quota;
+      if (res.stdout) addStudioLog(studio, 'log', res.stdout.trimEnd());
+      if (res.stderr) addStudioLog(studio, 'error', res.stderr.trimEnd());
+      addStudioLog(
+        studio,
+        res.exitCode === 0 ? 'info' : 'warn',
+        `exit ${res.exitCode} (${res.durationMs || 0} ms)`
+      );
+    } catch (err) {
+      addStudioLog(studio, 'error', err.message || 'Error en Sandbox');
+      toast(err.message || 'Error ejecutando comando', 'err');
+    } finally {
+      studio.sandbox.running = false;
+      onRerender();
+      const box = container.querySelector('#cs-console-body');
+      if (box) box.scrollTop = box.scrollHeight;
+      container.querySelector('#cs-term-input')?.focus();
+    }
+  };
+
+  const termInput = container.querySelector('#cs-term-input');
+  const termRunBtn = container.querySelector('#cs-term-run');
+  if (termInput && termRunBtn) {
+    termRunBtn.onclick = () => runSandboxCmd(termInput.value);
+    termInput.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        runSandboxCmd(termInput.value);
+      } else if (e.key === 'ArrowUp' && studio.sandbox.history.length) {
+        e.preventDefault();
+        studio.sandbox.histIdx = Math.min(studio.sandbox.history.length - 1, studio.sandbox.histIdx + 1);
+        termInput.value = studio.sandbox.history[studio.sandbox.histIdx] || '';
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        studio.sandbox.histIdx = Math.max(-1, studio.sandbox.histIdx - 1);
+        termInput.value = studio.sandbox.histIdx === -1 ? '' : studio.sandbox.history[studio.sandbox.histIdx] || '';
+      }
+    };
+  }
+
+  container.querySelectorAll('[data-sb-quick]').forEach((btn) => {
+    btn.onclick = () => runSandboxCmd(btn.dataset.sbQuick);
+  });
+
+  const autoSyncCb = container.querySelector('#cs-sb-autosync');
+  if (autoSyncCb) {
+    autoSyncCb.onchange = () => {
+      studio.sandbox.syncBeforeExec = autoSyncCb.checked;
+    };
+  }
+
+  const syncBtn = container.querySelector('#cs-sb-sync');
+  if (syncBtn) {
+    syncBtn.onclick = async () => {
+      const filesPayload = Array.from(studio.files.values()).map((f) => ({ path: f.path, content: f.content }));
+      if (!filesPayload.length) { toast('No hay archivos en Code Studio para sincronizar', 'err'); return; }
+      studio.sandbox.running = true;
+      onRerender();
+      try {
+        const res = await api('/api/sandbox/sync-files', { method: 'POST', timeoutMs: 45000, body: { files: filesPayload } });
+        if (res.quota) studio.sandbox.quota = res.quota;
+        addStudioLog(studio, 'info', `Sincronizados ${(res.synced || []).length} archivo(s) en /workspace`);
+        toast(`Sincronizados ${(res.synced || []).length} archivo(s) en Sandbox`);
+      } catch (err) {
+        toast(err.message || 'Error al sincronizar', 'err');
+        addStudioLog(studio, 'error', err.message || 'Error al sincronizar');
+      } finally {
+        studio.sandbox.running = false;
+        onRerender();
+      }
+    };
+  }
+
+  const stopBtn = container.querySelector('#cs-sb-stop');
+  if (stopBtn) {
+    stopBtn.onclick = async () => {
+      try {
+        const res = await api('/api/sandbox/stop', { method: 'POST' });
+        if (res.quota) studio.sandbox.quota = res.quota;
+        addStudioLog(studio, 'info', 'Contenedor Sandbox apagado (consumo: $0).');
+        toast('Sandbox apagado');
+        onRerender();
+      } catch (err) {
+        toast(err.message || 'No se pudo apagar el Sandbox', 'err');
+      }
     };
   }
 

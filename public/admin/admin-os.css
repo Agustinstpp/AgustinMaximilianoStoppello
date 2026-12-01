@@ -3930,6 +3930,95 @@ a { color: var(--os-accent); text-decoration: none; }
   color: var(--os-accent);
 }
 
+.cs-log-row.is-cmd .cs-log-lvl,
+.cs-log-row.is-cmd .cs-log-msg {
+  color: #60a5fa;
+  font-weight: 600;
+}
+
+.cs-log-msg {
+  white-space: pre-wrap;
+}
+
+.cs-sandbox-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--os-border);
+  background: rgba(255, 255, 255, 0.025);
+  flex-shrink: 0;
+}
+
+.cs-sandbox-bar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cs-sandbox-quota {
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.cs-sandbox-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cs-cmd-chip {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--os-text-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.cs-cmd-chip:hover {
+  border-color: rgba(200, 243, 29, 0.45);
+  color: var(--os-text);
+}
+
+.cs-term-input-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--os-border);
+  background: rgba(16, 17, 22, 0.98);
+  flex-shrink: 0;
+}
+
+.cs-term-prompt {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--os-accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cs-term-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--os-text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
 .cs-plugins-grid {
   display: flex;
   flex-direction: column;

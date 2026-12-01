@@ -89,6 +89,15 @@ import {
   getYvyUsage,
   updateYvyUsageBudgets,
 } from './yvy-chat.js';
+import {
+  Sandbox,
+  handleSandboxStatus,
+  handleSandboxSyncFiles,
+  handleSandboxExec,
+  handleSandboxStop,
+} from './sandbox.js';
+
+export { Sandbox };
 
 import {
   listCodeSessions,
@@ -1330,10 +1339,24 @@ async function handleApi(request, url, env) {
     route.startsWith('google') ||
     route.startsWith('mail') ||
     route.startsWith('github') ||
-    route.startsWith('yvy')
+    route.startsWith('yvy') ||
+    route.startsWith('sandbox')
   ) {
     const authErr = await requireAdmin(request, env);
     if (authErr) return authErr;
+
+    if (route === 'sandbox/status') {
+      return method === 'GET' ? handleSandboxStatus(env) : methodNotAllowed();
+    }
+    if (route === 'sandbox/sync-files') {
+      return method === 'POST' ? handleSandboxSyncFiles(request, env) : methodNotAllowed();
+    }
+    if (route === 'sandbox/exec') {
+      return method === 'POST' ? handleSandboxExec(request, env) : methodNotAllowed();
+    }
+    if (route === 'sandbox/stop') {
+      return method === 'POST' ? handleSandboxStop(env) : methodNotAllowed();
+    }
 
     if (route === 'yvy/code/sessions') {
       if (method === 'GET') return listCodeSessions(env);

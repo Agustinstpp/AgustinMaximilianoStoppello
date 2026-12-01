@@ -4,6 +4,29 @@
   "account_id": "7acb904b4217fca70f8b9d3959141d98",
   "main": "src/index.js",
   "compatibility_date": "2026-11-23",
+  "compatibility_flags": ["nodejs_compat"],
+  "containers": [
+    {
+      "class_name": "Sandbox",
+      "image": "docker.io/cloudflare/sandbox:next",
+      "instance_type": "lite",
+      "max_instances": 1
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "class_name": "Sandbox",
+        "name": "Sandbox"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "new_sqlite_classes": ["Sandbox"],
+      "tag": "v1"
+    }
+  ],
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",
