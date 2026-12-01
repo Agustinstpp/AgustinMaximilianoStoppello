@@ -1,11 +1,26 @@
-// Service Worker for agustinst.code Admin OS PWA + 24/7 Web Push Notifications (Android & iOS)
+// Service Worker v3.4.0 for agustinst.code PWA + 24/7 Web Push Notifications (Android & iOS)
 
 self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(
+    (async () => {
+      // Clear any stale Cache Storage entries so Android/iOS PWA always loads fresh assets
+      if ('caches' in self) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      await self.clients.claim();
+    })()
+  );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('push', (event) => {
@@ -13,7 +28,7 @@ self.addEventListener('push', (event) => {
     title: 'agustinst.code',
     body: 'Tenés una nueva actualización.',
     url: '/admin.html',
-    tag: 'admin-os',
+    tag: `agustinst-${Date.now()}`,
   };
 
   if (event.data) {
@@ -31,6 +46,7 @@ self.addEventListener('push', (event) => {
       icon: '/imag/IMG_0259.PNG',
       badge: '/imag/IMG_0259.PNG',
       tag: payload.tag || `agustinst-${Date.now()}`,
+      vibrate: [200, 100, 200],
       data: { url: payload.url || '/admin.html' },
     })
   );

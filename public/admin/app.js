@@ -52,40 +52,85 @@ async function enablePushNotifications(btnEl = null) {
       return;
     }
 
-    const perm = await Notification.requestPermission();
-    if (perm !== 'granted') {
-      toast('Permiso de notificaciones denegado.', 'err');
+    if (typeof Notification !== 'undefined' && Notification.permission === 'denied') {
+      toast('Notificaciones bloqueadas en el navegador. Habilitalas en Configuración del sitio / Android → Notificaciones.', 'err');
       return;
     }
 
-    const reg = await navigator.serviceWorker.register('/sw.js');
-    await navigator.serviceWorker.ready;
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') {
+      toast('Permiso de notificaciones denegado. Habilitalo en Configuración del navegador.', 'err');
+      return;
+    }
 
-    const { publicKey, configured } = await api('/api/admin/push/vapid-key');
+    const reg = await navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' });
+    reg.update().catch(() => {});
+    const readyReg = await navigator.serviceWorker.ready;
+
+    const { publicKey, configured } = await api('/api/admin/push/vapid-key', { cache: false });
     if (!configured || !publicKey) {
       toast('Claves Push no configuradas en el servidor.', 'err');
       return;
     }
 
-    let sub = await reg.pushManager.getSubscription();
-    if (!sub) {
-      sub = await reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(publicKey),
-      });
+    // Renew any stale Android/iOS subscription so the current VAPID key & endpoint are guaranteed fresh
+    let sub = await readyReg.pushManager.getSubscription();
+    if (sub) {
+      try {
+        await sub.unsubscribe();
+      } catch {
+        // ignore and proceed to re-subscribe
+      }
     }
+    sub = await readyReg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(publicKey),
+    });
 
     await api('/api/admin/push/subscribe', {
       method: 'POST',
       body: sub.toJSON(),
     });
 
-    await api('/api/admin/push/test', { method: 'POST' }).catch(() => {});
+    const testRes = await api('/api/admin/push/test', { method: 'POST' }).catch(() => null);
+    if (testRes?.results?.length) {
+      const failed = testRes.results.filter((r) => !r.ok);
+      if (failed.length) {
+        toast(`Suscripto · ${testRes.sent} OK, error en ${failed.map((f) => `${f.device} (${f.status})`).join(', ')}`, 'err');
+        return;
+      }
+    }
     toast('Notificaciones 24/7 activadas en este dispositivo');
   };
 
   if (btnEl) return withLoading(btnEl, run, 'Activando…');
   return run();
+}
+
+async function resyncExistingPushSubscription() {
+  try {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    const readyReg = await navigator.serviceWorker.ready;
+    let sub = await readyReg.pushManager.getSubscription();
+    if (!sub) {
+      const { publicKey, configured } = await api('/api/admin/push/vapid-key', { cache: false, silent: true }).catch(() => ({}));
+      if (!configured || !publicKey) return;
+      sub = await readyReg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(publicKey),
+      });
+    }
+    if (sub) {
+      await api('/api/admin/push/subscribe', {
+        method: 'POST',
+        silent: true,
+        body: sub.toJSON(),
+      }).catch(() => {});
+    }
+  } catch {
+    // non-fatal silent resync
+  }
 }
 
 async function triggerPwaInstall() {
@@ -1881,11 +1926,66 @@ async function unlockWorkspace() {
   }
 }
 
-document.addEventListener('DOMContentLoaded', async () => {
-  // Register PWA Service Worker for 24/7 Push & Installability
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+let loadedAppVersion = null;
+let pwaReloading = false;
+
+async function checkForAppUpdate(swReg = null) {
+  if (pwaReloading) return;
+  try {
+    if (swReg) swReg.update().catch(() => {});
+    const res = await fetch(`/health?t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json().catch(() => ({}));
+    const srvVer = data?.version || null;
+    if (!srvVer) return;
+    if (!loadedAppVersion) {
+      loadedAppVersion = srvVer;
+      return;
+    }
+    if (srvVer !== loadedAppVersion) {
+      pwaReloading = true;
+      toast('Nueva versión disponible · actualizando…');
+      if ('caches' in window) {
+        const keys = await caches.keys().catch(() => []);
+        await Promise.all(keys.map((k) => caches.delete(k).catch(() => {})));
+      }
+      setTimeout(() => window.location.reload(), 650);
+    }
+  } catch {
+    // offline — ignore
   }
+}
+
+document.addEventListener('DOMContentLoaded', async () => {
+  // Register PWA Service Worker with no HTTP caching & automatic update activation (Android & iOS)
+  let swReg = null;
+  if ('serviceWorker' in navigator) {
+    try {
+      swReg = await navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' });
+      swReg.update().catch(() => {});
+      swReg.addEventListener('updatefound', () => {
+        const nw = swReg.installing;
+        if (!nw) return;
+        nw.addEventListener('statechange', () => {
+          if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+            nw.postMessage({ type: 'SKIP_WAITING' });
+          }
+        });
+      });
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (pwaReloading) return;
+        pwaReloading = true;
+        window.location.reload();
+      });
+    } catch {
+      // ignore SW registration failure
+    }
+  }
+  checkForAppUpdate(swReg);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') checkForAppUpdate(swReg);
+  });
+  window.addEventListener('focus', () => checkForAppUpdate(swReg));
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
     deferredInstallPrompt = e;
@@ -1994,6 +2094,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const session = await api('/api/admin/session');
     if (session.authenticated) {
       await unlockWorkspace();
+      resyncExistingPushSubscription();
     }
   } catch {
     // Stay on login screen
