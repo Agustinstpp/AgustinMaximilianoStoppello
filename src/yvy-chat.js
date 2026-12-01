@@ -108,7 +108,151 @@ async function callGeminiApi(geminiModel, systemPrompt, messages, attachment, en
   if (!reply) {
     return { ok: false, error: 'Gemini no devolvió texto en la respuesta.' };
   }
-  return { ok: true, reply };
+  const um = data?.usageMetadata || {};
+  const promptTokens = Number(um.promptTokenCount || 0);
+  const completionTokens = Number(um.candidatesTokenCount || 0);
+  const totalTokens = Number(um.totalTokenCount || promptTokens + completionTokens);
+  return {
+    ok: true,
+    reply,
+    usage: { promptTokens, completionTokens, totalTokens },
+  };
+}
+
+const DEFAULT_USAGE_BUDGETS = {
+  yvyDailyTokens: 250000,
+  geminiDailyTokens: 1000000,
+};
+
+function estimateTokens(str) {
+  const len = String(str || '').length;
+  return len ? Math.max(1, Math.ceil(len / 4)) : 0;
+}
+
+async function getUsageBudgets(env) {
+  try {
+    const row = await env.DB.prepare("SELECT value FROM system_kv WHERE key = 'yvy_usage_budgets'").first();
+    if (row?.value) {
+      const parsed = JSON.parse(row.value);
+      return {
+        yvyDailyTokens: Math.max(10000, Number(parsed.yvyDailyTokens) || DEFAULT_USAGE_BUDGETS.yvyDailyTokens),
+        geminiDailyTokens: Math.max(10000, Number(parsed.geminiDailyTokens) || DEFAULT_USAGE_BUDGETS.geminiDailyTokens),
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { ...DEFAULT_USAGE_BUDGETS };
+}
+
+export async function getYvyUsageSummary(env) {
+  const budgets = await getUsageBudgets(env);
+  try {
+    // Today in Argentina (UTC-3): shift now by -3h, take start of day, shift back +3h to UTC
+    const [todayByProv, monthByProv, byModelRes] = await env.DB.batch([
+      env.DB.prepare(
+        `SELECT provider,
+                COALESCE(SUM(total_tokens), 0) AS tokens,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                COUNT(*) AS requests
+         FROM yvy_usage_log
+         WHERE created_at >= datetime('now', '-3 hours', 'start of day', '+3 hours')
+         GROUP BY provider`
+      ),
+      env.DB.prepare(
+        `SELECT provider,
+                COALESCE(SUM(total_tokens), 0) AS tokens,
+                COUNT(*) AS requests
+         FROM yvy_usage_log
+         WHERE created_at >= datetime('now', '-30 days')
+         GROUP BY provider`
+      ),
+      env.DB.prepare(
+        `SELECT provider, model,
+                COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-3 hours', 'start of day', '+3 hours') THEN total_tokens ELSE 0 END), 0) AS tokens_today,
+                COALESCE(SUM(CASE WHEN created_at >= datetime('now', '-3 hours', 'start of day', '+3 hours') THEN 1 ELSE 0 END), 0) AS requests_today,
+                COALESCE(SUM(total_tokens), 0) AS tokens_30d
+         FROM yvy_usage_log
+         WHERE created_at >= datetime('now', '-30 days')
+         GROUP BY provider, model
+         ORDER BY tokens_today DESC, tokens_30d DESC`
+      ),
+    ]);
+
+    const tMap = Object.fromEntries((todayByProv.results || []).map((r) => [r.provider, r]));
+    const mMap = Object.fromEntries((monthByProv.results || []).map((r) => [r.provider, r]));
+
+    const buildProv = (key, limit) => {
+      const usedToday = Number(tMap[key]?.tokens || 0);
+      const remainingToday = Math.max(0, limit - usedToday);
+      const pctUsed = limit > 0 ? Math.min(100, Math.round((usedToday / limit) * 1000) / 10) : 0;
+      const pctAvailable = Math.max(0, Math.round((100 - pctUsed) * 10) / 10);
+      return {
+        limit,
+        usedToday,
+        remainingToday,
+        pctUsed,
+        pctAvailable,
+        requestsToday: Number(tMap[key]?.requests || 0),
+        promptToday: Number(tMap[key]?.prompt_tokens || 0),
+        completionToday: Number(tMap[key]?.completion_tokens || 0),
+        used30d: Number(mMap[key]?.tokens || 0),
+        requests30d: Number(mMap[key]?.requests || 0),
+      };
+    };
+
+    return {
+      budgets,
+      yvy: buildProv('yvy', budgets.yvyDailyTokens),
+      gemini: buildProv('gemini', budgets.geminiDailyTokens),
+      byModel: byModelRes.results || [],
+    };
+  } catch (err) {
+    console.error('getYvyUsageSummary error:', err);
+    return {
+      budgets,
+      yvy: { limit: budgets.yvyDailyTokens, usedToday: 0, remainingToday: budgets.yvyDailyTokens, pctUsed: 0, pctAvailable: 100, requestsToday: 0, used30d: 0, requests30d: 0 },
+      gemini: { limit: budgets.geminiDailyTokens, usedToday: 0, remainingToday: budgets.geminiDailyTokens, pctUsed: 0, pctAvailable: 100, requestsToday: 0, used30d: 0, requests30d: 0 },
+      byModel: [],
+    };
+  }
+}
+
+export async function getYvyUsage(env) {
+  const usage = await getYvyUsageSummary(env);
+  return json(usage);
+}
+
+export async function updateYvyUsageBudgets(request, env) {
+  const body = await readJson(request);
+  const current = await getUsageBudgets(env);
+  const next = {
+    yvyDailyTokens:
+      body.yvyDailyTokens !== undefined
+        ? Math.max(10000, Math.min(50000000, Math.round(Number(body.yvyDailyTokens) || current.yvyDailyTokens)))
+        : current.yvyDailyTokens,
+    geminiDailyTokens:
+      body.geminiDailyTokens !== undefined
+        ? Math.max(10000, Math.min(50000000, Math.round(Number(body.geminiDailyTokens) || current.geminiDailyTokens)))
+        : current.geminiDailyTokens,
+  };
+
+  await env.DB.prepare(
+    `INSERT INTO system_kv (key, value, updated_at) VALUES ('yvy_usage_budgets', ?, datetime('now'))
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+  )
+    .bind(JSON.stringify(next))
+    .run();
+
+  if (body.resetToday) {
+    await env.DB.prepare(
+      `DELETE FROM yvy_usage_log WHERE created_at >= datetime('now', '-3 hours', 'start of day', '+3 hours')`
+    ).run();
+  }
+
+  const usage = await getYvyUsageSummary(env);
+  return json({ ok: true, ...usage });
 }
 
 export async function listYvyChats(env) {
@@ -360,13 +504,16 @@ Cuando Agustín te pida explícitamente crear o completar una tarea, agendar un 
 Solo usá [[ACTION:...]] cuando el usuario realmente pida crear/guardar/completar algo.`;
 
   let rawReply = '';
+  let turnUsage = null;
+  const provider = model.startsWith('gemini:') ? 'gemini' : 'yvy';
 
-  if (model.startsWith('gemini:')) {
+  if (provider === 'gemini') {
     const geminiModel = model.slice('gemini:'.length);
     try {
       const gRes = await callGeminiApi(geminiModel, systemPrompt, messages, attachment, env);
       if (gRes.ok) {
         rawReply = gRes.reply;
+        turnUsage = gRes.usage || null;
       } else {
         rawReply = `⚠️ ${gRes.error}`;
       }
@@ -391,6 +538,12 @@ Solo usá [[ACTION:...]] cuando el usuario realmente pida crear/guardar/completa
         if (yvyRes.ok) {
           const yvyData = await yvyRes.json();
           rawReply = String(yvyData?.reply || yvyData?.response || yvyData?.text || yvyData?.message || '').trim();
+          if (yvyData?.usage) {
+            const pt = Number(yvyData.usage.prompt_tokens || yvyData.usage.promptTokenCount || 0);
+            const ct = Number(yvyData.usage.completion_tokens || yvyData.usage.candidatesTokenCount || 0);
+            const tt = Number(yvyData.usage.total_tokens || yvyData.usage.totalTokenCount || pt + ct);
+            if (tt > 0) turnUsage = { promptTokens: pt, completionTokens: ct, totalTokens: tt };
+          }
         }
       } catch (err) {
         console.error('YVY service binding error:', err);
@@ -415,6 +568,26 @@ Solo usá [[ACTION:...]] cuando el usuario realmente pida crear/guardar/completa
     rawReply = 'Hubo una intermitencia temporal al conectar con Yvy. Intentá enviar tu mensaje nuevamente.';
   }
 
+  // Record token usage (exact from provider or estimated if provider didn't return counts)
+  if (!rawReply.startsWith('⚠️')) {
+    const promptEst = estimateTokens(systemPrompt) + messages.reduce((acc, m) => acc + estimateTokens(m.content), 0);
+    const compEst = estimateTokens(rawReply);
+    const pt = turnUsage?.promptTokens || promptEst;
+    const ct = turnUsage?.completionTokens || compEst;
+    const tt = turnUsage?.totalTokens || pt + ct;
+    turnUsage = { promptTokens: pt, completionTokens: ct, totalTokens: tt };
+    try {
+      await env.DB.prepare(
+        `INSERT INTO yvy_usage_log (provider, model, prompt_tokens, completion_tokens, total_tokens)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+        .bind(provider, model, pt, ct, tt)
+        .run();
+    } catch (err) {
+      console.error('Usage log insert error:', err);
+    }
+  }
+
   const { cleanReply, executed } = await executeYvyActions(rawReply, env);
   const finalReply = cleanReply || (executed.length ? 'Listo, ya ejecuté los cambios en tu sistema.' : rawReply);
 
@@ -430,11 +603,15 @@ Solo usá [[ACTION:...]] cuando el usuario realmente pida crear/guardar/completa
     .bind(nextTitle, model, chatId)
     .run();
 
+  const usage = await getYvyUsageSummary(env);
+
   return json({
     ok: true,
     chatTitle: nextTitle,
     userMessage: userMsg,
     assistantMessage: assistantMsg,
     executedActions: executed,
+    lastTurnTokens: turnUsage?.totalTokens || 0,
+    usage,
   });
 }

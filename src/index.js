@@ -83,6 +83,8 @@ import {
   getYvyChat,
   deleteYvyChat,
   sendYvyChatMessage,
+  getYvyUsage,
+  updateYvyUsageBudgets,
 } from './yvy-chat.js';
 
 const APP_VERSION = '3.3.0';
@@ -1316,6 +1318,12 @@ async function handleApi(request, url, env) {
     const authErr = await requireAdmin(request, env);
     if (authErr) return authErr;
 
+    if (route === 'yvy/usage') {
+      return method === 'GET' ? getYvyUsage(env) : methodNotAllowed();
+    }
+    if (route === 'yvy/usage/budgets') {
+      return method === 'PUT' || method === 'POST' ? updateYvyUsageBudgets(request, env) : methodNotAllowed();
+    }
     if (route === 'yvy/chats') {
       if (method === 'GET') return listYvyChats(env);
       if (method === 'POST') return createYvyChat(request, env);

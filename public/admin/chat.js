@@ -136,6 +136,191 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
   let isListening = false;
   let recognition = null;
   let mobileHistoryOpen = false;
+  let usageData = null;
+
+  const fmtTokens = (n) => {
+    const v = Number(n) || 0;
+    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2).replace(/\.00$/, '')}M`;
+    if (v >= 1_000) return `${(v / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
+    return String(v);
+  };
+
+  const getModelLabel = (id) => MODELS.find((m) => m.id === id)?.label || String(id || '').replace(/^gemini:/, '');
+
+  const getActiveProviderKey = () => (selectedModel.startsWith('gemini:') ? 'gemini' : 'yvy');
+
+  const getBarTone = (pctAvailable) => {
+    if (pctAvailable <= 10) return 'danger';
+    if (pctAvailable <= 30) return 'warn';
+    return 'ok';
+  };
+
+  function renderUsageStripHtml() {
+    const provKey = getActiveProviderKey();
+    const provLabel = provKey === 'gemini' ? 'Google Gemini' : 'Yvy · Smart Techs';
+    const st = usageData?.[provKey];
+    const limit = st?.limit || (provKey === 'gemini' ? 1000000 : 250000);
+    const remaining = st ? st.remainingToday : limit;
+    const used = st ? st.usedToday : 0;
+    const pctAvail = st ? st.pctAvailable : 100;
+    const tone = getBarTone(pctAvail);
+    return `
+      <div class="yvy-usage-strip" id="yvy-usage-strip" role="button" tabindex="0" title="Abrir Vista de uso detallada">
+        <div class="yvy-usage-strip-top">
+          <span class="yvy-usage-strip-label">${icon('sparkles', 12)} <strong>Vista de uso</strong> · ${esc(provLabel)}</span>
+          <span class="yvy-usage-strip-nums"><strong>${esc(fmtTokens(remaining))}</strong> disp. (${esc(pctAvail)}%) · <span style="opacity:.75;">${esc(fmtTokens(used))} / ${esc(fmtTokens(limit))}</span></span>
+        </div>
+        <div class="yvy-usage-track">
+          <div class="yvy-usage-fill is-${tone}" style="width:${Math.max(2, Math.min(100, pctAvail))}%;"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSidebarUsageHtml() {
+    const yvy = usageData?.yvy || { remainingToday: 250000, limit: 250000, usedToday: 0, pctAvailable: 100 };
+    const gem = usageData?.gemini || { remainingToday: 1000000, limit: 1000000, usedToday: 0, pctAvailable: 100 };
+    return `
+      <div class="yvy-side-usage" id="yvy-side-usage" role="button" tabindex="0" title="Abrir Vista de uso detallada">
+        <div class="yvy-side-usage-head">
+          <span>Vista de uso</span>
+          <span style="color:var(--os-accent);font-weight:600;">Ver detalle →</span>
+        </div>
+        <div class="yvy-side-usage-row">
+          <div class="yvy-side-usage-meta"><span>Yvy</span><span>${esc(fmtTokens(yvy.remainingToday))} disp.</span></div>
+          <div class="yvy-usage-track"><div class="yvy-usage-fill is-${getBarTone(yvy.pctAvailable)}" style="width:${Math.max(2, Math.min(100, yvy.pctAvailable))}%;"></div></div>
+        </div>
+        <div class="yvy-side-usage-row">
+          <div class="yvy-side-usage-meta"><span>Gemini</span><span>${esc(fmtTokens(gem.remainingToday))} disp.</span></div>
+          <div class="yvy-usage-track"><div class="yvy-usage-fill is-${getBarTone(gem.pctAvailable)}" style="width:${Math.max(2, Math.min(100, gem.pctAvailable))}%;"></div></div>
+        </div>
+      </div>
+    `;
+  }
+
+  function openUsageModal() {
+    document.getElementById('yvy-usage-modal')?.remove();
+    const yvy = usageData?.yvy || { limit: 250000, usedToday: 0, remainingToday: 250000, pctUsed: 0, pctAvailable: 100, requestsToday: 0, used30d: 0 };
+    const gem = usageData?.gemini || { limit: 1000000, usedToday: 0, remainingToday: 1000000, pctUsed: 0, pctAvailable: 100, requestsToday: 0, used30d: 0 };
+    const byModel = usageData?.byModel || [];
+
+    const renderProvCard = (title, badge, st) => `
+      <div class="yvy-usage-card">
+        <div class="yvy-usage-card-head">
+          <strong>${esc(title)}</strong>
+          <span class="os-pill ${st.pctAvailable <= 10 ? 'os-pill--danger' : st.pctAvailable <= 30 ? 'os-pill--warn' : 'os-pill--accent'}">${esc(st.pctAvailable)}% disponible</span>
+        </div>
+        <div class="yvy-usage-track yvy-usage-track--lg" style="margin:10px 0;">
+          <div class="yvy-usage-fill is-${getBarTone(st.pctAvailable)}" style="width:${Math.max(2, Math.min(100, st.pctAvailable))}%;"></div>
+        </div>
+        <div class="yvy-usage-stats-grid">
+          <div><small>Disponibles hoy</small><strong>${esc(fmtTokens(st.remainingToday))}</strong></div>
+          <div><small>Usados hoy</small><strong>${esc(fmtTokens(st.usedToday))}</strong></div>
+          <div><small>Límite diario</small><strong>${esc(fmtTokens(st.limit))}</strong></div>
+          <div><small>Consultas hoy</small><strong>${esc(st.requestsToday || 0)}</strong></div>
+        </div>
+        <div style="margin-top:8px;font-size:11.5px;color:var(--os-text-3);">
+          ${esc(badge)} · Acumulado 30 días: <strong style="color:var(--os-text-2);">${esc(fmtTokens(st.used30d || 0))} tokens</strong>
+        </div>
+      </div>
+    `;
+
+    const backdrop = document.createElement('div');
+    backdrop.id = 'yvy-usage-modal';
+    backdrop.className = 'os-modal-backdrop';
+    backdrop.innerHTML = `
+      <div class="os-modal" style="max-width:640px;">
+        <div class="os-modal-header">
+          <h3 style="display:flex;align-items:center;gap:8px;margin:0;">${icon('sparkles', 17)} Vista de uso · Tokens disponibles</h3>
+          <button type="button" class="os-icon-action" id="yvy-usage-close">×</button>
+        </div>
+        <div class="os-modal-body" style="display:flex;flex-direction:column;gap:14px;">
+          <div class="yvy-usage-cards-grid">
+            ${renderProvCard('Yvy · Smart Techs', 'Worker yvyspace', yvy)}
+            ${renderProvCard('Google Gemini', 'API Google AI Studio', gem)}
+          </div>
+
+          <div class="yvy-usage-card">
+            <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--os-text-3);margin-bottom:8px;">Consumo por motor</div>
+            ${
+              byModel.length
+                ? `<div class="yvy-usage-table">
+                     <div class="yvy-usage-tr is-head"><span>Motor</span><span>Hoy</span><span>Consultas</span><span>30 días</span></div>
+                     ${byModel
+                       .map(
+                         (r) => `
+                       <div class="yvy-usage-tr">
+                         <span><strong>${esc(getModelLabel(r.model))}</strong></span>
+                         <span>${esc(fmtTokens(r.tokens_today))}</span>
+                         <span>${esc(r.requests_today)}</span>
+                         <span>${esc(fmtTokens(r.tokens_30d))}</span>
+                       </div>`
+                       )
+                       .join('')}
+                   </div>`
+                : `<div style="font-size:12.5px;color:var(--os-text-3);">Todavía no hay consumo registrado. Enviá un mensaje para empezar a medir tus tokens.</div>`
+            }
+          </div>
+
+          <div class="yvy-usage-card">
+            <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--os-text-3);margin-bottom:8px;">Ajustar límite diario de tokens</div>
+            <div class="yvy-usage-budget-row">
+              <label style="flex:1;">
+                <span style="display:block;font-size:11.5px;color:var(--os-text-2);margin-bottom:4px;">Yvy · Smart Techs (tokens/día)</span>
+                <input type="number" class="os-input" id="yvy-budget-yvy" min="10000" step="10000" value="${esc(yvy.limit)}">
+              </label>
+              <label style="flex:1;">
+                <span style="display:block;font-size:11.5px;color:var(--os-text-2);margin-bottom:4px;">Google Gemini (tokens/día)</span>
+                <input type="number" class="os-input" id="yvy-budget-gemini" min="10000" step="50000" value="${esc(gem.limit)}">
+              </label>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap;">
+              <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="yvy-usage-reset-today">Reiniciar contador de hoy</button>
+              <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="yvy-usage-save-budgets">Guardar límites</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(backdrop);
+    const close = () => backdrop.remove();
+    backdrop.onclick = (e) => { if (e.target === backdrop) close(); };
+    document.getElementById('yvy-usage-close').onclick = close;
+
+    document.getElementById('yvy-usage-save-budgets').onclick = async () => {
+      const yvyDailyTokens = Number(document.getElementById('yvy-budget-yvy').value);
+      const geminiDailyTokens = Number(document.getElementById('yvy-budget-gemini').value);
+      try {
+        const res = await api('/api/yvy/usage/budgets', {
+          method: 'PUT',
+          body: { yvyDailyTokens, geminiDailyTokens },
+        });
+        usageData = res;
+        toast('Límites de tokens actualizados');
+        close();
+        render();
+      } catch (err) {
+        toast(err.message || 'No se pudieron guardar los límites', 'err');
+      }
+    };
+
+    document.getElementById('yvy-usage-reset-today').onclick = async () => {
+      if (!confirm('¿Reiniciar el contador de tokens usados hoy a 0?')) return;
+      try {
+        const res = await api('/api/yvy/usage/budgets', {
+          method: 'PUT',
+          body: { resetToday: true },
+        });
+        usageData = res;
+        toast('Contador de hoy reiniciado');
+        close();
+        render();
+      } catch (err) {
+        toast(err.message || 'No se pudo reiniciar', 'err');
+      }
+    };
+  }
 
   topbarRight.innerHTML = `
     <button type="button" class="os-btn os-btn-sm os-btn-pill yvy-mobile-hist-btn" id="yvy-toggle-hist">${icon('list', 14)} Historial</button>
@@ -169,8 +354,12 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
   }
 
   async function loadChats() {
-    const res = await api('/api/yvy/chats', { cache: false }).catch(() => ({ chats: [] }));
-    chats = res.chats || [];
+    const [chatRes, usageRes] = await Promise.all([
+      api('/api/yvy/chats', { cache: false }).catch(() => ({ chats: [] })),
+      api('/api/yvy/usage', { cache: false }).catch(() => null),
+    ]);
+    chats = chatRes.chats || [];
+    if (usageRes) usageData = usageRes;
   }
 
   async function openChat(id) {
@@ -266,6 +455,8 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
         }
         messages.push(res.assistantMessage);
       }
+
+      if (res.usage) usageData = res.usage;
 
       const chatItem = chats.find((c) => c.id === activeChatId);
       if (chatItem && res.chatTitle) {
@@ -449,6 +640,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
                 : `<div style="padding:10px 8px;font-size:12px;color:var(--os-text-3);">Empezá tu primer chat con Yvy.</div>`
             }
           </div>
+          ${renderSidebarUsageHtml()}
         </aside>
 
         <section class="yvy-main">
@@ -487,6 +679,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
           </div>
 
           <div class="yvy-composer-wrap">
+            ${renderUsageStripHtml()}
             <div class="yvy-composer">
               <div id="yvy-att-bar" style="display:none;align-items:center;gap:6px;padding:0 4px 8px;"></div>
               <textarea id="yvy-input" class="yvy-textarea" rows="1" placeholder="Preguntale a Yvy lo que quieras… (Enter para enviar)"></textarea>
@@ -605,6 +798,10 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     document.getElementById('yvy-btn-send').onclick = () => handleSend();
     document.getElementById('yvy-btn-attach').onclick = pickAttachment;
     document.getElementById('yvy-btn-mic').onclick = toggleVoiceInput;
+    const strip = document.getElementById('yvy-usage-strip');
+    if (strip) strip.onclick = openUsageModal;
+    const sideUsage = document.getElementById('yvy-side-usage');
+    if (sideUsage) sideUsage.onclick = openUsageModal;
   }
 
   document.getElementById('yvy-new-chat-top').onclick = () => openChat(null);
@@ -614,6 +811,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
   };
   document.getElementById('yvy-model-select').onchange = (e) => {
     selectedModel = e.target.value;
+    render();
   };
 
   await loadChats();
