@@ -670,6 +670,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
             try {
               const res = await api('/api/mail/translate', {
                 method: 'POST',
+                timeoutMs: 35000,
                 body: {
                   subject: message.subject || '',
                   text: extractPlainForTranslate(),

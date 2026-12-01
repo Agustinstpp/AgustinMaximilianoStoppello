@@ -780,14 +780,80 @@ function splitIntoChunks(rawText, maxLen = 450) {
   return chunks;
 }
 
-export async function translateMailContent(request) {
+export async function translateMailContent(request, env) {
   const body = await readJson(request);
   const targetLang = ['es', 'en', 'pt', 'fr', 'it', 'de'].includes(body.targetLang) ? body.targetLang : 'es';
+  const langNames = { es: 'Spanish', en: 'English', pt: 'Portuguese', fr: 'French', it: 'Italian', de: 'German' };
   const subject = String(body.subject || '').trim().slice(0, 450);
-  const rawText = String(body.text || '').trim().slice(0, 9000);
+  const rawText = String(body.text || '').trim().slice(0, 7500);
 
   if (!subject && !rawText) {
     return json({ error: 'No hay texto para traducir' }, 400);
+  }
+
+  // Provider 0 (Native Edge): Cloudflare Workers AI — fast, reliable, never IP-blocked
+  if (env?.AI) {
+    try {
+      const targetName = langNames[targetLang] || 'Spanish';
+      const payloadText = `SUBJECT: ${subject}\n---BODY---\n${rawText}`;
+      const aiRes = await env.AI.run('@cf/meta/llama-3.1-8b-instruct-fast', {
+        messages: [
+          {
+            role: 'system',
+            content: `You are a precise email translator. Translate the user's email into natural ${targetName}. Preserve line breaks, URLs, names, and formatting. Output ONLY in this exact format:\nSUBJECT: <translated subject>\n---BODY---\n<translated body>`,
+          },
+          { role: 'user', content: payloadText },
+        ],
+        max_tokens: 2048,
+      });
+      const out = String(aiRes?.response || '').trim();
+      if (out) {
+        const sepIdx = out.indexOf('---BODY---');
+        let trSubj = subject;
+        let trBody = out;
+        if (sepIdx !== -1) {
+          trSubj = out.slice(0, sepIdx).replace(/^SUBJECT:\s*/i, '').trim() || subject;
+          trBody = out.slice(sepIdx + '---BODY---'.length).trim();
+        }
+        return json({
+          ok: true,
+          detectedLang: 'auto',
+          targetLang,
+          subject: trSubj,
+          text: trBody,
+        });
+      }
+    } catch {
+      // Fall through to m2m100 / HTTP fallbacks
+    }
+
+    try {
+      const m2mTarget = targetLang;
+      const m2mSource = targetLang === 'es' ? 'en' : 'es';
+      const [subOut, bodyOut] = await Promise.all([
+        subject
+          ? env.AI.run('@cf/meta/m2m100-1.2b', { text: subject, source_lang: m2mSource, target_lang: m2mTarget })
+          : Promise.resolve({ translated_text: '' }),
+        rawText
+          ? env.AI.run('@cf/meta/m2m100-1.2b', {
+              text: rawText.slice(0, 2500),
+              source_lang: m2mSource,
+              target_lang: m2mTarget,
+            })
+          : Promise.resolve({ translated_text: '' }),
+      ]);
+      if (subOut?.translated_text || bodyOut?.translated_text) {
+        return json({
+          ok: true,
+          detectedLang: m2mSource,
+          targetLang,
+          subject: subOut?.translated_text || subject,
+          text: bodyOut?.translated_text || rawText,
+        });
+      }
+    } catch {
+      // Fall through to HTTP fallbacks
+    }
   }
 
   try {
@@ -801,8 +867,7 @@ export async function translateMailContent(request) {
 
     let translatedText = '';
     if (rawText) {
-      const chunks = splitIntoChunks(rawText, 450).slice(0, 18);
-      // Translate chunks in parallel batches of 4 for fast response
+      const chunks = splitIntoChunks(rawText, 450).slice(0, 12);
       const parts = [];
       for (let i = 0; i < chunks.length; i += 4) {
         const batch = await Promise.all(chunks.slice(i, i + 4).map((ch) => translateChunk(ch, targetLang)));

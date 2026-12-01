@@ -29,6 +29,9 @@
       "bucket_name": "agustinst-code-media"
     }
   ],
+  "ai": {
+    "binding": "AI"
+  },
   "triggers": {
     "crons": ["*/5 * * * *"]
   }

@@ -1388,7 +1388,7 @@ async function handleApi(request, url, env) {
       return method === 'POST' ? modifyMailMessage(request, env) : methodNotAllowed();
     }
     if (route === 'mail/translate') {
-      return method === 'POST' ? translateMailContent(request) : methodNotAllowed();
+      return method === 'POST' ? translateMailContent(request, env) : methodNotAllowed();
     }
 
     return jsonResponse({ error: 'Admin OS endpoint not found' }, 404);
