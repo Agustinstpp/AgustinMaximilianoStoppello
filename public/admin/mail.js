@@ -684,7 +684,7 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
               if (banner) {
                 banner.style.display = 'flex';
                 banner.innerHTML = `
-                  <span>Traducido automáticamente (${esc((res.detectedLang || 'auto').toUpperCase())} → <strong>${esc(langNames[targetLang] || targetLang)}</strong>)</span>
+                  <span>${esc(res.poweredBy || 'Yvy · Smart Techs IA')} · Traducido a <strong>${esc(langNames[targetLang] || targetLang)}</strong></span>
                   <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="mr-show-orig">Ver original</button>
                 `;
                 document.getElementById('mr-show-orig').onclick = renderOriginalBody;

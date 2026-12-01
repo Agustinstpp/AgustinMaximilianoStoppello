@@ -791,36 +791,74 @@ export async function translateMailContent(request, env) {
     return json({ error: 'No hay texto para traducir' }, 400);
   }
 
-  // Provider 0 (Native Edge): Cloudflare Workers AI — fast, reliable, never IP-blocked
+  const parseAiTranslation = (out) => {
+    const clean = String(out || '').trim();
+    if (!clean) return null;
+    const sepIdx = clean.indexOf('---BODY---');
+    let trSubj = subject;
+    let trBody = clean;
+    if (sepIdx !== -1) {
+      trSubj = clean.slice(0, sepIdx).replace(/^SUBJECT:\s*/i, '').trim() || subject;
+      trBody = clean.slice(sepIdx + '---BODY---'.length).trim();
+    }
+    return { subject: trSubj, text: trBody };
+  };
+
+  const targetName = langNames[targetLang] || 'Spanish';
+  const systemPrompt = `Sos Yvy, la IA oficial de Smart Techs Argentina actuando como traductora precisa de correos electrónicos. Traducí el correo al idioma ${targetName} de forma natural y fiel. Conservá saltos de línea, URLs, nombres propios y estructura. Respondé ÚNICAMENTE con este formato exacto:\nSUBJECT: <asunto traducido>\n---BODY---\n<cuerpo traducido>`;
+  const payloadText = `SUBJECT: ${subject}\n---BODY---\n${rawText}`;
+
+  // Provider 0 (Primary): Smart Techs official AI Worker ("yvyspace" via Service Binding)
+  if (env?.YVY) {
+    try {
+      const yvyRes = await env.YVY.fetch('https://yvyspace.internal/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemPrompt,
+          messages: [{ role: 'user', content: payloadText }],
+          model: '@cf/meta/llama-3.1-8b-instruct-fast',
+        }),
+      });
+      if (yvyRes.ok) {
+        const yvyData = await yvyRes.json();
+        const rawOut = yvyData?.reply || yvyData?.response || yvyData?.text || yvyData?.message || '';
+        const parsed = parseAiTranslation(rawOut);
+        if (parsed && parsed.text) {
+          return json({
+            ok: true,
+            poweredBy: 'Yvy · Smart Techs IA',
+            detectedLang: 'auto',
+            targetLang,
+            subject: parsed.subject,
+            text: parsed.text,
+          });
+        }
+      }
+    } catch {
+      // Fall through to direct Workers AI / HTTP fallbacks
+    }
+  }
+
+  // Provider 1 (Direct Edge Fallback): Cloudflare Workers AI
   if (env?.AI) {
     try {
-      const targetName = langNames[targetLang] || 'Spanish';
-      const payloadText = `SUBJECT: ${subject}\n---BODY---\n${rawText}`;
       const aiRes = await env.AI.run('@cf/meta/llama-3.1-8b-instruct-fast', {
         messages: [
-          {
-            role: 'system',
-            content: `You are a precise email translator. Translate the user's email into natural ${targetName}. Preserve line breaks, URLs, names, and formatting. Output ONLY in this exact format:\nSUBJECT: <translated subject>\n---BODY---\n<translated body>`,
-          },
+          { role: 'system', content: systemPrompt },
           { role: 'user', content: payloadText },
         ],
         max_tokens: 2048,
       });
-      const out = String(aiRes?.response || '').trim();
-      if (out) {
-        const sepIdx = out.indexOf('---BODY---');
-        let trSubj = subject;
-        let trBody = out;
-        if (sepIdx !== -1) {
-          trSubj = out.slice(0, sepIdx).replace(/^SUBJECT:\s*/i, '').trim() || subject;
-          trBody = out.slice(sepIdx + '---BODY---'.length).trim();
-        }
+      const parsed = parseAiTranslation(aiRes?.response || '');
+      if (parsed && parsed.text) {
         return json({
           ok: true,
+          poweredBy: 'Yvy · Smart Techs IA',
           detectedLang: 'auto',
           targetLang,
-          subject: trSubj,
-          text: trBody,
+          subject: parsed.subject,
+          text: parsed.text,
         });
       }
     } catch {

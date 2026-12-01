@@ -32,6 +32,12 @@
   "ai": {
     "binding": "AI"
   },
+  "services": [
+    {
+      "binding": "YVY",
+      "service": "yvyspace"
+    }
+  ],
   "triggers": {
     "crons": ["*/5 * * * *"]
   }
