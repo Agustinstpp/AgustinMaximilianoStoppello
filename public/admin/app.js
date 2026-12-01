@@ -1486,6 +1486,10 @@ async function navigateTo(view, pageId = null) {
         await refreshSidebarData();
         navigateTo('page', pid);
       },
+      onNavigate: async (targetView, pid = null) => {
+        await refreshSidebarData();
+        navigateTo(targetView, pid);
+      },
     });
   }
   if (view === 'projects') return renderProjectsView(container, topbarRight, openModal);

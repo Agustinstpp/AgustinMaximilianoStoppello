@@ -59,6 +59,163 @@ export async function deleteYvyChat(chatId, env) {
   return json({ ok: true, id: chatId });
 }
 
+async function buildLiveWorkspaceContext(env) {
+  const nowAr = new Date().toLocaleString('es-AR', {
+    timeZone: 'America/Argentina/Buenos_Aires',
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+
+  try {
+    const [todosRes, eventsRes, postsRes, projectsRes, notesRes, commentsRes, statsRes] = await env.DB.batch([
+      env.DB.prepare(
+        `SELECT id, task, status, priority, due_date, category, github_repo, github_issue_number
+         FROM todos WHERE is_completed = 0
+         ORDER BY CASE priority WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, id DESC
+         LIMIT 20`
+      ),
+      env.DB.prepare(
+        `SELECT id, title, start_at, description FROM calendar_events
+         WHERE start_at >= datetime('now', '-1 day')
+         ORDER BY start_at ASC LIMIT 10`
+      ),
+      env.DB.prepare('SELECT id, title, is_visible, created_at FROM posts ORDER BY id DESC LIMIT 10'),
+      env.DB.prepare('SELECT id, title, category, is_visible FROM projects ORDER BY id DESC LIMIT 10'),
+      env.DB.prepare('SELECT id, title, updated_at FROM workspace_pages ORDER BY updated_at DESC LIMIT 12'),
+      env.DB.prepare(
+        `SELECT c.id, c.content, c.kind, c.target_type, u.full_name, u.alias_tag, c.created_at
+         FROM blog_comments c JOIN blog_users u ON u.id = c.user_id
+         WHERE u.is_admin = 0
+         ORDER BY c.id DESC LIMIT 8`
+      ),
+      env.DB.prepare(
+        `SELECT SUM(CASE WHEN event_type = 'pageview' THEN 1 ELSE 0 END) AS pv,
+                COUNT(DISTINCT session_id) AS ses
+         FROM analytics_events WHERE created_at >= datetime('now', '-7 days')`
+      ),
+    ]);
+
+    const todos = todosRes.results || [];
+    const events = eventsRes.results || [];
+    const posts = postsRes.results || [];
+    const projects = projectsRes.results || [];
+    const notes = notesRes.results || [];
+    const comments = commentsRes.results || [];
+    const st = statsRes.results?.[0] || {};
+
+    return [
+      `FECHA Y HORA ACTUAL (Argentina): ${nowAr}`,
+      `TRÁFICO DEL SITIO (últimos 7 días): ${st.pv || 0} visitas, ${st.ses || 0} sesiones únicas.`,
+      `TAREAS E ISSUES ABIERTOS (${todos.length}):\n${
+        todos.length
+          ? todos
+              .map(
+                (t) =>
+                  `- [ID:${t.id}] (${t.priority || 'medium'}/${t.status || 'todo'}) ${t.task}${t.github_repo ? ` [${t.github_repo.split('/').pop()} #${t.github_issue_number}]` : ''}${t.due_date ? ` · vence ${t.due_date}` : ''}`
+              )
+              .join('\n')
+          : '- Sin tareas pendientes.'
+      }`,
+      `PRÓXIMOS EVENTOS DE AGENDA (${events.length}):\n${
+        events.length ? events.map((e) => `- ${e.start_at}: ${e.title}`).join('\n') : '- Sin eventos próximos.'
+      }`,
+      `ARTÍCULOS DEL BLOG (${posts.length}):\n${
+        posts.length ? posts.map((p) => `- [ID:${p.id}] ${p.title} (${p.is_visible ? 'Publicado' : 'Borrador'})`).join('\n') : '- Ninguno.'
+      }`,
+      `PROYECTOS (${projects.length}):\n${
+        projects.length ? projects.map((p) => `- ${p.title} (${p.category || 'General'})`).join('\n') : '- Ninguno.'
+      }`,
+      `NOTAS RECIENTES (${notes.length}): ${notes.map((n) => n.title).join(', ') || 'Ninguna'}`,
+      `ÚLTIMOS COMENTARIOS DE LECTORES (${comments.length}):\n${
+        comments.length
+          ? comments.map((c) => `- ${c.alias_tag || c.full_name} (${c.kind}): "${String(c.content).slice(0, 120)}"`).join('\n')
+          : '- Sin comentarios recientes.'
+      }`,
+    ].join('\n\n');
+  } catch {
+    return `FECHA Y HORA ACTUAL (Argentina): ${nowAr}`;
+  }
+}
+
+async function executeYvyActions(rawReply, env) {
+  const executed = [];
+  const actionRegex = /\[\[ACTION:(\{[\s\S]*?\})\]\]/g;
+  let match;
+
+  while ((match = actionRegex.exec(rawReply)) !== null) {
+    try {
+      const act = JSON.parse(match[1]);
+      if (act.type === 'create_todo' && act.title) {
+        const prio = ['high', 'medium', 'low'].includes(act.priority) ? act.priority : 'medium';
+        const row = await env.DB.prepare(
+          `INSERT INTO todos (task, is_completed, status, priority, due_date, category, notes)
+           VALUES (?, 0, 'todo', ?, ?, ?, ?) RETURNING id, task`
+        )
+          .bind(
+            String(act.title).slice(0, 240),
+            prio,
+            act.due_date || null,
+            act.category || 'Yvy IA',
+            act.notes || null
+          )
+          .first();
+        if (row) executed.push({ type: 'create_todo', label: `Tarea creada: ${row.task}`, view: 'tasks' });
+      } else if (act.type === 'complete_todo' && act.id) {
+        const row = await env.DB.prepare(
+          `UPDATE todos SET is_completed = 1, status = 'done', updated_at = datetime('now') WHERE id = ? RETURNING id, task`
+        )
+          .bind(Number(act.id))
+          .first();
+        if (row) executed.push({ type: 'complete_todo', label: `Tarea completada: ${row.task}`, view: 'tasks' });
+      } else if (act.type === 'create_event' && act.title && act.start_at) {
+        const id = crypto.randomUUID();
+        await env.DB.prepare(
+          `INSERT INTO calendar_events (id, title, description, start_at, end_at, color)
+           VALUES (?, ?, ?, ?, ?, '#c8f31d')`
+        )
+          .bind(id, String(act.title).slice(0, 200), act.description || null, act.start_at, act.end_at || act.start_at)
+          .run();
+        executed.push({ type: 'create_event', label: `Evento agendado: ${act.title}`, view: 'calendar' });
+      } else if (act.type === 'create_note' && act.title) {
+        const id = crypto.randomUUID();
+        const blocks = JSON.stringify([
+          { id: 'b1', type: 'paragraph', content: String(act.content || '').slice(0, 10000) },
+        ]);
+        await env.DB.prepare(
+          `INSERT INTO workspace_pages (id, title, icon, blocks) VALUES (?, ?, 'sparkles', ?)`
+        )
+          .bind(id, String(act.title).slice(0, 180), blocks)
+          .run();
+        executed.push({ type: 'create_note', label: `Nota creada: ${act.title}`, view: 'page', pageId: id });
+      } else if (act.type === 'create_blog_draft' && act.title && act.content) {
+        const tagsJson = JSON.stringify(Array.isArray(act.tags) ? act.tags : ['IA', 'Tecnología']);
+        const row = await env.DB.prepare(
+          `INSERT INTO posts (title, content, author, summary, tags, is_visible)
+           VALUES (?, ?, 'Agustín Stoppello', ?, ?, 0) RETURNING id, title`
+        )
+          .bind(
+            String(act.title).slice(0, 200),
+            String(act.content).slice(0, 25000),
+            String(act.summary || '').slice(0, 400) || null,
+            tagsJson
+          )
+          .first();
+        if (row) executed.push({ type: 'create_blog_draft', label: `Borrador de Blog creado: ${row.title}`, view: 'posts' });
+      }
+    } catch (err) {
+      console.error('Yvy action parse/exec error:', err);
+    }
+  }
+
+  const cleanReply = rawReply.replace(actionRegex, '').replace(/\n{3,}/g, '\n\n').trim();
+  return { cleanReply, executed };
+}
+
 export async function sendYvyChatMessage(chatId, request, env) {
   const body = await readJson(request);
   const content = String(body.content || '').trim().slice(0, 12000);
@@ -86,18 +243,35 @@ export async function sendYvyChatMessage(chatId, request, env) {
     nextTitle = userText.replace(/\s+/g, ' ').slice(0, 56) + (userText.length > 56 ? '…' : '');
   }
 
-  // Fetch recent conversation history (last 20 turns)
-  const { results: histRows } = await env.DB.prepare(
-    'SELECT role, content FROM yvy_messages WHERE chat_id = ? ORDER BY id DESC LIMIT 20'
-  )
-    .bind(chatId)
-    .all();
+  // Fetch recent conversation history + live workspace context in parallel
+  const [{ results: histRows }, liveWorkspaceCtx] = await Promise.all([
+    env.DB.prepare('SELECT role, content FROM yvy_messages WHERE chat_id = ? ORDER BY id DESC LIMIT 20')
+      .bind(chatId)
+      .all(),
+    buildLiveWorkspaceContext(env),
+  ]);
 
   const messages = (histRows || [])
     .reverse()
     .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }));
 
-  let replyText = '';
+  const systemPrompt = `Sos Yvy, la asistente oficial de inteligencia artificial de Smart Techs Argentina integrada dentro del sistema privado de Agustín Stoppello (agustinst.code).
+Tenés acceso en tiempo real a las tareas, issues de GitHub, calendario, artículos del blog, proyectos, notas, comentarios de lectores y estadísticas de Agustín.
+Respondé de forma clara, proactiva, amigable (español de Argentina) y usando Markdown limpio.
+
+DATOS EN VIVO DEL SISTEMA DE AGUSTÍN:
+${liveWorkspaceCtx}
+
+ACCIONES QUE PODÉS EJECUTAR EN EL SISTEMA:
+Cuando Agustín te pida explícitamente crear o completar una tarea, agendar un evento, crear una nota o guardar un borrador de artículo para el blog, incluí al final de tu respuesta uno o más bloques con este formato EXACTO (JSON válido en una sola línea):
+- Crear tarea: [[ACTION:{"type":"create_todo","title":"...","priority":"high|medium|low","due_date":"YYYY-MM-DD","notes":"..."}]]
+- Completar tarea existente (usando su ID): [[ACTION:{"type":"complete_todo","id":123}]]
+- Agendar evento: [[ACTION:{"type":"create_event","title":"...","start_at":"YYYY-MM-DDTHH:MM:00-03:00","description":"..."}]]
+- Crear nota en Mis Notas: [[ACTION:{"type":"create_note","title":"...","content":"..."}]]
+- Crear borrador en el Blog (oculto para revisar): [[ACTION:{"type":"create_blog_draft","title":"...","summary":"...","content":"...markdown...","tags":["..."]}]]
+Solo usá [[ACTION:...]] cuando el usuario realmente pida crear/guardar/completar algo.`;
+
+  let rawReply = '';
 
   // Primary: Smart Techs official AI Worker ("yvyspace") via Service Binding
   if (env?.YVY) {
@@ -106,6 +280,7 @@ export async function sendYvyChatMessage(chatId, request, env) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          systemPrompt,
           messages,
           model,
           ...(attachment ? { attachment } : {}),
@@ -113,7 +288,7 @@ export async function sendYvyChatMessage(chatId, request, env) {
       });
       if (yvyRes.ok) {
         const yvyData = await yvyRes.json();
-        replyText = String(yvyData?.reply || yvyData?.response || yvyData?.text || yvyData?.message || '').trim();
+        rawReply = String(yvyData?.reply || yvyData?.response || yvyData?.text || yvyData?.message || '').trim();
       }
     } catch (err) {
       console.error('YVY service binding error:', err);
@@ -121,33 +296,29 @@ export async function sendYvyChatMessage(chatId, request, env) {
   }
 
   // Fallback: direct Workers AI
-  if (!replyText && env?.AI) {
+  if (!rawReply && env?.AI) {
     try {
       const aiRes = await env.AI.run('@cf/meta/llama-3.1-8b-instruct-fast', {
-        messages: [
-          {
-            role: 'system',
-            content:
-              'Sos Yvy, la asistente oficial de inteligencia artificial de Smart Techs Argentina. Respondé de forma clara, útil y amigable en español (tono de Argentina). Usá Markdown limpio para títulos, listas y bloques de código.',
-          },
-          ...messages,
-        ],
+        messages: [{ role: 'system', content: systemPrompt }, ...messages],
         max_tokens: 2048,
       });
-      replyText = String(aiRes?.response || '').trim();
+      rawReply = String(aiRes?.response || '').trim();
     } catch (err) {
       console.error('Direct Workers AI fallback error:', err);
     }
   }
 
-  if (!replyText) {
-    replyText = 'Hubo una intermitencia temporal al conectar con Yvy. Intentá enviar tu mensaje nuevamente.';
+  if (!rawReply) {
+    rawReply = 'Hubo una intermitencia temporal al conectar con Yvy. Intentá enviar tu mensaje nuevamente.';
   }
+
+  const { cleanReply, executed } = await executeYvyActions(rawReply, env);
+  const finalReply = cleanReply || (executed.length ? 'Listo, ya ejecuté los cambios en tu sistema.' : rawReply);
 
   const assistantMsg = await env.DB.prepare(
     `INSERT INTO yvy_messages (chat_id, role, content) VALUES (?, 'assistant', ?) RETURNING *`
   )
-    .bind(chatId, replyText)
+    .bind(chatId, finalReply)
     .first();
 
   await env.DB.prepare(
@@ -161,5 +332,6 @@ export async function sendYvyChatMessage(chatId, request, env) {
     chatTitle: nextTitle,
     userMessage: userMsg,
     assistantMessage: assistantMsg,
+    executedActions: executed,
   });
 }

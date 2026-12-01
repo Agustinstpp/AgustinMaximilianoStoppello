@@ -4,32 +4,32 @@ import { api, esc, toast, fmtDateTime, invalidateApiCache } from './api.js';
 import { icon } from './icons.js';
 
 const MODELS = [
-  { id: '@cf/meta/llama-3.1-8b-instruct-fast', label: 'Yvy Rápida (Llama 3.1)' },
-  { id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', label: 'Yvy Pro (Llama 3.3 70B)' },
-  { id: '@cf/qwen/qwen2.5-coder-32b-instruct', label: 'Yvy Código (Qwen 2.5 Coder)' },
-  { id: '@cf/meta/llama-3.2-11b-vision-instruct', label: 'Yvy Visión (Imágenes)' },
+  { id: '@cf/meta/llama-3.1-8b-instruct-fast', label: 'Yvy Flash' },
+  { id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', label: 'Yvy Pro' },
+  { id: '@cf/qwen/qwen2.5-coder-32b-instruct', label: 'Yvy Code' },
+  { id: '@cf/meta/llama-3.2-11b-vision-instruct', label: 'Yvy Vision' },
 ];
 
 const SUGGESTIONS = [
   {
-    icon: 'mail',
-    title: 'Redactar un correo',
-    prompt: 'Ayudame a redactar un correo profesional y cercano para presentar una propuesta de desarrollo web de Smart Techs a un nuevo cliente.',
-  },
-  {
-    icon: 'code',
-    title: 'Revisar o escribir código',
-    prompt: 'Necesito optimizar una función en JavaScript / Cloudflare Workers. Te voy a pasar el código para que lo analices y propongas mejoras.',
+    icon: 'checkSquare',
+    title: 'Resumir mis tareas y agenda',
+    prompt: 'Haceme un resumen de mis tareas e issues más urgentes, próximos eventos de agenda y últimos comentarios de lectores en mi blog.',
   },
   {
     icon: 'penTool',
-    title: 'Idea para el Blog',
-    prompt: 'Dame 5 ideas de artículos técnicos interesantes para mi blog agustinst.code sobre desarrollo web moderno, UX/UI y automatización.',
+    title: 'Crear borrador para el Blog',
+    prompt: 'Redactá un artículo interesante para mi blog agustinst.code sobre automatización y desarrollo moderno, y guardalo como borrador en el Blog.',
   },
   {
-    icon: 'sparkles',
-    title: 'Planificar mi semana',
-    prompt: 'Ayudame a organizar mis prioridades de la semana entre desarrollo de productos en Smart Techs, facultad y contenido.',
+    icon: 'calendar',
+    title: 'Crear tarea o agendar evento',
+    prompt: 'Creame una tarea de prioridad alta para revisar los pendientes de Smart Techs esta semana.',
+  },
+  {
+    icon: 'code',
+    title: 'Asistencia en código o correos',
+    prompt: 'Ayudame a redactar un correo profesional para un cliente o analizar un bloque de código que te voy a pasar.',
   },
 ];
 
@@ -120,7 +120,7 @@ function renderChatMarkdown(raw) {
   return { html: `<div class="ghi-md yvy-md">${html.join('')}</div>`, codeBlocks };
 }
 
-export async function renderYvyChatView(container, topbarRight, { onOpenPage } = {}) {
+export async function renderYvyChatView(container, topbarRight, { onOpenPage, onNavigate } = {}) {
   container.classList.add('os-content--flush');
 
   let chats = [];
@@ -245,7 +245,14 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage } =
       // Replace optimistic message & append Yvy reply
       messages = messages.filter((m) => !String(m.id).startsWith('tmp-'));
       if (res.userMessage) messages.push(res.userMessage);
-      if (res.assistantMessage) messages.push(res.assistantMessage);
+      if (res.assistantMessage) {
+        if (Array.isArray(res.executedActions) && res.executedActions.length) {
+          res.assistantMessage._actions = res.executedActions;
+          invalidateApiCache();
+          toast(`Yvy ejecutó ${res.executedActions.length} acción(es) en tu sistema`);
+        }
+        messages.push(res.assistantMessage);
+      }
 
       const chatItem = chats.find((c) => c.id === activeChatId);
       if (chatItem && res.chatTitle) {
@@ -386,6 +393,18 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage } =
               <span style="font-size:11px;color:var(--os-text-3);">${m.created_at ? fmtDateTime(m.created_at) : ''}</span>
             </div>
             ${md.html}
+            ${
+              Array.isArray(m._actions) && m._actions.length
+                ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+                     ${m._actions
+                       .map(
+                         (a) =>
+                           `<button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" data-yvy-go-view="${esc(a.view)}" data-yvy-go-page="${esc(a.pageId || '')}">✓ ${esc(a.label)} →</button>`
+                       )
+                       .join('')}
+                   </div>`
+                : ''
+            }
             <div class="yvy-ai-actions">
               <button type="button" class="os-btn os-btn-ghost os-btn-sm" data-yvy-copy="${idx}">Copiar</button>
               <button type="button" class="os-btn os-btn-ghost os-btn-sm" data-yvy-speak="${idx}">${icon('volume', 13)} Escuchar</button>
@@ -537,6 +556,12 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage } =
         });
         toast('Guardado en Mis Notas');
         if (onOpenPage && page?.id) onOpenPage(page.id);
+      };
+    });
+
+    container.querySelectorAll('[data-yvy-go-view]').forEach((btn) => {
+      btn.onclick = () => {
+        if (onNavigate) onNavigate(btn.dataset.yvyGoView, btn.dataset.yvyGoPage || null);
       };
     });
 
