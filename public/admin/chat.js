@@ -1,0 +1,583 @@
+// Gemini-style Yvy IA Chat View (Smart Techs Official AI via yvyspace Worker)
+
+import { api, esc, toast, fmtDateTime, invalidateApiCache } from './api.js';
+import { icon } from './icons.js';
+
+const MODELS = [
+  { id: '@cf/meta/llama-3.1-8b-instruct-fast', label: 'Yvy Rápida (Llama 3.1)' },
+  { id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', label: 'Yvy Pro (Llama 3.3 70B)' },
+  { id: '@cf/qwen/qwen2.5-coder-32b-instruct', label: 'Yvy Código (Qwen 2.5 Coder)' },
+  { id: '@cf/meta/llama-3.2-11b-vision-instruct', label: 'Yvy Visión (Imágenes)' },
+];
+
+const SUGGESTIONS = [
+  {
+    icon: 'mail',
+    title: 'Redactar un correo',
+    prompt: 'Ayudame a redactar un correo profesional y cercano para presentar una propuesta de desarrollo web de Smart Techs a un nuevo cliente.',
+  },
+  {
+    icon: 'code',
+    title: 'Revisar o escribir código',
+    prompt: 'Necesito optimizar una función en JavaScript / Cloudflare Workers. Te voy a pasar el código para que lo analices y propongas mejoras.',
+  },
+  {
+    icon: 'penTool',
+    title: 'Idea para el Blog',
+    prompt: 'Dame 5 ideas de artículos técnicos interesantes para mi blog agustinst.code sobre desarrollo web moderno, UX/UI y automatización.',
+  },
+  {
+    icon: 'sparkles',
+    title: 'Planificar mi semana',
+    prompt: 'Ayudame a organizar mis prioridades de la semana entre desarrollo de productos en Smart Techs, facultad y contenido.',
+  },
+];
+
+function renderChatMarkdown(raw) {
+  const text = String(raw || '').replace(/\r\n/g, '\n').trim();
+  if (!text) return '';
+
+  const codeBlocks = [];
+  const placeholderText = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    const cleanCode = code.replace(/\n$/, '');
+    codeBlocks.push(
+      `<div class="yvy-code-block">
+         <div class="yvy-code-head">
+           <span>${esc(lang || 'código')}</span>
+           <button type="button" class="os-btn os-btn-ghost os-btn-sm" data-copy-code="${idx}" style="padding:2px 8px;font-size:11px;">Copiar</button>
+         </div>
+         <pre><code>${esc(cleanCode)}</code></pre>
+       </div>`
+    );
+    return `@@YVYCODE_${idx}@@`;
+  });
+
+  const formatInline = (s) => {
+    let out = esc(s);
+    out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    out = out.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+    out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+    return out;
+  };
+
+  const lines = placeholderText.split('\n');
+  const html = [];
+  let inUl = false;
+  let inOl = false;
+
+  const closeLists = () => {
+    if (inUl) { html.push('</ul>'); inUl = false; }
+    if (inOl) { html.push('</ol>'); inOl = false; }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const cb = trimmed.match(/^@@YVYCODE_(\d+)@@$/);
+    if (cb) {
+      closeLists();
+      html.push(codeBlocks[Number(cb[1])]);
+      continue;
+    }
+    if (!trimmed) { closeLists(); continue; }
+    if (/^---+$|^\*\*\*+$/.test(trimmed)) {
+      closeLists();
+      html.push('<hr style="border:none;border-top:1px solid var(--os-border);margin:12px 0;">');
+      continue;
+    }
+    const h = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (h) {
+      closeLists();
+      html.push(`<h${h[1].length}>${formatInline(h[2])}</h${h[1].length}>`);
+      continue;
+    }
+    const bq = trimmed.match(/^>\s?(.*)$/);
+    if (bq) {
+      closeLists();
+      html.push(`<blockquote>${formatInline(bq[1])}</blockquote>`);
+      continue;
+    }
+    const ul = trimmed.match(/^[-*•]\s+(.+)$/);
+    if (ul) {
+      if (inOl) { html.push('</ol>'); inOl = false; }
+      if (!inUl) { html.push('<ul>'); inUl = true; }
+      html.push(`<li>${formatInline(ul[1])}</li>`);
+      continue;
+    }
+    const ol = trimmed.match(/^\d+\.\s+(.+)$/);
+    if (ol) {
+      if (inUl) { html.push('</ul>'); inUl = false; }
+      if (!inOl) { html.push('<ol>'); inOl = true; }
+      html.push(`<li>${formatInline(ol[1])}</li>`);
+      continue;
+    }
+    closeLists();
+    html.push(`<p>${formatInline(trimmed)}</p>`);
+  }
+  closeLists();
+  return { html: `<div class="ghi-md yvy-md">${html.join('')}</div>`, codeBlocks };
+}
+
+export async function renderYvyChatView(container, topbarRight, { onOpenPage } = {}) {
+  container.classList.add('os-content--flush');
+
+  let chats = [];
+  let activeChatId = null;
+  let messages = [];
+  let selectedModel = MODELS[0].id;
+  let pendingAttachment = null; // { name, type, data }
+  let isSending = false;
+  let isListening = false;
+  let recognition = null;
+  let mobileHistoryOpen = false;
+
+  topbarRight.innerHTML = `
+    <button type="button" class="os-btn os-btn-sm os-btn-pill yvy-mobile-hist-btn" id="yvy-toggle-hist">${icon('list', 14)} Historial</button>
+    <select class="gtask-filter-select" id="yvy-model-select" title="Modelo de Yvy IA">
+      ${MODELS.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('')}
+    </select>
+    <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="yvy-new-chat-top">${icon('plus', 14)} Nuevo chat</button>
+  `;
+
+  function speakText(text) {
+    if (!('speechSynthesis' in window)) {
+      toast('Tu navegador no soporta lectura en voz alta', 'err');
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const clean = String(text || '').replace(/```[\s\S]*?```/g, ' bloque de código ').replace(/[#*_`]/g, '');
+    const utter = new SpeechSynthesisUtterance(clean);
+    utter.lang = 'es-AR';
+    utter.rate = 1.04;
+    window.speechSynthesis.speak(utter);
+    toast('Leyendo respuesta…');
+  }
+
+  async function loadChats() {
+    const res = await api('/api/yvy/chats', { cache: false }).catch(() => ({ chats: [] }));
+    chats = res.chats || [];
+  }
+
+  async function openChat(id) {
+    activeChatId = id;
+    mobileHistoryOpen = false;
+    if (!id) {
+      messages = [];
+      render();
+      return;
+    }
+    try {
+      const res = await api(`/api/yvy/chats/${encodeURIComponent(id)}`, { cache: false });
+      messages = res.messages || [];
+      if (res.chat?.model) {
+        selectedModel = res.chat.model;
+        const sel = document.getElementById('yvy-model-select');
+        if (sel) sel.value = selectedModel;
+      }
+      render();
+      scrollToBottom();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  }
+
+  function scrollToBottom() {
+    requestAnimationFrame(() => {
+      const scroller = document.getElementById('yvy-messages-scroll');
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    });
+  }
+
+  async function handleSend(prefillText = null) {
+    if (isSending) return;
+    const inp = document.getElementById('yvy-input');
+    const text = (prefillText !== null ? prefillText : inp?.value || '').trim();
+    if (!text && !pendingAttachment) return;
+
+    isSending = true;
+    const attToSend = pendingAttachment;
+    pendingAttachment = null;
+    if (inp) {
+      inp.value = '';
+      inp.style.height = 'auto';
+    }
+
+    // Create chat on first message if none active
+    if (!activeChatId) {
+      try {
+        const created = await api('/api/yvy/chats', {
+          method: 'POST',
+          body: { title: 'Nuevo chat', model: selectedModel },
+        });
+        activeChatId = created.chat.id;
+        chats.unshift(created.chat);
+      } catch (err) {
+        isSending = false;
+        toast(err.message, 'err');
+        return;
+      }
+    }
+
+    // Optimistic user bubble
+    messages.push({
+      id: `tmp-${Date.now()}`,
+      role: 'user',
+      content: text || `Archivo adjunto: ${attToSend?.name}`,
+      attachment_name: attToSend?.name || null,
+      created_at: new Date().toISOString(),
+    });
+    render();
+    scrollToBottom();
+
+    try {
+      const res = await api(`/api/yvy/chats/${encodeURIComponent(activeChatId)}/send`, {
+        method: 'POST',
+        timeoutMs: 45000,
+        body: {
+          content: text,
+          model: selectedModel,
+          ...(attToSend ? { attachment: attToSend } : {}),
+        },
+      });
+
+      // Replace optimistic message & append Yvy reply
+      messages = messages.filter((m) => !String(m.id).startsWith('tmp-'));
+      if (res.userMessage) messages.push(res.userMessage);
+      if (res.assistantMessage) messages.push(res.assistantMessage);
+
+      const chatItem = chats.find((c) => c.id === activeChatId);
+      if (chatItem && res.chatTitle) {
+        chatItem.title = res.chatTitle;
+        chatItem.updated_at = new Date().toISOString();
+      }
+      invalidateApiCache('/api/yvy/chats');
+    } catch (err) {
+      toast(err.message || 'Error conectando con Yvy', 'err');
+      messages.push({
+        id: `err-${Date.now()}`,
+        role: 'assistant',
+        content: `No pude obtener respuesta en este momento (${err.message || 'error de red'}). Intentá nuevamente.`,
+        created_at: new Date().toISOString(),
+      });
+    } finally {
+      isSending = false;
+      render();
+      scrollToBottom();
+    }
+  }
+
+  function toggleVoiceInput() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      toast('Tu navegador no soporta dictado por voz', 'err');
+      return;
+    }
+    if (isListening && recognition) {
+      recognition.stop();
+      return;
+    }
+    recognition = new SpeechRec();
+    recognition.lang = 'es-AR';
+    recognition.interimResults = true;
+    recognition.continuous = false;
+
+    const inp = document.getElementById('yvy-input');
+    const baseText = inp ? inp.value : '';
+
+    recognition.onstart = () => {
+      isListening = true;
+      document.getElementById('yvy-btn-mic')?.classList.add('is-recording');
+      toast('Escuchando… hablá ahora');
+    };
+    recognition.onresult = (e) => {
+      let transcript = '';
+      for (let i = 0; i < e.results.length; i++) {
+        transcript += e.results[i][0].transcript;
+      }
+      if (inp) {
+        inp.value = (baseText ? `${baseText} ` : '') + transcript;
+        inp.style.height = 'auto';
+        inp.style.height = `${Math.min(180, inp.scrollHeight)}px`;
+      }
+    };
+    recognition.onerror = () => {
+      isListening = false;
+      document.getElementById('yvy-btn-mic')?.classList.remove('is-recording');
+    };
+    recognition.onend = () => {
+      isListening = false;
+      document.getElementById('yvy-btn-mic')?.classList.remove('is-recording');
+    };
+    recognition.start();
+  }
+
+  function pickAttachment() {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*,.pdf,.txt,.md,.js,.ts,.json,.html,.css,.py,.sql';
+    input.onchange = () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      if (file.size > 4 * 1024 * 1024) {
+        toast('El archivo supera el límite de 4 MB', 'err');
+        return;
+      }
+      const reader = new FileReader();
+      const isImg = file.type.startsWith('image/');
+      reader.onload = () => {
+        pendingAttachment = {
+          name: file.name,
+          type: isImg ? 'image' : file.type || 'text/plain',
+          data: reader.result,
+        };
+        if (isImg) {
+          selectedModel = '@cf/meta/llama-3.2-11b-vision-instruct';
+          const sel = document.getElementById('yvy-model-select');
+          if (sel) sel.value = selectedModel;
+        }
+        renderAttachmentBar();
+      };
+      if (isImg || file.type === 'application/pdf') reader.readAsDataURL(file);
+      else reader.readAsText(file);
+    };
+    input.click();
+  }
+
+  function renderAttachmentBar() {
+    const el = document.getElementById('yvy-att-bar');
+    if (!el) return;
+    if (!pendingAttachment) {
+      el.style.display = 'none';
+      el.innerHTML = '';
+      return;
+    }
+    el.style.display = 'flex';
+    el.innerHTML = `
+      <span class="os-pill os-pill--accent">${icon('paperclip', 12)} ${esc(pendingAttachment.name)}</span>
+      <button type="button" class="os-icon-action" id="yvy-att-remove" style="width:22px;height:22px;">×</button>
+    `;
+    document.getElementById('yvy-att-remove').onclick = () => {
+      pendingAttachment = null;
+      renderAttachmentBar();
+    };
+  }
+
+  function render() {
+    const renderedMsgs = messages.map((m, idx) => {
+      if (m.role === 'user') {
+        return `
+          <div class="yvy-msg yvy-msg--user">
+            <div class="yvy-bubble-user">
+              ${m.attachment_name ? `<div style="margin-bottom:6px;"><span class="os-pill os-pill--accent" style="font-size:10.5px;">${icon('paperclip', 11)} ${esc(m.attachment_name)}</span></div>` : ''}
+              <div style="white-space:pre-wrap;">${esc(m.content)}</div>
+            </div>
+          </div>`;
+      }
+      const md = renderChatMarkdown(m.content);
+      return `
+        <div class="yvy-msg yvy-msg--ai" data-msg-idx="${idx}">
+          <div class="yvy-ai-avatar" title="Yvy · Smart Techs IA">${icon('sparkles', 15)}</div>
+          <div class="yvy-ai-body">
+            <div class="yvy-ai-meta">
+              <strong>Yvy</strong>
+              <span class="os-pill" style="font-size:10px;">Smart Techs IA</span>
+              <span style="font-size:11px;color:var(--os-text-3);">${m.created_at ? fmtDateTime(m.created_at) : ''}</span>
+            </div>
+            ${md.html}
+            <div class="yvy-ai-actions">
+              <button type="button" class="os-btn os-btn-ghost os-btn-sm" data-yvy-copy="${idx}">Copiar</button>
+              <button type="button" class="os-btn os-btn-ghost os-btn-sm" data-yvy-speak="${idx}">${icon('volume', 13)} Escuchar</button>
+              <button type="button" class="os-btn os-btn-ghost os-btn-sm" data-yvy-note="${idx}">${icon('fileText', 13)} Guardar en Notas</button>
+            </div>
+          </div>
+        </div>`;
+    });
+
+    container.innerHTML = `
+      <div class="yvy-layout ${mobileHistoryOpen ? 'history-open' : ''}">
+        <aside class="yvy-sidebar">
+          <button type="button" class="os-btn os-btn-accent os-btn-pill" id="yvy-new-chat-side" style="width:100%;margin-bottom:12px;">
+            ${icon('plus', 14)} Nuevo chat
+          </button>
+          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--os-text-3);margin:4px 6px 8px;">Conversaciones (${chats.length})</div>
+          <div class="yvy-chat-list">
+            ${
+              chats.length
+                ? chats
+                    .map(
+                      (c) => `
+                    <div class="yvy-chat-item ${c.id === activeChatId ? 'active' : ''}" data-yvy-open="${esc(c.id)}">
+                      <span class="yvy-chat-item-title">${esc(c.title)}</span>
+                      <button type="button" class="os-icon-action is-danger yvy-chat-del" data-yvy-del="${esc(c.id)}" title="Borrar chat" style="width:22px;height:22px;">×</button>
+                    </div>`
+                    )
+                    .join('')
+                : `<div style="padding:10px 8px;font-size:12px;color:var(--os-text-3);">Empezá tu primer chat con Yvy.</div>`
+            }
+          </div>
+        </aside>
+
+        <section class="yvy-main">
+          <div id="yvy-messages-scroll" class="yvy-messages-scroll">
+            ${
+              messages.length
+                ? `<div class="yvy-thread">
+                     ${renderedMsgs.join('')}
+                     ${
+                       isSending
+                         ? `<div class="yvy-msg yvy-msg--ai">
+                              <div class="yvy-ai-avatar">${icon('sparkles', 15)}</div>
+                              <div class="yvy-ai-body">
+                                <div class="yvy-typing"><span></span><span></span><span></span><small style="margin-left:6px;color:var(--os-text-3);">Yvy está pensando…</small></div>
+                              </div>
+                            </div>`
+                         : ''
+                     }
+                   </div>`
+                : `<div class="yvy-welcome">
+                     <div class="yvy-welcome-orb">${icon('sparkles', 28)}</div>
+                     <h1 class="yvy-welcome-title">Hola, <span>Agustín</span></h1>
+                     <p class="yvy-welcome-sub">Soy <strong>Yvy</strong>, la IA oficial de Smart Techs. Preguntame lo que necesites, adjuntá archivos o hablame con el micrófono.</p>
+                     <div class="yvy-suggestions">
+                       ${SUGGESTIONS.map(
+                         (s, idx) => `
+                         <button type="button" class="yvy-suggestion-card" data-yvy-sugg="${idx}">
+                           <span class="yvy-suggestion-icon">${icon(s.icon, 16)}</span>
+                           <strong>${esc(s.title)}</strong>
+                           <span>${esc(s.prompt)}</span>
+                         </button>`
+                       ).join('')}
+                     </div>
+                   </div>`
+            }
+          </div>
+
+          <div class="yvy-composer-wrap">
+            <div class="yvy-composer">
+              <div id="yvy-att-bar" style="display:none;align-items:center;gap:6px;padding:0 4px 8px;"></div>
+              <textarea id="yvy-input" class="yvy-textarea" rows="1" placeholder="Preguntale a Yvy lo que quieras… (Enter para enviar)"></textarea>
+              <div class="yvy-composer-bar">
+                <div style="display:flex;align-items:center;gap:4px;">
+                  <button type="button" class="os-icon-action" id="yvy-btn-attach" title="Adjuntar imagen, PDF o código">${icon('paperclip', 16)}</button>
+                  <button type="button" class="os-icon-action ${isListening ? 'is-recording' : ''}" id="yvy-btn-mic" title="Hablar por micrófono (es-AR)">${icon('mic', 16)}</button>
+                </div>
+                <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="yvy-btn-send" ${isSending ? 'disabled' : ''}>
+                  ${icon('send', 14)} Enviar
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    `;
+
+    renderAttachmentBar();
+
+    // Wire events
+    document.getElementById('yvy-new-chat-side').onclick = () => openChat(null);
+    container.querySelectorAll('[data-yvy-open]').forEach((el) => {
+      el.onclick = (e) => {
+        if (e.target.closest('[data-yvy-del]')) return;
+        openChat(el.dataset.yvyOpen);
+      };
+    });
+    container.querySelectorAll('[data-yvy-del]').forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.yvyDel;
+        if (!confirm('¿Eliminar esta conversación?')) return;
+        await api(`/api/yvy/chats/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        chats = chats.filter((c) => c.id !== id);
+        if (activeChatId === id) {
+          activeChatId = null;
+          messages = [];
+        }
+        render();
+        toast('Chat eliminado');
+      };
+    });
+
+    container.querySelectorAll('[data-yvy-sugg]').forEach((btn) => {
+      btn.onclick = () => {
+        const s = SUGGESTIONS[Number(btn.dataset.yvySugg)];
+        if (s) handleSend(s.prompt);
+      };
+    });
+
+    container.querySelectorAll('[data-yvy-copy]').forEach((btn) => {
+      btn.onclick = async () => {
+        const m = messages[Number(btn.dataset.yvyCopy)];
+        if (m) {
+          await navigator.clipboard.writeText(m.content);
+          toast('Respuesta copiada');
+        }
+      };
+    });
+
+    container.querySelectorAll('[data-yvy-speak]').forEach((btn) => {
+      btn.onclick = () => {
+        const m = messages[Number(btn.dataset.yvySpeak)];
+        if (m) speakText(m.content);
+      };
+    });
+
+    container.querySelectorAll('[data-yvy-note]').forEach((btn) => {
+      btn.onclick = async () => {
+        const m = messages[Number(btn.dataset.yvyNote)];
+        if (!m) return;
+        const { page } = await api('/api/workspace/pages', {
+          method: 'POST',
+          body: {
+            title: `Yvy IA · ${chats.find((c) => c.id === activeChatId)?.title || 'Nota'}`,
+            icon: 'sparkles',
+            blocks: [{ id: 'y1', type: 'paragraph', content: m.content.slice(0, 6000) }],
+          },
+        });
+        toast('Guardado en Mis Notas');
+        if (onOpenPage && page?.id) onOpenPage(page.id);
+      };
+    });
+
+    container.querySelectorAll('[data-copy-code]').forEach((btn) => {
+      btn.onclick = async () => {
+        const codeEl = btn.closest('.yvy-code-block')?.querySelector('code');
+        if (codeEl) {
+          await navigator.clipboard.writeText(codeEl.textContent || '');
+          toast('Código copiado');
+        }
+      };
+    });
+
+    const inp = document.getElementById('yvy-input');
+    if (inp) {
+      inp.oninput = () => {
+        inp.style.height = 'auto';
+        inp.style.height = `${Math.min(180, inp.scrollHeight)}px`;
+      };
+      inp.onkeydown = (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          handleSend();
+        }
+      };
+    }
+
+    document.getElementById('yvy-btn-send').onclick = () => handleSend();
+    document.getElementById('yvy-btn-attach').onclick = pickAttachment;
+    document.getElementById('yvy-btn-mic').onclick = toggleVoiceInput;
+  }
+
+  document.getElementById('yvy-new-chat-top').onclick = () => openChat(null);
+  document.getElementById('yvy-toggle-hist').onclick = () => {
+    mobileHistoryOpen = !mobileHistoryOpen;
+    document.querySelector('.yvy-layout')?.classList.toggle('history-open', mobileHistoryOpen);
+  };
+  document.getElementById('yvy-model-select').onchange = (e) => {
+    selectedModel = e.target.value;
+  };
+
+  await loadChats();
+  render();
+}

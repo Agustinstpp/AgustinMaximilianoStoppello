@@ -6,6 +6,7 @@ import { renderWorkspacePageView } from './editor.js';
 import { renderCalendarView } from './calendar.js';
 import { renderMailView } from './mail.js';
 import { renderTasksView } from './tasks.js';
+import { renderYvyChatView } from './chat.js';
 import { initContextMenus } from './context-menu.js';
 import {
   renderProjectsView,
@@ -1401,6 +1402,7 @@ const VIEW_LABELS = {
   calendar: `${icon('calendar', 14)} Calendario`,
   mail: `${icon('mail', 14)} Correo`,
   tasks: `${icon('checkSquare', 14)} Tareas`,
+  chat: `${icon('sparkles', 14)} Chat IA · Yvy`,
   projects: `${icon('layers', 14)} Proyectos`,
   brands: `${icon('briefcase', 14)} Trabajos por Marca`,
   posts: `${icon('penTool', 14)} Blog`,
@@ -1478,6 +1480,14 @@ async function navigateTo(view, pageId = null) {
     });
   }
   if (view === 'tasks') return renderTasksView(container, topbarRight, openModal);
+  if (view === 'chat') {
+    return renderYvyChatView(container, topbarRight, {
+      onOpenPage: async (pid) => {
+        await refreshSidebarData();
+        navigateTo('page', pid);
+      },
+    });
+  }
   if (view === 'projects') return renderProjectsView(container, topbarRight, openModal);
   if (view === 'brands') return renderBrandsView(container, topbarRight, openModal);
   if (view === 'posts') return renderPostsView(container, topbarRight, openModal);
@@ -1749,6 +1759,10 @@ function openMoreSheet() {
       <button type="button" class="os-sheet-tile ${currentView === 'brands' ? 'active' : ''}" data-more-view="brands">
         ${icon('briefcase', 19)}
         <span>Marcas</span>
+      </button>
+      <button type="button" class="os-sheet-tile ${currentView === 'chat' ? 'active' : ''}" data-more-view="chat">
+        ${icon('sparkles', 19)}
+        <span>Chat IA · Yvy</span>
       </button>
       <button type="button" class="os-sheet-tile ${currentView === 'posts' ? 'active' : ''}" data-more-view="posts">
         ${icon('penTool', 19)}

@@ -77,6 +77,14 @@ import {
   handleDeletePushDevice,
 } from './push.js';
 
+import {
+  listYvyChats,
+  createYvyChat,
+  getYvyChat,
+  deleteYvyChat,
+  sendYvyChatMessage,
+} from './yvy-chat.js';
+
 const APP_VERSION = '3.3.0';
 
 const SECURITY_HEADERS = {
@@ -86,7 +94,7 @@ const SECURITY_HEADERS = {
   'X-Frame-Options': 'SAMEORIGIN',
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
-  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()',
+  'Permissions-Policy': 'camera=(), microphone=(self), geolocation=(), payment=(), usb=(), interest-cohort=()',
 };
 
 function withSecurityHeaders(response) {
@@ -1296,16 +1304,35 @@ async function handleApi(request, url, env) {
     return method === 'GET' ? handleGoogleCallback(url, env) : methodNotAllowed();
   }
 
-  // ─── Protected Admin OS Routes (Workspace, Calendar, Google, Mail, GitHub) ──
+  // ─── Protected Admin OS Routes (Workspace, Calendar, Google, Mail, GitHub, Yvy) ──
   if (
     route.startsWith('workspace') ||
     route.startsWith('calendar') ||
     route.startsWith('google') ||
     route.startsWith('mail') ||
-    route.startsWith('github')
+    route.startsWith('github') ||
+    route.startsWith('yvy')
   ) {
     const authErr = await requireAdmin(request, env);
     if (authErr) return authErr;
+
+    if (route === 'yvy/chats') {
+      if (method === 'GET') return listYvyChats(env);
+      if (method === 'POST') return createYvyChat(request, env);
+      return methodNotAllowed();
+    }
+    if (route.startsWith('yvy/chats/')) {
+      const rest = route.slice('yvy/chats/'.length).split('/');
+      const chatId = rest[0];
+      if (rest.length === 2 && rest[1] === 'send') {
+        return method === 'POST' ? sendYvyChatMessage(chatId, request, env) : methodNotAllowed();
+      }
+      if (rest.length === 1 && chatId) {
+        if (method === 'GET') return getYvyChat(chatId, env);
+        if (method === 'DELETE') return deleteYvyChat(chatId, env);
+        return methodNotAllowed();
+      }
+    }
 
     if (route === 'github/repos') {
       return method === 'GET' ? listGithubRepos(env) : methodNotAllowed();
