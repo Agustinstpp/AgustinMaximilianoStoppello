@@ -1,6 +1,8 @@
 // Pure Web Crypto RFC 8291 (aes128gcm) + RFC 8292 (VAPID ES256) Web Push for Cloudflare Workers
 // Works 24/7 on Android Chrome/Edge and iOS 16.4+ Safari PWAs (Added to Home Screen)
 
+import { getMailLiveStatus } from './google.js';
+
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -218,7 +220,72 @@ export async function handlePushTest(env) {
   return json({ ok: true, sent: res.sent });
 }
 
-// ─── Scheduled Cron Check for GitHub Issues Updates (24/7) ────────────────────
+// ─── Scheduled Cron Checks (GitHub Org/Repo Issues + Gmail Inbox 24/7) ────────
+
+async function fetchRecentGithubIssuesAcrossRepos(env, sinceIso) {
+  if (!env.GITHUB_TOKEN) return [];
+  const headers = {
+    Authorization: `Bearer ${env.GITHUB_TOKEN}`,
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'agustinst-code-admin',
+  };
+
+  const byId = new Map();
+  const ingest = (items, fallbackRepo = '') => {
+    for (const i of Array.isArray(items) ? items : []) {
+      if (!i || i.pull_request) continue;
+      if (sinceIso && i.updated_at && i.updated_at <= sinceIso) continue;
+      const repoName =
+        fallbackRepo ||
+        i.repository?.full_name ||
+        (i.repository_url ? i.repository_url.replace('https://api.github.com/repos/', '') : 'GitHub');
+      byId.set(i.id, {
+        id: i.id,
+        number: i.number,
+        title: i.title,
+        state: i.state,
+        repo: repoName,
+        repoShort: repoName.split('/').pop() || repoName,
+        updated_at: i.updated_at,
+        user: i.user?.login || '',
+      });
+    }
+  };
+
+  try {
+    // 1. Cross-repo assigned/created/mentioned issues + repos known in D1 todos (includes org repos like PeakSocial, ClubDeCampoLosNogales)
+    const [{ results: knownRepos }, directRes] = await Promise.all([
+      env.DB.prepare(
+        'SELECT DISTINCT github_repo FROM todos WHERE github_repo IS NOT NULL ORDER BY updated_at DESC LIMIT 10'
+      ).all(),
+      fetch(
+        `https://api.github.com/issues?filter=all&state=all&sort=updated&direction=desc&per_page=10${sinceIso ? `&since=${encodeURIComponent(sinceIso)}` : ''}`,
+        { headers }
+      ).catch(() => null),
+    ]);
+
+    if (directRes?.ok) {
+      ingest(await directRes.json());
+    }
+
+    const repos = (knownRepos || []).map((r) => r.github_repo).filter(Boolean);
+    await Promise.all(
+      repos.map(async (repoName) => {
+        try {
+          const r = await fetch(
+            `https://api.github.com/repos/${repoName}/issues?state=all&sort=updated&direction=desc&per_page=6${sinceIso ? `&since=${encodeURIComponent(sinceIso)}` : ''}`,
+            { headers }
+          );
+          if (r.ok) ingest(await r.json(), repoName);
+        } catch {}
+      })
+    );
+  } catch (err) {
+    console.error('GitHub live/cron check error:', err);
+  }
+
+  return Array.from(byId.values()).sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+}
 
 export async function checkGithubUpdatesForPush(env) {
   if (!env.GITHUB_TOKEN || !env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_JWK) return;
@@ -228,42 +295,24 @@ export async function checkGithubUpdatesForPush(env) {
 
   const kvRow = await env.DB.prepare(`SELECT value FROM system_kv WHERE key = 'gh_last_push_check'`).first();
   const nowIso = new Date().toISOString();
-  const sinceIso = kvRow?.value || new Date(Date.now() - 12 * 60000).toISOString();
+  const sinceIso = kvRow?.value || new Date(Date.now() - 8 * 60000).toISOString();
 
-  try {
-    const res = await fetch(
-      `https://api.github.com/issues?filter=all&state=all&sort=updated&direction=desc&since=${encodeURIComponent(sinceIso)}&per_page=10`,
-      {
-        headers: {
-          Authorization: `Bearer ${env.GITHUB_TOKEN}`,
-          Accept: 'application/vnd.github+json',
-          'User-Agent': 'agustinst-admin-os',
-        },
-      }
-    );
-    const items = await res.json();
-    if (res.ok && Array.isArray(items)) {
-      const updatedIssues = items.filter((i) => !i.pull_request && i.updated_at > sinceIso);
-      if (updatedIssues.length === 1) {
-        const i = updatedIssues[0];
-        const repoShort = (i.repository?.name || 'GitHub');
-        await sendPushToAllAdminDevices(env, {
-          title: `Issue actualizado · ${repoShort} #${i.number}`,
-          body: i.title,
-          url: '/admin.html#tasks',
-          tag: `gh-issue-${i.id}`,
-        });
-      } else if (updatedIssues.length > 1) {
-        await sendPushToAllAdminDevices(env, {
-          title: `${updatedIssues.length} issues actualizados en GitHub`,
-          body: updatedIssues.slice(0, 2).map((i) => `#${i.number} ${i.title}`).join(' · '),
-          url: '/admin.html#tasks',
-          tag: 'gh-issues-batch',
-        });
-      }
-    }
-  } catch (err) {
-    console.error('Cron GitHub check error:', err);
+  const updatedIssues = await fetchRecentGithubIssuesAcrossRepos(env, sinceIso);
+  if (updatedIssues.length === 1) {
+    const i = updatedIssues[0];
+    await sendPushToAllAdminDevices(env, {
+      title: `Issue actualizado · ${i.repoShort} #${i.number}`,
+      body: i.title,
+      url: '/admin.html#tasks',
+      tag: `gh-issue-${i.id}`,
+    });
+  } else if (updatedIssues.length > 1) {
+    await sendPushToAllAdminDevices(env, {
+      title: `${updatedIssues.length} issues actualizados en GitHub`,
+      body: updatedIssues.slice(0, 2).map((i) => `${i.repoShort} #${i.number} ${i.title}`).join(' · '),
+      url: '/admin.html#tasks',
+      tag: 'gh-issues-batch',
+    });
   }
 
   await env.DB.prepare(
@@ -271,4 +320,90 @@ export async function checkGithubUpdatesForPush(env) {
   )
     .bind(nowIso)
     .run();
+}
+
+export async function checkMailUpdatesForPush(env) {
+  if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_JWK) return;
+
+  const { results: subs } = await env.DB.prepare('SELECT id FROM push_subscriptions LIMIT 1').all();
+  if (!subs || !subs.length) return;
+
+  const mailStatus = await getMailLiveStatus(env);
+  if (!mailStatus.latest || !mailStatus.latest.id) return;
+
+  const kvRow = await env.DB.prepare(`SELECT value FROM system_kv WHERE key = 'mail_last_push_ts'`).first();
+  const lastTs = Number(kvRow?.value || 0);
+  const latestTs = Number(mailStatus.latest.internalDate || 0);
+
+  if (lastTs > 0 && latestTs > lastTs) {
+    const sender = String(mailStatus.latest.from || '').replace(/<.*>/, '').replace(/"/g, '').trim() || 'Nuevo correo';
+    await sendPushToAllAdminDevices(env, {
+      title: `Nuevo correo (${mailStatus.latest.accountLabel}) · ${sender}`,
+      body: mailStatus.latest.subject,
+      url: '/admin.html#mail',
+      tag: `mail-${mailStatus.latest.id}`,
+    });
+  }
+
+  if (latestTs > lastTs) {
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO system_kv (key, value, updated_at) VALUES ('mail_last_push_ts', ?, datetime('now'))`
+    )
+      .bind(String(latestTs))
+      .run();
+  }
+}
+
+export async function handleAdminLiveSummary(env) {
+  const [mailStatus, recentIssues, d1Stats] = await Promise.all([
+    getMailLiveStatus(env).catch(() => ({ unreadCount: 0, latest: null })),
+    fetchRecentGithubIssuesAcrossRepos(env, null).catch(() => []),
+    env.DB.batch([
+      env.DB.prepare('SELECT COUNT(*) AS cnt FROM todos WHERE is_completed = 0'),
+      env.DB.prepare(
+        `SELECT c.id, c.content, c.created_at, c.target_type, u.full_name, u.alias_tag, u.is_admin
+         FROM blog_comments c
+         JOIN blog_users u ON u.id = c.user_id
+         WHERE u.is_admin = 0
+         ORDER BY c.id DESC
+         LIMIT 1`
+      ),
+      env.DB.prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM blog_comments c
+         JOIN blog_users u ON u.id = c.user_id
+         WHERE u.is_admin = 0 AND c.parent_id IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM blog_comments r
+             JOIN blog_users ru ON ru.id = r.user_id
+             WHERE r.parent_id = c.id AND ru.is_admin = 1
+           )`
+      ),
+    ]).catch(() => [{ results: [] }, { results: [] }, { results: [] }]),
+  ]);
+
+  const openTasksCount = Number(d1Stats[0]?.results?.[0]?.cnt || 0);
+  const latestComment = d1Stats[1]?.results?.[0] || null;
+  const pendingCommentsCount = Number(d1Stats[2]?.results?.[0]?.cnt || 0);
+  const latestIssue = recentIssues[0] || null;
+
+  return json({
+    mail: mailStatus,
+    github: {
+      openTasksCount,
+      latest: latestIssue,
+    },
+    comments: {
+      pendingCount: pendingCommentsCount,
+      latest: latestComment
+        ? {
+            id: latestComment.id,
+            author: latestComment.alias_tag || latestComment.full_name,
+            content: String(latestComment.content || '').slice(0, 100),
+            target_type: latestComment.target_type,
+            created_at: latestComment.created_at,
+          }
+        : null,
+    },
+  });
 }

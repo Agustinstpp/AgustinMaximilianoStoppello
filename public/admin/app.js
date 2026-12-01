@@ -936,6 +936,152 @@ function startLiveClock() {
   setInterval(tick, 1000);
 }
 
+// ─── Global Real-Time Activity Watcher (Mail, GitHub Issues & Comments 24/7) ──
+
+let liveWatcherStarted = false;
+let liveSnapshot = {
+  initialized: false,
+  mailTs: 0,
+  issueKey: '',
+  commentId: 0,
+};
+
+function showLiveAlert({ iconName = 'sparkles', title, body, targetView }) {
+  document.querySelector('.os-live-alert')?.remove();
+  const el = document.createElement('div');
+  el.className = 'os-live-alert';
+  el.innerHTML = `
+    <span style="color:var(--os-accent);margin-top:2px;flex-shrink:0;">${icon(iconName, 17)}</span>
+    <div style="min-width:0;flex:1;">
+      <div style="font-size:12.5px;font-weight:700;color:var(--os-text);margin-bottom:2px;">${esc(title)}</div>
+      <div style="font-size:12px;color:var(--os-text-2);overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;">${esc(body)}</div>
+      <div style="font-size:10.5px;color:var(--os-accent);margin-top:4px;font-weight:600;">Tocá para abrir →</div>
+    </div>
+    <button type="button" class="os-icon-action" aria-label="Cerrar" style="width:22px;height:22px;flex-shrink:0;">×</button>
+  `;
+  const closeBtn = el.querySelector('button');
+  closeBtn.onclick = (e) => {
+    e.stopPropagation();
+    el.remove();
+  };
+  el.onclick = () => {
+    el.remove();
+    if (targetView) navigateTo(targetView);
+  };
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 9000);
+}
+
+function setBottomNavDot(view, count) {
+  const btn = document.querySelector(`[data-bnav-view="${view}"]`);
+  if (!btn) return;
+  let dot = btn.querySelector('.os-bnav-dot');
+  if (count > 0) {
+    if (!dot) {
+      dot = document.createElement('span');
+      dot.className = 'os-bnav-dot';
+      btn.appendChild(dot);
+    }
+    dot.textContent = count > 99 ? '99+' : String(count);
+  } else if (dot) {
+    dot.remove();
+  }
+}
+
+async function pollLiveSummary() {
+  const shell = document.getElementById('os-shell');
+  if (!shell || shell.style.display === 'none') return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (document.visibilityState === 'hidden') return;
+
+  try {
+    const data = await api('/api/admin/live-summary', { silent: true, cache: false, timeoutMs: 12000 });
+    const unreadMail = Number(data?.mail?.unreadCount || 0);
+    const latestMail = data?.mail?.latest || null;
+    const latestIssue = data?.github?.latest || null;
+    const openTasks = Number(data?.github?.openTasksCount || 0);
+    const latestComment = data?.comments?.latest || null;
+
+    // 1. Update Sidebar + Mobile Bottom Nav badges + Browser Tab Title
+    const mailBadge = document.getElementById('nav-mail-badge');
+    if (mailBadge) {
+      if (unreadMail > 0) {
+        mailBadge.textContent = `${unreadMail} nuevo${unreadMail > 1 ? 's' : ''}`;
+        mailBadge.classList.add('is-alert');
+      } else {
+        mailBadge.classList.remove('is-alert');
+        mailBadge.textContent = googleAccountsCache.length
+          ? `${googleAccountsCache.length} cta${googleAccountsCache.length > 1 ? 's' : ''}`
+          : 'Conectar';
+      }
+    }
+    setBottomNavDot('mail', unreadMail);
+
+    const tasksBadge = document.getElementById('nav-tasks-badge');
+    if (tasksBadge) {
+      if (openTasks > 0) {
+        tasksBadge.style.display = '';
+        tasksBadge.textContent = String(openTasks);
+      } else {
+        tasksBadge.style.display = 'none';
+      }
+    }
+
+    document.title = unreadMail > 0 ? `(${unreadMail}) agustinst.code` : 'agustinst.code';
+
+    // 2. Detect new incoming Mail / GitHub Issue update / Comment
+    const nextMailTs = Number(latestMail?.internalDate || 0);
+    const nextIssueKey = latestIssue ? `${latestIssue.id}:${latestIssue.updated_at}` : '';
+    const nextCommentId = Number(latestComment?.id || 0);
+
+    if (liveSnapshot.initialized) {
+      if (nextMailTs > liveSnapshot.mailTs && latestMail) {
+        const sender = String(latestMail.from || '').replace(/<.*>/, '').replace(/"/g, '').trim();
+        showLiveAlert({
+          iconName: 'mail',
+          title: `Nuevo correo (${latestMail.accountLabel}) · ${sender}`,
+          body: latestMail.subject,
+          targetView: 'mail',
+        });
+        invalidateApiCache('/api/mail');
+      } else if (nextIssueKey && nextIssueKey !== liveSnapshot.issueKey && latestIssue) {
+        showLiveAlert({
+          iconName: 'github',
+          title: `Issue actualizado · ${latestIssue.repoShort} #${latestIssue.number}`,
+          body: latestIssue.title,
+          targetView: 'tasks',
+        });
+        invalidateApiCache('/api/todos');
+      } else if (nextCommentId > liveSnapshot.commentId && latestComment) {
+        showLiveAlert({
+          iconName: 'messageSquare',
+          title: `Nuevo comentario · ${latestComment.author}`,
+          body: latestComment.content,
+          targetView: 'home',
+        });
+        invalidateApiCache('/api/admin/blog-comments');
+      }
+    }
+
+    liveSnapshot.initialized = true;
+    liveSnapshot.mailTs = Math.max(liveSnapshot.mailTs, nextMailTs);
+    if (nextIssueKey) liveSnapshot.issueKey = nextIssueKey;
+    liveSnapshot.commentId = Math.max(liveSnapshot.commentId, nextCommentId);
+  } catch {
+    // Ignore transient network errors
+  }
+}
+
+function startGlobalLiveWatcher() {
+  if (liveWatcherStarted) return;
+  liveWatcherStarted = true;
+  setTimeout(pollLiveSummary, 2500);
+  setInterval(pollLiveSummary, 30000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') pollLiveSummary();
+  });
+}
+
 // ─── Router ───────────────────────────────────────────────────────────────────
 
 const VIEW_LABELS = {
@@ -1453,6 +1599,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('btn-mobile-actions')?.addEventListener('click', openTopbarActionsSheet);
   initLiquidBottomNav();
   startLiveClock();
+  startGlobalLiveWatcher();
   initContextMenus({
     getPages: () => pagesCache,
     navigateTo,

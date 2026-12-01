@@ -615,6 +615,140 @@ export async function modifyMailMessage(request, env) {
   }
 }
 
+export async function getMailLiveStatus(env) {
+  const { results: accounts } = await env.DB.prepare('SELECT * FROM google_accounts ORDER BY id ASC').all();
+  if (!accounts || !accounts.length) {
+    return { unreadCount: 0, latest: null };
+  }
+
+  let unreadCount = 0;
+  let latest = null;
+
+  await Promise.all(
+    accounts.map(async (acc) => {
+      try {
+        const token = await getValidAccessToken(env, acc);
+        const [labelRes, listRes] = await Promise.all([
+          fetch('https://gmail.googleapis.com/gmail/v1/users/me/labels/INBOX', {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+          fetch(
+            'https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=1&q=' +
+              encodeURIComponent('in:inbox is:unread'),
+            { headers: { Authorization: `Bearer ${token}` } }
+          ),
+        ]);
+
+        if (labelRes.ok) {
+          const lb = await labelRes.json();
+          unreadCount += Number(lb.messagesUnread || 0);
+        }
+
+        if (listRes.ok) {
+          const listData = await listRes.json();
+          const first = listData.messages?.[0];
+          if (first?.id) {
+            const metaRes = await fetch(
+              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(first.id)}?format=metadata&metadataHeaders=Subject&metadataHeaders=From`,
+              { headers: { Authorization: `Bearer ${token}` } }
+            );
+            if (metaRes.ok) {
+              const meta = await metaRes.json();
+              const headers = meta.payload?.headers || [];
+              const getH = (n) => headers.find((h) => h.name?.toLowerCase() === n)?.value || '';
+              const internalDate = Number(meta.internalDate || 0);
+              if (!latest || internalDate > latest.internalDate) {
+                latest = {
+                  id: first.id,
+                  accountId: acc.id,
+                  accountLabel: acc.label || acc.email,
+                  subject: getH('subject') || '(Sin asunto)',
+                  from: getH('from') || 'Remitente',
+                  internalDate,
+                };
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore individual account token errors during background check
+      }
+    })
+  );
+
+  return { unreadCount, latest };
+}
+
+async function translateChunk(text, targetLang) {
+  const url =
+    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=` +
+    encodeURIComponent(text);
+  const res = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+  });
+  if (!res.ok) throw new Error('Error al conectar con el servicio de traducción');
+  const data = await res.json();
+  const translated = Array.isArray(data?.[0]) ? data[0].map((seg) => seg?.[0] || '').join('') : text;
+  const detectedLang = typeof data?.[2] === 'string' ? data[2] : 'auto';
+  return { translated, detectedLang };
+}
+
+export async function translateMailContent(request) {
+  const body = await readJson(request);
+  const targetLang = ['es', 'en', 'pt', 'fr', 'it', 'de'].includes(body.targetLang) ? body.targetLang : 'es';
+  const subject = String(body.subject || '').trim().slice(0, 500);
+  const rawText = String(body.text || '').trim().slice(0, 12000);
+
+  if (!subject && !rawText) {
+    return json({ error: 'No hay texto para traducir' }, 400);
+  }
+
+  try {
+    let detectedLang = 'auto';
+    let translatedSubject = subject;
+    if (subject) {
+      const subRes = await translateChunk(subject, targetLang);
+      translatedSubject = subRes.translated;
+      if (subRes.detectedLang && subRes.detectedLang !== 'auto') detectedLang = subRes.detectedLang;
+    }
+
+    let translatedText = '';
+    if (rawText) {
+      // Split into <= 1400-char chunks along line breaks so long emails translate cleanly
+      const lines = rawText.split('\n');
+      const chunks = [];
+      let buf = '';
+      for (const line of lines) {
+        if (buf.length + line.length + 1 > 1400 && buf) {
+          chunks.push(buf);
+          buf = line;
+        } else {
+          buf = buf ? `${buf}\n${line}` : line;
+        }
+      }
+      if (buf) chunks.push(buf);
+
+      const parts = [];
+      for (const ch of chunks.slice(0, 10)) {
+        const res = await translateChunk(ch, targetLang);
+        parts.push(res.translated);
+        if (detectedLang === 'auto' && res.detectedLang) detectedLang = res.detectedLang;
+      }
+      translatedText = parts.join('\n');
+    }
+
+    return json({
+      ok: true,
+      detectedLang,
+      targetLang,
+      subject: translatedSubject,
+      text: translatedText,
+    });
+  } catch (err) {
+    return json({ error: err.message || 'No se pudo traducir el correo' }, 502);
+  }
+}
+
 // ─── Google Calendar API ──────────────────────────────────────────────────────
 
 export async function fetchAllGoogleCalendarEvents(env, timeMin, timeMax) {

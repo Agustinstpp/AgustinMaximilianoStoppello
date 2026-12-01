@@ -28,6 +28,7 @@ import {
   getMailMessage,
   sendMailMessage,
   modifyMailMessage,
+  translateMailContent,
 } from './google.js';
 
 import {
@@ -66,6 +67,8 @@ import {
   handlePushSubscribe,
   handlePushTest,
   checkGithubUpdatesForPush,
+  checkMailUpdatesForPush,
+  handleAdminLiveSummary,
 } from './push.js';
 
 const APP_VERSION = '3.3.0';
@@ -1220,6 +1223,11 @@ async function handleApi(request, url, env) {
     if (authErr) return authErr;
     return method === 'POST' ? handlePushTest(env) : methodNotAllowed();
   }
+  if (route === 'admin/live-summary') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    return method === 'GET' ? handleAdminLiveSummary(env) : methodNotAllowed();
+  }
 
   // ─── Blog Reader Auth, Comments & Likes Routes ────────────────────────────
   if (route === 'blog/auth-url') {
@@ -1349,6 +1357,9 @@ async function handleApi(request, url, env) {
     }
     if (route === 'mail/modify') {
       return method === 'POST' ? modifyMailMessage(request, env) : methodNotAllowed();
+    }
+    if (route === 'mail/translate') {
+      return method === 'POST' ? translateMailContent(request) : methodNotAllowed();
     }
 
     return jsonResponse({ error: 'Admin OS endpoint not found' }, 404);
@@ -1539,6 +1550,11 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(checkGithubUpdatesForPush(env));
+    ctx.waitUntil(
+      Promise.all([
+        checkGithubUpdatesForPush(env).catch((err) => console.error('Cron GH error:', err)),
+        checkMailUpdatesForPush(env).catch((err) => console.error('Cron Mail error:', err)),
+      ])
+    );
   },
 };

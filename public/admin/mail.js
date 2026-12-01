@@ -579,9 +579,17 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
               <button type="button" class="os-icon-action" id="mr-unread" title="Marcar como no leído">${icon('mail', 15)}</button>
             </div>
           </div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <button type="button" class="os-btn os-btn-sm os-btn-pill" id="mr-to-note">${icon('fileText', 13)} Guardar en Notas</button>
-            <button type="button" class="os-btn os-btn-sm os-btn-pill" id="mr-to-task">${icon('checkSquare', 13)} Crear Tarea</button>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <select class="gtask-filter-select" id="mr-trans-lang" title="Idioma destino" style="padding:5px 8px;font-size:12px;">
+              <option value="es" selected>Español</option>
+              <option value="en">Inglés</option>
+              <option value="pt">Portugués</option>
+              <option value="fr">Francés</option>
+              <option value="it">Italiano</option>
+            </select>
+            <button type="button" class="os-btn os-btn-sm os-btn-pill" id="mr-translate">${icon('globe', 13)} Traducir</button>
+            <button type="button" class="os-btn os-btn-sm os-btn-pill" id="mr-to-note">${icon('fileText', 13)} Nota</button>
+            <button type="button" class="os-btn os-btn-sm os-btn-pill" id="mr-to-task">${icon('checkSquare', 13)} Tarea</button>
             <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="mr-reply">${icon('reply', 13)} Responder</button>
           </div>
         </div>
@@ -590,40 +598,111 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
             <span class="os-pill ${message.accountLabel === 'Empresa' ? 'os-pill--purple' : 'os-pill--blue'}">${esc(message.accountLabel)} · ${esc(message.accountEmail)}</span>
             <span style="font-size:12px;color:var(--os-text-3);">${esc(message.date)}</span>
           </div>
-          <h2 style="margin:2px 0 8px;font-size:19px;font-weight:700;letter-spacing:-0.02em;">${esc(message.subject)}</h2>
+          <h2 id="mr-subject" style="margin:2px 0 8px;font-size:19px;font-weight:700;letter-spacing:-0.02em;">${esc(message.subject)}</h2>
           <div style="font-size:12.5px;color:var(--os-text-2);"><strong>De:</strong> ${esc(message.from)}</div>
           <div style="font-size:12px;color:var(--os-text-3);"><strong>Para:</strong> ${esc(message.to)}</div>
+          <div id="mr-translate-banner" style="display:none;margin-top:10px;padding:8px 12px;border-radius:10px;background:rgba(200,243,29,0.1);border:1px solid rgba(200,243,29,0.3);font-size:12px;color:var(--os-text);align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;"></div>
         </div>
         <div class="mail-reader-body" id="mail-reader-body"></div>
       `;
 
       const bodyHost = document.getElementById('mail-reader-body');
-      if (message.html) {
-        const iframe = document.createElement('iframe');
-        iframe.className = 'mail-iframe';
-        iframe.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
-        const hasBase = /<base\s/i.test(message.html);
-        iframe.srcdoc = hasBase
-          ? message.html
-          : `<base target="_blank"><style>body{margin:16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.55;color:#111;background:#fff;word-break:break-word;}img{max-width:100%;height:auto;}</style>${message.html}`;
-        bodyHost.appendChild(iframe);
-      } else {
-        const pre = document.createElement('pre');
-        pre.style.cssText = 'white-space:pre-wrap;font-family:inherit;font-size:14px;line-height:1.65;margin:0;color:var(--os-text);word-break:break-word;';
-        pre.textContent = message.text || message.snippet || '(Correo sin contenido de texto)';
-        bodyHost.appendChild(pre);
+      let showingTranslation = false;
+
+      function extractPlainForTranslate() {
+        if (message.text && message.text.trim()) return message.text.trim();
+        if (message.html) {
+          const tmp = document.createElement('div');
+          tmp.innerHTML = message.html
+            .replace(/<style[\s\S]*?<\/style>/gi, '')
+            .replace(/<script[\s\S]*?<\/script>/gi, '')
+            .replace(/<br\s*\/?>/gi, '\n')
+            .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n');
+          return (tmp.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+        }
+        return message.snippet || '';
       }
 
-      if (message.attachments && message.attachments.length) {
-        const attBox = document.createElement('div');
-        attBox.style.cssText = 'margin-top:14px;display:flex;flex-wrap:wrap;gap:8px;';
-        attBox.innerHTML = message.attachments
-          .map(
-            (a) => `<span class="os-pill">${esc(a.filename)} (${Math.max(1, Math.round((a.size || 0) / 1024))} KB)</span>`
-          )
-          .join('');
-        bodyHost.appendChild(attBox);
+      function renderOriginalBody() {
+        showingTranslation = false;
+        bodyHost.innerHTML = '';
+        const subjEl = document.getElementById('mr-subject');
+        if (subjEl) subjEl.textContent = message.subject;
+        const banner = document.getElementById('mr-translate-banner');
+        if (banner) banner.style.display = 'none';
+
+        if (message.html) {
+          const iframe = document.createElement('iframe');
+          iframe.className = 'mail-iframe';
+          iframe.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
+          const hasBase = /<base\s/i.test(message.html);
+          iframe.srcdoc = hasBase
+            ? message.html
+            : `<base target="_blank"><style>body{margin:16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.55;color:#111;background:#fff;word-break:break-word;}img{max-width:100%;height:auto;}</style>${message.html}`;
+          bodyHost.appendChild(iframe);
+        } else {
+          const pre = document.createElement('pre');
+          pre.style.cssText = 'white-space:pre-wrap;font-family:inherit;font-size:14px;line-height:1.65;margin:0;color:var(--os-text);word-break:break-word;';
+          pre.textContent = message.text || message.snippet || '(Correo sin contenido de texto)';
+          bodyHost.appendChild(pre);
+        }
+
+        if (message.attachments && message.attachments.length) {
+          const attBox = document.createElement('div');
+          attBox.style.cssText = 'margin-top:14px;display:flex;flex-wrap:wrap;gap:8px;';
+          attBox.innerHTML = message.attachments
+            .map(
+              (a) => `<span class="os-pill">${esc(a.filename)} (${Math.max(1, Math.round((a.size || 0) / 1024))} KB)</span>`
+            )
+            .join('');
+          bodyHost.appendChild(attBox);
+        }
       }
+
+      renderOriginalBody();
+
+      document.getElementById('mr-translate').onclick = () => {
+        const btn = document.getElementById('mr-translate');
+        const targetLang = document.getElementById('mr-trans-lang')?.value || 'es';
+        const langNames = { es: 'Español', en: 'Inglés', pt: 'Portugués', fr: 'Francés', it: 'Italiano' };
+        withLoading(
+          btn,
+          async () => {
+            try {
+              const res = await api('/api/mail/translate', {
+                method: 'POST',
+                body: {
+                  subject: message.subject || '',
+                  text: extractPlainForTranslate(),
+                  targetLang,
+                },
+              });
+              showingTranslation = true;
+              const subjEl = document.getElementById('mr-subject');
+              if (subjEl && res.subject) subjEl.textContent = res.subject;
+              const banner = document.getElementById('mr-translate-banner');
+              if (banner) {
+                banner.style.display = 'flex';
+                banner.innerHTML = `
+                  <span>Traducido automáticamente (${esc((res.detectedLang || 'auto').toUpperCase())} → <strong>${esc(langNames[targetLang] || targetLang)}</strong>)</span>
+                  <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="mr-show-orig">Ver original</button>
+                `;
+                document.getElementById('mr-show-orig').onclick = renderOriginalBody;
+              }
+              bodyHost.innerHTML = '';
+              const pre = document.createElement('div');
+              pre.style.cssText =
+                'white-space:pre-wrap;font-family:inherit;font-size:14px;line-height:1.7;padding:16px 18px;border-radius:12px;background:rgba(255,255,255,0.03);border:1px solid var(--os-border);color:var(--os-text);word-break:break-word;';
+              pre.textContent = res.text || '(Sin texto traducible)';
+              bodyHost.appendChild(pre);
+              toast(`Traducido a ${langNames[targetLang] || targetLang}`);
+            } catch (err) {
+              toast(err.message || 'Error al traducir', 'err');
+            }
+          },
+          'Traduciendo…'
+        );
+      };
 
       document.getElementById('mr-mobile-back')?.addEventListener('click', () => {
         document.querySelector('.mail-layout')?.classList.remove('mobile-reading');
