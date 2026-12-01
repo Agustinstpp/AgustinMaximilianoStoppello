@@ -541,9 +541,58 @@ export async function runYvyCompletion(env, { model, systemPrompt, messages, att
         )
       : messages;
 
-    const effectiveModel = isImageAtt ? '@cf/meta/llama-3.2-11b-vision-instruct' : model;
+    const lastUserText = effectiveMessages[effectiveMessages.length - 1]?.content || '';
 
-    if (env?.YVY) {
+    // 1. IMAGE VISION: Go directly to native multimodal Workers AI (Llama 4 Scout -> Gemma 3 12B)
+    //    because yvyspace does not forward image_url payloads and overrides systemPrompt actions.
+    if (isImageAtt && env?.AI) {
+      const visionSystemPrompt = `${systemPrompt}\n\nINSTRUCCIONES DE VISIÓN:
+Analizá con máxima precisión el contenido REAL de la imagen adjunta (leé textos, fechas, horas, lugares, nombres y detalles exactamente como aparecen en la imagen, sin inventar información).
+Si Agustín te pide crear un evento, tarea, nota o borrador usando los datos de la imagen, SÍ tenés la capacidad integrada: extraé los datos de la imagen y emití el bloque [[ACTION:...]] correspondiente al final de tu respuesta.`;
+
+      const visionMessages = [
+        { role: 'system', content: visionSystemPrompt },
+        ...effectiveMessages.slice(0, -1).map((m) => ({ role: m.role, content: String(m.content || '') })),
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: lastUserText || 'Analizá esta imagen en detalle.' },
+            { type: 'image_url', image_url: { url: attachment.data } },
+          ],
+        },
+      ];
+
+      for (const visionModel of ['@cf/meta/llama-4-scout-17b-16e-instruct', '@cf/google/gemma-3-12b-it']) {
+        try {
+          const aiRes = await env.AI.run(visionModel, {
+            messages: visionMessages,
+            max_tokens: Math.min(maxTokens, 2048),
+          });
+          const textOut = String(
+            aiRes?.response ||
+              aiRes?.choices?.[0]?.message?.content ||
+              ''
+          ).trim();
+          if (textOut) {
+            rawReply = textOut;
+            if (aiRes?.usage) {
+              const pt = Number(aiRes.usage.prompt_tokens || 0);
+              const ct = Number(aiRes.usage.completion_tokens || 0);
+              const tt = Number(aiRes.usage.total_tokens || pt + ct);
+              if (tt > 0) turnUsage = { promptTokens: pt, completionTokens: ct, totalTokens: tt };
+            }
+            break;
+          }
+        } catch (err) {
+          console.error(`Workers AI vision error (${visionModel}):`, err);
+        }
+      }
+    }
+
+    // 2. TEXT / CODE: Use yvyspace unless it's a system-action request or yvyspace fails
+    const looksLikeSystemAction = /\b(crea|crear|creame|agend|agendar|agendame|evento|tarea|nota|borrador|completar|completa)\b/i.test(lastUserText);
+
+    if (!rawReply && !isImageAtt && !looksLikeSystemAction && env?.YVY) {
       try {
         const yvyRes = await env.YVY.fetch('https://yvyspace.internal/api/chat', {
           method: 'POST',
@@ -551,7 +600,7 @@ export async function runYvyCompletion(env, { model, systemPrompt, messages, att
           body: JSON.stringify({
             systemPrompt,
             messages: effectiveMessages,
-            model: effectiveModel,
+            model,
             max_tokens: maxTokens,
             ...(attachment ? { attachment } : {}),
           }),
@@ -573,31 +622,15 @@ export async function runYvyCompletion(env, { model, systemPrompt, messages, att
 
     if (!rawReply && env?.AI) {
       try {
-        if (isImageAtt) {
-          const lastUserText = effectiveMessages[effectiveMessages.length - 1]?.content || 'Analizá esta imagen en detalle.';
-          const aiRes = await env.AI.run('@cf/meta/llama-3.2-11b-vision-instruct', {
-            messages: [
-              { role: 'system', content: systemPrompt },
-              ...effectiveMessages.slice(0, -1),
-              {
-                role: 'user',
-                content: [
-                  { type: 'text', text: lastUserText },
-                  { type: 'image_url', image_url: { url: attachment.data } },
-                ],
-              },
-            ],
-            max_tokens: Math.min(maxTokens, 2048),
-          });
-          rawReply = String(aiRes?.response || '').trim();
-        } else {
-          const fallbackModel = ALLOWED_MODELS.includes(model) && !model.startsWith('gemini:') ? model : '@cf/meta/llama-3.1-8b-instruct-fast';
-          const aiRes = await env.AI.run(fallbackModel, {
-            messages: [{ role: 'system', content: systemPrompt }, ...effectiveMessages],
-            max_tokens: Math.min(maxTokens, 4096),
-          });
-          rawReply = String(aiRes?.response || '').trim();
-        }
+        const fallbackModel =
+          ALLOWED_MODELS.includes(model) && !model.startsWith('gemini:') && model !== '@cf/meta/llama-3.2-11b-vision-instruct'
+            ? model
+            : '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+        const aiRes = await env.AI.run(fallbackModel, {
+          messages: [{ role: 'system', content: systemPrompt }, ...effectiveMessages],
+          max_tokens: Math.min(maxTokens, 4096),
+        });
+        rawReply = String(aiRes?.response || aiRes?.choices?.[0]?.message?.content || '').trim();
       } catch (err) {
         console.error('Direct Workers AI fallback error:', err);
       }
