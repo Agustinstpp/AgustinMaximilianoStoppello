@@ -68,7 +68,13 @@ import {
   handlePushTest,
   checkGithubUpdatesForPush,
   checkMailUpdatesForPush,
+  checkCalendarRemindersForPush,
   handleAdminLiveSummary,
+  handleGetNotifications,
+  handleMarkNotificationsRead,
+  handleDeleteNotifications,
+  handleUpdateNotifPrefs,
+  handleDeletePushDevice,
 } from './push.js';
 
 const APP_VERSION = '3.3.0';
@@ -1228,6 +1234,29 @@ async function handleApi(request, url, env) {
     if (authErr) return authErr;
     return method === 'GET' ? handleAdminLiveSummary(env) : methodNotAllowed();
   }
+  if (route === 'admin/notifications') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    if (method === 'GET') return handleGetNotifications(env);
+    if (method === 'DELETE') return handleDeleteNotifications(request, env);
+    return methodNotAllowed();
+  }
+  if (route === 'admin/notifications/read') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    return method === 'POST' ? handleMarkNotificationsRead(request, env) : methodNotAllowed();
+  }
+  if (route === 'admin/notifications/prefs') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    return method === 'PUT' || method === 'POST' ? handleUpdateNotifPrefs(request, env) : methodNotAllowed();
+  }
+  if (route.startsWith('admin/push/devices/')) {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    const devId = route.slice('admin/push/devices/'.length);
+    return method === 'DELETE' ? handleDeletePushDevice(devId, env) : methodNotAllowed();
+  }
 
   // ─── Blog Reader Auth, Comments & Likes Routes ────────────────────────────
   if (route === 'blog/auth-url') {
@@ -1554,6 +1583,7 @@ export default {
       Promise.all([
         checkGithubUpdatesForPush(env).catch((err) => console.error('Cron GH error:', err)),
         checkMailUpdatesForPush(env).catch((err) => console.error('Cron Mail error:', err)),
+        checkCalendarRemindersForPush(env).catch((err) => console.error('Cron Calendar error:', err)),
       ])
     );
   },

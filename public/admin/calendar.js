@@ -23,7 +23,6 @@ export async function renderCalendarView(container, topbarRight, openModal) {
   currentMonth = arInit.month;
 
   topbarRight.innerHTML = `
-    <span class="os-live-pill" title="Sincronización automática en tiempo real"><span class="os-live-dot"></span>En vivo</span>
     <button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-cal-new">+ Nuevo evento</button>
   `;
 

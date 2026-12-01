@@ -1,7 +1,95 @@
 // Pure Web Crypto RFC 8291 (aes128gcm) + RFC 8292 (VAPID ES256) Web Push for Cloudflare Workers
 // Works 24/7 on Android Chrome/Edge and iOS 16.4+ Safari PWAs (Added to Home Screen)
 
-import { getMailLiveStatus } from './google.js';
+import { getMailLiveStatus, fetchAllGoogleCalendarEvents } from './google.js';
+
+const DEFAULT_NOTIF_PREFS = {
+  comments: true,
+  mail: true,
+  github: true,
+  calendar: true,
+  calendarMinutesBefore: 15,
+  sound: true,
+};
+
+export async function getNotifPrefs(env) {
+  try {
+    const row = await env.DB.prepare(`SELECT value FROM system_kv WHERE key = 'notif_prefs'`).first();
+    if (!row?.value) return { ...DEFAULT_NOTIF_PREFS };
+    const parsed = JSON.parse(row.value);
+    return {
+      comments: parsed.comments !== false,
+      mail: parsed.mail !== false,
+      github: parsed.github !== false,
+      calendar: parsed.calendar !== false,
+      calendarMinutesBefore: [5, 10, 15, 30, 60].includes(Number(parsed.calendarMinutesBefore))
+        ? Number(parsed.calendarMinutesBefore)
+        : 15,
+      sound: parsed.sound !== false,
+    };
+  } catch {
+    return { ...DEFAULT_NOTIF_PREFS };
+  }
+}
+
+export async function recordAndPushNotification(env, { category = 'system', title, body = '', url = '/admin.html', tag }) {
+  const prefs = await getNotifPrefs(env);
+  const catPrefMap = {
+    comment: 'comments',
+    mail: 'mail',
+    github: 'github',
+    calendar: 'calendar',
+  };
+  const prefKey = catPrefMap[category];
+  if (prefKey && prefs[prefKey] === false) {
+    return { skipped: true, sent: 0 };
+  }
+
+  try {
+    await env.DB.prepare(
+      `INSERT INTO admin_notifications (category, title, body, url) VALUES (?, ?, ?, ?)`
+    )
+      .bind(category, String(title || 'Notificación').slice(0, 180), String(body || '').slice(0, 400), url)
+      .run();
+
+    // Keep history lean (latest 150 notifications)
+    await env.DB.prepare(
+      `DELETE FROM admin_notifications WHERE id NOT IN (SELECT id FROM admin_notifications ORDER BY id DESC LIMIT 150)`
+    ).run();
+  } catch (err) {
+    console.error('Failed to store notification:', err);
+  }
+
+  return sendPushToAllAdminDevices(env, { title, body, url, tag });
+}
+
+function parseDeviceLabel(ua) {
+  const s = String(ua || '');
+  if (!s) return 'Dispositivo desconocido';
+  const os = /iPhone/i.test(s)
+    ? 'iPhone'
+    : /iPad/i.test(s)
+      ? 'iPad'
+      : /Android/i.test(s)
+        ? 'Android'
+        : /Windows/i.test(s)
+          ? 'Windows'
+          : /Macintosh|Mac OS/i.test(s)
+            ? 'macOS'
+            : /Linux/i.test(s)
+              ? 'Linux'
+              : 'Dispositivo';
+  const browser = /Edg\//i.test(s)
+    ? 'Edge'
+    : /Chrome\//i.test(s) && !/Edg\//i.test(s)
+      ? 'Chrome'
+      : /Firefox\//i.test(s)
+        ? 'Firefox'
+        : /Safari\//i.test(s)
+          ? 'Safari'
+          : 'Navegador';
+  return `${os} · ${browser}`;
+}
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -288,10 +376,9 @@ async function fetchRecentGithubIssuesAcrossRepos(env, sinceIso) {
 }
 
 export async function checkGithubUpdatesForPush(env) {
-  if (!env.GITHUB_TOKEN || !env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_JWK) return;
-
-  const { results: subs } = await env.DB.prepare('SELECT id FROM push_subscriptions LIMIT 1').all();
-  if (!subs || !subs.length) return;
+  if (!env.GITHUB_TOKEN) return;
+  const prefs = await getNotifPrefs(env);
+  if (prefs.github === false) return;
 
   const kvRow = await env.DB.prepare(`SELECT value FROM system_kv WHERE key = 'gh_last_push_check'`).first();
   const nowIso = new Date().toISOString();
@@ -300,14 +387,16 @@ export async function checkGithubUpdatesForPush(env) {
   const updatedIssues = await fetchRecentGithubIssuesAcrossRepos(env, sinceIso);
   if (updatedIssues.length === 1) {
     const i = updatedIssues[0];
-    await sendPushToAllAdminDevices(env, {
+    await recordAndPushNotification(env, {
+      category: 'github',
       title: `Issue actualizado · ${i.repoShort} #${i.number}`,
       body: i.title,
       url: '/admin.html#tasks',
       tag: `gh-issue-${i.id}`,
     });
   } else if (updatedIssues.length > 1) {
-    await sendPushToAllAdminDevices(env, {
+    await recordAndPushNotification(env, {
+      category: 'github',
       title: `${updatedIssues.length} issues actualizados en GitHub`,
       body: updatedIssues.slice(0, 2).map((i) => `${i.repoShort} #${i.number} ${i.title}`).join(' · '),
       url: '/admin.html#tasks',
@@ -323,10 +412,8 @@ export async function checkGithubUpdatesForPush(env) {
 }
 
 export async function checkMailUpdatesForPush(env) {
-  if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_JWK) return;
-
-  const { results: subs } = await env.DB.prepare('SELECT id FROM push_subscriptions LIMIT 1').all();
-  if (!subs || !subs.length) return;
+  const prefs = await getNotifPrefs(env);
+  if (prefs.mail === false) return;
 
   const mailStatus = await getMailLiveStatus(env);
   if (!mailStatus.latest || !mailStatus.latest.id) return;
@@ -337,7 +424,8 @@ export async function checkMailUpdatesForPush(env) {
 
   if (lastTs > 0 && latestTs > lastTs) {
     const sender = String(mailStatus.latest.from || '').replace(/<.*>/, '').replace(/"/g, '').trim() || 'Nuevo correo';
-    await sendPushToAllAdminDevices(env, {
+    await recordAndPushNotification(env, {
+      category: 'mail',
       title: `Nuevo correo (${mailStatus.latest.accountLabel}) · ${sender}`,
       body: mailStatus.latest.subject,
       url: '/admin.html#mail',
@@ -354,8 +442,160 @@ export async function checkMailUpdatesForPush(env) {
   }
 }
 
+export async function checkCalendarRemindersForPush(env) {
+  const prefs = await getNotifPrefs(env);
+  if (prefs.calendar === false) return;
+
+  const minsBefore = Number(prefs.calendarMinutesBefore || 15);
+  const nowMs = Date.now();
+  const windowEndMs = nowMs + (minsBefore + 5) * 60000;
+  const timeMinIso = new Date(nowMs - 60000).toISOString();
+  const timeMaxIso = new Date(windowEndMs).toISOString();
+
+  // Load already-notified event IDs (pruned >24h)
+  const kvRow = await env.DB.prepare(`SELECT value FROM system_kv WHERE key = 'cal_notified_ids'`).first();
+  let notified = {};
+  try {
+    notified = kvRow?.value ? JSON.parse(kvRow.value) : {};
+  } catch {
+    notified = {};
+  }
+  const cutoff = nowMs - 24 * 3600000;
+  for (const k of Object.keys(notified)) {
+    if (Number(notified[k] || 0) < cutoff) delete notified[k];
+  }
+
+  const upcoming = [];
+
+  // 1. Local D1 calendar events
+  try {
+    const { results: localRows } = await env.DB.prepare(
+      `SELECT id, title, start_at FROM calendar_events WHERE start_at >= ? AND start_at <= ?`
+    )
+      .bind(timeMinIso, timeMaxIso)
+      .all();
+    for (const r of localRows || []) {
+      const startMs = new Date(r.start_at).getTime();
+      if (!Number.isNaN(startMs) && startMs >= nowMs && startMs <= windowEndMs) {
+        upcoming.push({ key: `local:${r.id}:${r.start_at}`, title: r.title, startMs });
+      }
+    }
+  } catch {}
+
+  // 2. Google Calendar events
+  try {
+    const gEvents = await fetchAllGoogleCalendarEvents(env, timeMinIso, timeMaxIso);
+    for (const ev of Array.isArray(gEvents) ? gEvents : []) {
+      if (ev.all_day) continue;
+      const startMs = new Date(ev.start_at).getTime();
+      if (!Number.isNaN(startMs) && startMs >= nowMs && startMs <= windowEndMs) {
+        upcoming.push({ key: `google:${ev.id}:${ev.start_at}`, title: ev.title, startMs });
+      }
+    }
+  } catch {}
+
+  let changed = false;
+  for (const ev of upcoming) {
+    if (notified[ev.key]) continue;
+    const minsLeft = Math.max(1, Math.round((ev.startMs - nowMs) / 60000));
+    if (minsLeft <= minsBefore + 2) {
+      await recordAndPushNotification(env, {
+        category: 'calendar',
+        title: `Recordatorio · En ${minsLeft} min`,
+        body: ev.title || 'Evento próximo en tu agenda',
+        url: '/admin.html#calendar',
+        tag: `cal-${ev.key}`,
+      });
+      notified[ev.key] = nowMs;
+      changed = true;
+    }
+  }
+
+  if (changed || Object.keys(notified).length !== Object.keys(kvRow?.value ? JSON.parse(kvRow.value || '{}') : {}).length) {
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO system_kv (key, value, updated_at) VALUES ('cal_notified_ids', ?, datetime('now'))`
+    )
+      .bind(JSON.stringify(notified))
+      .run();
+  }
+}
+
+export async function handleGetNotifications(env) {
+  const [prefs, batchRes] = await Promise.all([
+    getNotifPrefs(env),
+    env.DB.batch([
+      env.DB.prepare('SELECT id, category, title, body, url, is_read, created_at FROM admin_notifications ORDER BY id DESC LIMIT 80'),
+      env.DB.prepare('SELECT COUNT(*) AS cnt FROM admin_notifications WHERE is_read = 0'),
+      env.DB.prepare('SELECT id, user_agent, created_at FROM push_subscriptions ORDER BY id DESC'),
+    ]),
+  ]);
+
+  const notifications = (batchRes[0]?.results || []).map((n) => ({
+    ...n,
+    is_read: Boolean(n.is_read),
+  }));
+  const unreadCount = Number(batchRes[1]?.results?.[0]?.cnt || 0);
+  const devices = (batchRes[2]?.results || []).map((d) => ({
+    id: d.id,
+    label: parseDeviceLabel(d.user_agent),
+    user_agent: d.user_agent || '',
+    created_at: d.created_at,
+  }));
+
+  return json({ notifications, unreadCount, prefs, devices });
+}
+
+export async function handleMarkNotificationsRead(request, env) {
+  const body = await request.json().catch(() => ({}));
+  if (body.all) {
+    await env.DB.prepare('UPDATE admin_notifications SET is_read = 1 WHERE is_read = 0').run();
+  } else if (body.id) {
+    await env.DB.prepare('UPDATE admin_notifications SET is_read = 1 WHERE id = ?').bind(Number(body.id)).run();
+  }
+  return json({ ok: true });
+}
+
+export async function handleDeleteNotifications(request, env) {
+  const body = await request.json().catch(() => ({}));
+  if (body.all) {
+    await env.DB.prepare('DELETE FROM admin_notifications').run();
+  } else if (body.id) {
+    await env.DB.prepare('DELETE FROM admin_notifications WHERE id = ?').bind(Number(body.id)).run();
+  }
+  return json({ ok: true });
+}
+
+export async function handleUpdateNotifPrefs(request, env) {
+  const body = await request.json().catch(() => ({}));
+  const current = await getNotifPrefs(env);
+  const next = {
+    comments: body.comments !== undefined ? Boolean(body.comments) : current.comments,
+    mail: body.mail !== undefined ? Boolean(body.mail) : current.mail,
+    github: body.github !== undefined ? Boolean(body.github) : current.github,
+    calendar: body.calendar !== undefined ? Boolean(body.calendar) : current.calendar,
+    calendarMinutesBefore: [5, 10, 15, 30, 60].includes(Number(body.calendarMinutesBefore))
+      ? Number(body.calendarMinutesBefore)
+      : current.calendarMinutesBefore,
+    sound: body.sound !== undefined ? Boolean(body.sound) : current.sound,
+  };
+  await env.DB.prepare(
+    `INSERT OR REPLACE INTO system_kv (key, value, updated_at) VALUES ('notif_prefs', ?, datetime('now'))`
+  )
+    .bind(JSON.stringify(next))
+    .run();
+  return json({ ok: true, prefs: next });
+}
+
+export async function handleDeletePushDevice(id, env) {
+  const numId = parseInt(id, 10);
+  if (!numId) return json({ error: 'ID inválido' }, 400);
+  await env.DB.prepare('DELETE FROM push_subscriptions WHERE id = ?').bind(numId).run();
+  return json({ ok: true, id: numId });
+}
+
 export async function handleAdminLiveSummary(env) {
-  const [mailStatus, recentIssues, d1Stats] = await Promise.all([
+  const [prefs, mailStatus, recentIssues, d1Stats] = await Promise.all([
+    getNotifPrefs(env),
     getMailLiveStatus(env).catch(() => ({ unreadCount: 0, latest: null })),
     fetchRecentGithubIssuesAcrossRepos(env, null).catch(() => []),
     env.DB.batch([
@@ -379,15 +619,19 @@ export async function handleAdminLiveSummary(env) {
              WHERE r.parent_id = c.id AND ru.is_admin = 1
            )`
       ),
-    ]).catch(() => [{ results: [] }, { results: [] }, { results: [] }]),
+      env.DB.prepare('SELECT COUNT(*) AS cnt FROM admin_notifications WHERE is_read = 0'),
+    ]).catch(() => [{ results: [] }, { results: [] }, { results: [] }, { results: [] }]),
   ]);
 
   const openTasksCount = Number(d1Stats[0]?.results?.[0]?.cnt || 0);
   const latestComment = d1Stats[1]?.results?.[0] || null;
   const pendingCommentsCount = Number(d1Stats[2]?.results?.[0]?.cnt || 0);
+  const unreadNotifsCount = Number(d1Stats[3]?.results?.[0]?.cnt || 0);
   const latestIssue = recentIssues[0] || null;
 
   return json({
+    prefs,
+    unreadNotifsCount,
     mail: mailStatus,
     github: {
       openTasksCount,

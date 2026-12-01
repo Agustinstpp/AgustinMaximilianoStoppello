@@ -595,7 +595,6 @@ export async function renderAnalyticsView(container, topbarRight) {
   const dayDetailCache = new Map();
 
   topbarRight.innerHTML = `
-    <span class="os-live-pill" title="Sincronización automática en tiempo real"><span class="os-live-dot"></span>En vivo</span>
     <select class="gtask-filter-select" id="an-days" title="Período de análisis">
       <option value="7">Últimos 7 días (vs sem. ant.)</option>
       <option value="30" selected>Últimos 30 días (vs mes ant.)</option>

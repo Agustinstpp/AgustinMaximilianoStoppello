@@ -779,9 +779,7 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
 
   document.getElementById('home-go-stats-2')?.addEventListener('click', () => navigateTo('stats'));
 
-  document.getElementById('home-push-btn')?.addEventListener('click', () =>
-    enablePushNotifications(document.getElementById('home-push-btn'))
-  );
+  document.getElementById('home-push-btn')?.addEventListener('click', openNotificationCenterModal);
   document.getElementById('home-install-btn')?.addEventListener('click', triggerPwaInstall);
   document.getElementById('home-new-note').onclick = () => createNewPage();
   document.getElementById('home-add-page').onclick = () => createNewPage();
@@ -936,9 +934,10 @@ function startLiveClock() {
   setInterval(tick, 1000);
 }
 
-// ─── Global Real-Time Activity Watcher (Mail, GitHub Issues & Comments 24/7) ──
+// ─── Global Real-Time Activity Watcher & Notification Center (24/7) ──────────
 
 let liveWatcherStarted = false;
+let cachedNotifPrefs = { comments: true, mail: true, github: true, calendar: true, calendarMinutesBefore: 15, sound: true };
 let liveSnapshot = {
   initialized: false,
   mailTs: 0,
@@ -946,7 +945,319 @@ let liveSnapshot = {
   commentId: 0,
 };
 
+function playNotifChime() {
+  if (cachedNotifPrefs.sound === false) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    [660, 880].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + i * 0.11);
+      gain.gain.setValueAtTime(0.001, now + i * 0.11);
+      gain.gain.exponentialRampToValueAtTime(0.08, now + i * 0.11 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.11 + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + i * 0.11);
+      osc.stop(now + i * 0.11 + 0.24);
+    });
+  } catch {}
+}
+
+function updateBellBadge(count) {
+  const badge = document.getElementById('notif-bell-badge');
+  if (!badge) return;
+  const n = Number(count || 0);
+  if (n > 0) {
+    badge.style.display = 'inline-flex';
+    badge.textContent = n > 99 ? '99+' : String(n);
+  } else {
+    badge.style.display = 'none';
+  }
+}
+
+function openNotificationCenterModal() {
+  let tab = 'history'; // history | prefs | devices
+  let filterCat = 'all';
+  let state = { notifications: [], unreadCount: 0, prefs: cachedNotifPrefs, devices: [] };
+
+  openModal({
+    title: 'Centro de Notificaciones',
+    wide: true,
+    body: `<div id="notif-center-root" style="min-height:260px;color:var(--os-text-3);">Cargando notificaciones…</div>`,
+    confirmText: 'Cerrar',
+    onConfirm: async () => true,
+    onOpen: () => loadCenter(),
+  });
+
+  async function loadCenter() {
+    try {
+      state = await api('/api/admin/notifications', { cache: false });
+      cachedNotifPrefs = state.prefs || cachedNotifPrefs;
+      updateBellBadge(state.unreadCount || 0);
+      renderCenter();
+    } catch (err) {
+      const root = document.getElementById('notif-center-root');
+      if (root) root.innerHTML = `<div style="color:#fda4af;">${esc(err.message)}</div>`;
+    }
+  }
+
+  function viewFromUrl(url) {
+    const u = String(url || '');
+    if (u.includes('#mail')) return 'mail';
+    if (u.includes('#tasks')) return 'tasks';
+    if (u.includes('#calendar')) return 'calendar';
+    if (u.includes('#posts')) return 'posts';
+    if (u.includes('#stats')) return 'stats';
+    return 'home';
+  }
+
+  function renderCenter() {
+    const root = document.getElementById('notif-center-root');
+    if (!root) return;
+
+    const notifs = state.notifications || [];
+    const prefs = state.prefs || cachedNotifPrefs;
+    const devices = state.devices || [];
+    const unreadCount = notifs.filter((n) => !n.is_read).length;
+    updateBellBadge(unreadCount);
+
+    const catMeta = {
+      mail: { label: 'Correo', icon: 'mail', pill: 'os-pill--blue' },
+      github: { label: 'Issues', icon: 'github', pill: 'os-pill--purple' },
+      comment: { label: 'Comentario', icon: 'messageSquare', pill: 'os-pill--accent' },
+      calendar: { label: 'Calendario', icon: 'calendar', pill: 'os-pill--warn' },
+      system: { label: 'Sistema', icon: 'sparkles', pill: '' },
+    };
+
+    let bodyHtml = '';
+
+    if (tab === 'history') {
+      const filtered = notifs.filter((n) => {
+        if (filterCat === 'unread') return !n.is_read;
+        if (filterCat !== 'all') return n.category === filterCat;
+        return true;
+      });
+
+      bodyHtml = `
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+          <div class="os-chip-row">
+            <button type="button" class="os-chip ${filterCat === 'all' ? 'active' : ''}" data-nc-cat="all">Todas (${notifs.length})</button>
+            <button type="button" class="os-chip ${filterCat === 'unread' ? 'active' : ''}" data-nc-cat="unread">Sin leer (${unreadCount})</button>
+            <button type="button" class="os-chip ${filterCat === 'mail' ? 'active' : ''}" data-nc-cat="mail">Correo</button>
+            <button type="button" class="os-chip ${filterCat === 'github' ? 'active' : ''}" data-nc-cat="github">Issues</button>
+            <button type="button" class="os-chip ${filterCat === 'comment' ? 'active' : ''}" data-nc-cat="comment">Comentarios</button>
+            <button type="button" class="os-chip ${filterCat === 'calendar' ? 'active' : ''}" data-nc-cat="calendar">Calendario</button>
+          </div>
+          <div style="display:flex;gap:6px;">
+            ${unreadCount ? `<button type="button" class="os-btn os-btn-sm" id="nc-mark-all">Marcar todas leídas</button>` : ''}
+            ${notifs.length ? `<button type="button" class="os-btn os-btn-danger os-btn-sm" id="nc-clear-all">Limpiar</button>` : ''}
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px;max-height:380px;overflow-y:auto;">
+          ${
+            filtered.length
+              ? filtered
+                  .map((n) => {
+                    const m = catMeta[n.category] || catMeta.system;
+                    return `
+                    <div class="notif-item ${n.is_read ? '' : 'is-unread'}" data-nc-open="${n.id}" data-nc-url="${esc(n.url)}">
+                      <span style="margin-top:2px;color:var(--os-accent);flex-shrink:0;">${icon(m.icon, 16)}</span>
+                      <div style="min-width:0;flex:1;">
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px;">
+                          <span class="os-pill ${m.pill}" style="font-size:10px;">${m.label}</span>
+                          ${!n.is_read ? `<span class="os-live-dot" style="width:6px;height:6px;"></span>` : ''}
+                          <strong style="font-size:13px;color:var(--os-text);">${esc(n.title)}</strong>
+                        </div>
+                        ${n.body ? `<div style="font-size:12.5px;color:var(--os-text-2);line-height:1.45;">${esc(n.body)}</div>` : ''}
+                        <div style="font-size:11px;color:var(--os-text-3);margin-top:4px;">${fmtDateTime(n.created_at)}</div>
+                      </div>
+                      <button type="button" class="os-icon-action is-danger" data-nc-del="${n.id}" title="Eliminar" style="width:24px;height:24px;flex-shrink:0;">×</button>
+                    </div>`;
+                  })
+                  .join('')
+              : `<p style="color:var(--os-text-3);font-size:13px;text-align:center;padding:28px 0;">No hay notificaciones en esta vista.</p>`
+          }
+        </div>`;
+    } else if (tab === 'prefs') {
+      const renderSwitch = (id, label, desc, checked) => `
+        <div class="notif-pref-row">
+          <div>
+            <div style="font-weight:600;font-size:13.5px;color:var(--os-text);">${label}</div>
+            <div style="font-size:12px;color:var(--os-text-3);">${desc}</div>
+          </div>
+          <label class="os-switch">
+            <input type="checkbox" id="${id}" ${checked ? 'checked' : ''}>
+            <span class="os-switch-track"></span>
+          </label>
+        </div>`;
+
+      bodyHtml = `
+        ${renderSwitch('np-mail', 'Correos nuevos de Gmail', 'Aviso push 24/7 y alerta en vivo al recibir correos en cualquiera de tus cuentas.', prefs.mail)}
+        ${renderSwitch('np-github', 'Issues de GitHub', 'Notifica cuando vos o alguien del equipo crea o actualiza un issue en tus repositorios.', prefs.github)}
+        ${renderSwitch('np-comments', 'Comentarios del Blog y Proyectos', 'Notificación instantánea cuando un lector comenta o consulta.', prefs.comments)}
+        ${renderSwitch('np-calendar', 'Recordatorios de Calendario', 'Envía aviso push antes de que comience un evento local o de Google Calendar.', prefs.calendar)}
+        <div class="notif-pref-row">
+          <div>
+            <div style="font-weight:600;font-size:13.5px;color:var(--os-text);">Anticipación del recordatorio</div>
+            <div style="font-size:12px;color:var(--os-text-3);">Cuántos minutos antes de cada evento querés recibir el aviso.</div>
+          </div>
+          <select class="gtask-filter-select" id="np-cal-mins">
+            ${[5, 10, 15, 30, 60]
+              .map((m) => `<option value="${m}" ${Number(prefs.calendarMinutesBefore) === m ? 'selected' : ''}>${m === 60 ? '1 hora antes' : `${m} min antes`}</option>`)
+              .join('')}
+          </select>
+        </div>
+        ${renderSwitch('np-sound', 'Sonido de alerta en vivo', 'Reproduce un tono sutil cuando llega una notificación mientras el panel está abierto.', prefs.sound)}
+      `;
+    } else if (tab === 'devices') {
+      bodyHtml = `
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:14px;padding:12px 14px;border-radius:12px;background:rgba(200,243,29,0.08);border:1px solid rgba(200,243,29,0.28);">
+          <div style="font-size:12.5px;color:var(--os-text-2);">
+            <strong style="color:var(--os-text);">Push 24/7 en Android, iPhone (PWA) y PC</strong><br>
+            Activá las notificaciones en cada dispositivo donde quieras recibir avisos con la app cerrada.
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="nc-enable-push">${icon('bell', 13)} Activar en este dispositivo</button>
+            <button type="button" class="os-btn os-btn-sm os-btn-pill" id="nc-test-push">Enviar prueba</button>
+          </div>
+        </div>
+        <div style="font-size:12px;font-weight:700;color:var(--os-text-2);margin-bottom:8px;">Dispositivos conectados (${devices.length})</div>
+        ${
+          devices.length
+            ? devices
+                .map(
+                  (d) => `
+                <div class="os-list-row" style="margin-bottom:8px;">
+                  <div style="min-width:0;flex:1;">
+                    <div style="font-weight:700;font-size:13.5px;color:var(--os-text);">${esc(d.label)}</div>
+                    <div style="font-size:11.5px;color:var(--os-text-3);">Registrado el ${fmtDateTime(d.created_at)}</div>
+                  </div>
+                  <button type="button" class="os-btn os-btn-danger os-btn-sm" data-nc-del-dev="${d.id}">Desconectar</button>
+                </div>`
+                )
+                .join('')
+            : `<p style="color:var(--os-text-3);font-size:13px;">Todavía no hay dispositivos suscriptos a notificaciones push.</p>`
+        }`;
+    }
+
+    root.innerHTML = `
+      <div class="ghi-tabs">
+        <button type="button" class="ghi-tab ${tab === 'history' ? 'active' : ''}" data-nc-tab="history">${icon('bell', 13)} Historial ${unreadCount ? `(${unreadCount})` : ''}</button>
+        <button type="button" class="ghi-tab ${tab === 'prefs' ? 'active' : ''}" data-nc-tab="prefs">${icon('settings', 13)} Preferencias</button>
+        <button type="button" class="ghi-tab ${tab === 'devices' ? 'active' : ''}" data-nc-tab="devices">${icon('globe', 13)} Dispositivos (${devices.length})</button>
+      </div>
+      ${bodyHtml}
+    `;
+
+    root.querySelectorAll('[data-nc-tab]').forEach((b) => {
+      b.onclick = () => {
+        tab = b.dataset.ncTab;
+        renderCenter();
+      };
+    });
+
+    root.querySelectorAll('[data-nc-cat]').forEach((b) => {
+      b.onclick = () => {
+        filterCat = b.dataset.ncCat;
+        renderCenter();
+      };
+    });
+
+    document.getElementById('nc-mark-all')?.addEventListener('click', async () => {
+      await api('/api/admin/notifications/read', { method: 'POST', body: { all: true } });
+      state.notifications.forEach((n) => (n.is_read = true));
+      renderCenter();
+      toast('Todas marcadas como leídas');
+    });
+
+    document.getElementById('nc-clear-all')?.addEventListener('click', async () => {
+      if (!confirm('¿Vaciar todo el historial de notificaciones?')) return;
+      await api('/api/admin/notifications', { method: 'DELETE', body: { all: true } });
+      state.notifications = [];
+      renderCenter();
+      toast('Historial limpiado');
+    });
+
+    root.querySelectorAll('[data-nc-del]').forEach((b) => {
+      b.onclick = async (e) => {
+        e.stopPropagation();
+        const id = Number(b.dataset.ncDel);
+        await api('/api/admin/notifications', { method: 'DELETE', body: { id } });
+        state.notifications = state.notifications.filter((n) => n.id !== id);
+        renderCenter();
+      };
+    });
+
+    root.querySelectorAll('[data-nc-open]').forEach((el) => {
+      el.onclick = async () => {
+        const id = Number(el.dataset.ncOpen);
+        const url = el.dataset.ncUrl;
+        const item = state.notifications.find((n) => n.id === id);
+        if (item && !item.is_read) {
+          item.is_read = true;
+          api('/api/admin/notifications/read', { method: 'POST', body: { id }, silent: true }).catch(() => {});
+          updateBellBadge(state.notifications.filter((n) => !n.is_read).length);
+        }
+        document.getElementById('os-modal-backdrop')?.classList.remove('open');
+        navigateTo(viewFromUrl(url));
+      };
+    });
+
+    // Preferences auto-save
+    const savePrefs = async () => {
+      const next = {
+        mail: Boolean(document.getElementById('np-mail')?.checked),
+        github: Boolean(document.getElementById('np-github')?.checked),
+        comments: Boolean(document.getElementById('np-comments')?.checked),
+        calendar: Boolean(document.getElementById('np-calendar')?.checked),
+        calendarMinutesBefore: Number(document.getElementById('np-cal-mins')?.value || 15),
+        sound: Boolean(document.getElementById('np-sound')?.checked),
+      };
+      const res = await api('/api/admin/notifications/prefs', { method: 'PUT', body: next });
+      state.prefs = res.prefs || next;
+      cachedNotifPrefs = state.prefs;
+      toast('Preferencias guardadas');
+    };
+    ['np-mail', 'np-github', 'np-comments', 'np-calendar', 'np-cal-mins', 'np-sound'].forEach((id) => {
+      document.getElementById(id)?.addEventListener('change', savePrefs);
+    });
+
+    document.getElementById('nc-enable-push')?.addEventListener('click', async () => {
+      await enablePushNotifications(document.getElementById('nc-enable-push'));
+      await loadCenter();
+    });
+
+    document.getElementById('nc-test-push')?.addEventListener('click', () =>
+      withLoading(
+        document.getElementById('nc-test-push'),
+        async () => {
+          const r = await api('/api/admin/push/test', { method: 'POST' });
+          toast(r.sent ? `Notificación de prueba enviada (${r.sent})` : 'No hay dispositivos suscriptos aún');
+        },
+        'Enviando…'
+      )
+    );
+
+    root.querySelectorAll('[data-nc-del-dev]').forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm('¿Desconectar este dispositivo de las notificaciones push?')) return;
+        const id = Number(b.dataset.ncDelDev);
+        await api(`/api/admin/push/devices/${id}`, { method: 'DELETE' });
+        state.devices = state.devices.filter((d) => d.id !== id);
+        renderCenter();
+        toast('Dispositivo desconectado');
+      };
+    });
+  }
+}
+
 function showLiveAlert({ iconName = 'sparkles', title, body, targetView }) {
+  playNotifChime();
   document.querySelector('.os-live-alert')?.remove();
   const el = document.createElement('div');
   el.className = 'os-live-alert';
@@ -996,6 +1307,9 @@ async function pollLiveSummary() {
 
   try {
     const data = await api('/api/admin/live-summary', { silent: true, cache: false, timeoutMs: 12000 });
+    if (data?.prefs) cachedNotifPrefs = data.prefs;
+    updateBellBadge(Number(data?.unreadNotifsCount || 0));
+
     const unreadMail = Number(data?.mail?.unreadCount || 0);
     const latestMail = data?.mail?.latest || null;
     const latestIssue = data?.github?.latest || null;
@@ -1035,7 +1349,7 @@ async function pollLiveSummary() {
     const nextCommentId = Number(latestComment?.id || 0);
 
     if (liveSnapshot.initialized) {
-      if (nextMailTs > liveSnapshot.mailTs && latestMail) {
+      if (nextMailTs > liveSnapshot.mailTs && latestMail && cachedNotifPrefs.mail !== false) {
         const sender = String(latestMail.from || '').replace(/<.*>/, '').replace(/"/g, '').trim();
         showLiveAlert({
           iconName: 'mail',
@@ -1044,7 +1358,7 @@ async function pollLiveSummary() {
           targetView: 'mail',
         });
         invalidateApiCache('/api/mail');
-      } else if (nextIssueKey && nextIssueKey !== liveSnapshot.issueKey && latestIssue) {
+      } else if (nextIssueKey && nextIssueKey !== liveSnapshot.issueKey && latestIssue && cachedNotifPrefs.github !== false) {
         showLiveAlert({
           iconName: 'github',
           title: `Issue actualizado · ${latestIssue.repoShort} #${latestIssue.number}`,
@@ -1052,7 +1366,7 @@ async function pollLiveSummary() {
           targetView: 'tasks',
         });
         invalidateApiCache('/api/todos');
-      } else if (nextCommentId > liveSnapshot.commentId && latestComment) {
+      } else if (nextCommentId > liveSnapshot.commentId && latestComment && cachedNotifPrefs.comments !== false) {
         showLiveAlert({
           iconName: 'messageSquare',
           title: `Nuevo comentario · ${latestComment.author}`,
@@ -1597,6 +1911,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   document.getElementById('btn-bnav-more')?.addEventListener('click', openMoreSheet);
   document.getElementById('btn-mobile-actions')?.addEventListener('click', openTopbarActionsSheet);
+  document.getElementById('btn-notif-bell')?.addEventListener('click', openNotificationCenterModal);
   initLiquidBottomNav();
   startLiveClock();
   startGlobalLiveWatcher();

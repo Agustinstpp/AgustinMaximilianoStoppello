@@ -53,7 +53,6 @@ export async function renderMailView(container, topbarRight, { openModal, onOpen
   container.classList.add('os-content--flush');
 
   topbarRight.innerHTML = `
-    <span class="os-live-pill" title="Sincronización automática en tiempo real"><span class="os-live-dot"></span>En vivo</span>
     <div class="os-toolbar-group">
       <button type="button" class="os-icon-action" id="btn-mail-accounts" title="Administrar cuentas de Google">${icon('settings', 15)}</button>
     </div>
