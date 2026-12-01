@@ -1411,7 +1411,7 @@ const VIEW_LABELS = {
   calendar: `${icon('calendar', 14)} Calendario`,
   mail: `${icon('mail', 14)} Correo`,
   tasks: `${icon('checkSquare', 14)} Tareas`,
-  chat: `${icon('sparkles', 14)} Chat IA · Yvy`,
+  chat: `${icon('sparkles', 14)} Chat IA`,
   projects: `${icon('layers', 14)} Proyectos`,
   brands: `${icon('briefcase', 14)} Trabajos por Marca`,
   posts: `${icon('penTool', 14)} Blog`,
@@ -1775,7 +1775,7 @@ function openMoreSheet() {
       </button>
       <button type="button" class="os-sheet-tile ${currentView === 'chat' ? 'active' : ''}" data-more-view="chat">
         ${icon('sparkles', 19)}
-        <span>Chat IA · Yvy</span>
+        <span>Chat IA</span>
       </button>
       <button type="button" class="os-sheet-tile ${currentView === 'posts' ? 'active' : ''}" data-more-view="posts">
         ${icon('penTool', 19)}

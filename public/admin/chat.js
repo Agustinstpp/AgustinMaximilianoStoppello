@@ -576,6 +576,10 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
   }
 
   function render() {
+    const isGemini = getActiveProviderKey() === 'gemini';
+    const activeBrandName = isGemini ? 'Gemini' : 'Yvy';
+    const activeBrandBadge = isGemini ? 'Google Gemini' : 'Smart Techs IA';
+
     const renderedMsgs = messages.map((m, idx) => {
       if (m.role === 'user') {
         return `
@@ -589,11 +593,11 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
       const md = renderChatMarkdown(m.content);
       return `
         <div class="yvy-msg yvy-msg--ai" data-msg-idx="${idx}">
-          <div class="yvy-ai-avatar" title="Yvy · Smart Techs IA">${icon('sparkles', 15)}</div>
+          <div class="yvy-ai-avatar" title="${esc(activeBrandName)} · ${esc(activeBrandBadge)}">${icon('sparkles', 15)}</div>
           <div class="yvy-ai-body">
             <div class="yvy-ai-meta">
-              <strong>Yvy</strong>
-              <span class="os-pill" style="font-size:10px;">Smart Techs IA</span>
+              <strong>${esc(activeBrandName)}</strong>
+              <span class="os-pill" style="font-size:10px;">${esc(activeBrandBadge)}</span>
               <span style="font-size:11px;color:var(--os-text-3);">${m.created_at ? fmtDateTime(m.created_at) : ''}</span>
             </div>
             ${md.html}
@@ -654,7 +658,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
                          ? `<div class="yvy-msg yvy-msg--ai">
                               <div class="yvy-ai-avatar">${icon('sparkles', 15)}</div>
                               <div class="yvy-ai-body">
-                                <div class="yvy-typing"><span></span><span></span><span></span><small style="margin-left:6px;color:var(--os-text-3);">Yvy está pensando…</small></div>
+                                <div class="yvy-typing"><span></span><span></span><span></span><small style="margin-left:6px;color:var(--os-text-3);">${esc(activeBrandName)} está pensando…</small></div>
                               </div>
                             </div>`
                          : ''
@@ -662,8 +666,12 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
                    </div>`
                 : `<div class="yvy-welcome">
                      <div class="yvy-welcome-orb">${icon('sparkles', 28)}</div>
-                     <h1 class="yvy-welcome-title">Hola, <span>Agustín</span></h1>
-                     <p class="yvy-welcome-sub">Soy <strong>Yvy</strong>, la IA oficial de Smart Techs. Preguntame lo que necesites, adjuntá archivos o hablame con el micrófono.</p>
+                     <h1 class="yvy-welcome-title">${isGemini ? 'Hola <span>Agustín</span>' : 'Hola, <span>Agustín</span>'}</h1>
+                     <p class="yvy-welcome-sub">${
+                       isGemini
+                         ? '¿En qué te puedo ayudar hoy? Preguntame lo que necesites, adjuntá archivos o hablame con el micrófono.'
+                         : 'Soy <strong>Yvy</strong>, la IA oficial de Smart Techs. Preguntame lo que necesites, adjuntá archivos o hablame con el micrófono.'
+                     }</p>
                      <div class="yvy-suggestions">
                        ${SUGGESTIONS.map(
                          (s, idx) => `
@@ -679,10 +687,9 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
           </div>
 
           <div class="yvy-composer-wrap">
-            ${renderUsageStripHtml()}
             <div class="yvy-composer">
               <div id="yvy-att-bar" style="display:none;align-items:center;gap:6px;padding:0 4px 8px;"></div>
-              <textarea id="yvy-input" class="yvy-textarea" rows="1" placeholder="Preguntale a Yvy lo que quieras… (Enter para enviar)"></textarea>
+              <textarea id="yvy-input" class="yvy-textarea" rows="1" placeholder="${isGemini ? 'Escribí tu consulta… (Enter para enviar)' : 'Preguntale a Yvy lo que quieras… (Enter para enviar)'}"></textarea>
               <div class="yvy-composer-bar">
                 <div style="display:flex;align-items:center;gap:4px;">
                   <button type="button" class="os-icon-action" id="yvy-btn-attach" title="Adjuntar imagen, PDF o código">${icon('paperclip', 16)}</button>

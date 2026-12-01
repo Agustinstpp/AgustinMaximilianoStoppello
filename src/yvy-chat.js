@@ -448,6 +448,57 @@ async function executeYvyActions(rawReply, env) {
   return { cleanReply, executed };
 }
 
+async function generateAiChatTitle(userText, assistantReply, env) {
+  const fallback = userText.replace(/\s+/g, ' ').slice(0, 52) + (userText.length > 52 ? '…' : '');
+  const titlePrompt = `Generá un título muy corto y descriptivo (entre 2 y 5 palabras, en español, sin comillas, sin emojis, sin punto final) que resuma exactamente qué está pidiendo o de qué trata esta conversación.\n\nPedido del usuario: ${String(userText || '').slice(0, 500)}\nRespuesta: ${String(assistantReply || '').slice(0, 350)}\n\nRespondé ÚNICAMENTE con el título.`;
+  let raw = '';
+
+  if (env?.YVY) {
+    try {
+      const res = await env.YVY.fetch('https://yvyspace.internal/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemPrompt: 'Sos un generador de títulos breves para chats. Devolvé solo el título (2 a 5 palabras), sin comillas ni explicación.',
+          messages: [{ role: 'user', content: titlePrompt }],
+          model: '@cf/meta/llama-3.1-8b-instruct-fast',
+        }),
+      });
+      if (res.ok) {
+        const d = await res.json();
+        raw = String(d?.reply || d?.response || d?.text || d?.message || '').trim();
+      }
+    } catch {
+      // fallback below
+    }
+  }
+
+  if (!raw && env?.AI) {
+    try {
+      const aiRes = await env.AI.run('@cf/meta/llama-3.1-8b-instruct-fast', {
+        messages: [
+          { role: 'system', content: 'Devolvé únicamente un título breve en español (2 a 5 palabras), sin comillas ni punto final.' },
+          { role: 'user', content: titlePrompt },
+        ],
+        max_tokens: 32,
+      });
+      raw = String(aiRes?.response || '').trim();
+    } catch {
+      // ignore
+    }
+  }
+
+  const cleaned = raw
+    .split('\n')[0]
+    .replace(/^(título|titulo)\s*:\s*/i, '')
+    .replace(/^["'«»`*#\-–—\s]+|["'«»`*#.\s]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (cleaned.length >= 3 && cleaned.length <= 70) return cleaned.slice(0, 60);
+  return fallback || 'Nuevo chat';
+}
+
 export async function sendYvyChatMessage(chatId, request, env) {
   const body = await readJson(request);
   const content = String(body.content || '').trim().slice(0, 12000);
@@ -469,11 +520,9 @@ export async function sendYvyChatMessage(chatId, request, env) {
     .bind(chatId, userText, attachment?.name || null)
     .first();
 
-  // Auto-generate chat title from first prompt
-  let nextTitle = chat.title;
-  if (!chat.title || chat.title === 'Nuevo chat') {
-    nextTitle = userText.replace(/\s+/g, ' ').slice(0, 56) + (userText.length > 56 ? '…' : '');
-  }
+  // Auto-generate contextual AI chat title on first message
+  const needsAiTitle = !chat.title || chat.title === 'Nuevo chat';
+  let nextTitle = chat.title || 'Nuevo chat';
 
   // Fetch recent conversation history + live workspace context in parallel
   const [{ results: histRows }, liveWorkspaceCtx] = await Promise.all([
@@ -590,6 +639,10 @@ Solo usá [[ACTION:...]] cuando el usuario realmente pida crear/guardar/completa
 
   const { cleanReply, executed } = await executeYvyActions(rawReply, env);
   const finalReply = cleanReply || (executed.length ? 'Listo, ya ejecuté los cambios en tu sistema.' : rawReply);
+
+  if (needsAiTitle) {
+    nextTitle = await generateAiChatTitle(userText, finalReply, env);
+  }
 
   const assistantMsg = await env.DB.prepare(
     `INSERT INTO yvy_messages (chat_id, role, content) VALUES (?, 'assistant', ?) RETURNING *`
