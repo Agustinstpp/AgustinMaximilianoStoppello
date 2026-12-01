@@ -21,7 +21,95 @@ const ALLOWED_MODELS = [
   '@cf/qwen/qwen2.5-coder-32b-instruct',
   '@cf/meta/llama-3.2-11b-vision-instruct',
   '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+  'gemini:gemini-2.5-flash',
+  'gemini:gemini-2.5-pro',
+  'gemini:gemini-3-flash-preview',
+  'gemini:gemini-3.1-pro-preview',
 ];
+
+async function callGeminiApi(geminiModel, systemPrompt, messages, attachment, env) {
+  const apiKey = env?.GEMINI_API_KEY;
+  if (!apiKey) {
+    return { ok: false, error: 'GEMINI_API_KEY no está configurada en el servidor.' };
+  }
+
+  const contents = messages.map((m, idx) => {
+    const isLastUser = idx === messages.length - 1 && m.role !== 'assistant';
+    const parts = [];
+    let text = String(m.content || '');
+
+    if (isLastUser && attachment && attachment.data) {
+      const dataStr = String(attachment.data);
+      const dataUrlMatch = dataStr.match(/^data:([^;]+);base64,(.+)$/);
+      if (dataUrlMatch) {
+        parts.push({
+          inlineData: {
+            mimeType: dataUrlMatch[1],
+            data: dataUrlMatch[2],
+          },
+        });
+      } else {
+        text = `${text}\n\n[Archivo adjunto: ${attachment.name || 'archivo'}]\n${dataStr.slice(0, 24000)}`;
+      }
+    }
+
+    if (text) parts.push({ text });
+    return {
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: parts.length ? parts : [{ text: '...' }],
+    };
+  });
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
+    },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents,
+      generationConfig: {
+        temperature: 0.7,
+        maxOutputTokens: 4096,
+      },
+    }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const errMsg = data?.error?.message || `HTTP ${res.status}`;
+    if (res.status === 402) {
+      return {
+        ok: false,
+        status: 402,
+        error:
+          'Google AI Studio devolvió error 402 (créditos prepagos agotados en el proyecto de esta API Key). Revisá el proyecto en https://ai.studio/projects o cambiá temporalmente a un motor Yvy.',
+      };
+    }
+    if (res.status === 429) {
+      return {
+        ok: false,
+        status: 429,
+        error: 'Se alcanzó el límite temporal de cuota en Google Gemini. Intentá en unos segundos o usá un motor Yvy.',
+      };
+    }
+    return { ok: false, status: res.status, error: `Error de Gemini (${res.status}): ${errMsg}` };
+  }
+
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const reply = parts
+    .filter((p) => typeof p.text === 'string' && !p.thought)
+    .map((p) => p.text)
+    .join('\n')
+    .trim();
+
+  if (!reply) {
+    return { ok: false, error: 'Gemini no devolvió texto en la respuesta.' };
+  }
+  return { ok: true, reply };
+}
 
 export async function listYvyChats(env) {
   const { results } = await env.DB.prepare(
@@ -273,38 +361,53 @@ Solo usá [[ACTION:...]] cuando el usuario realmente pida crear/guardar/completa
 
   let rawReply = '';
 
-  // Primary: Smart Techs official AI Worker ("yvyspace") via Service Binding
-  if (env?.YVY) {
+  if (model.startsWith('gemini:')) {
+    const geminiModel = model.slice('gemini:'.length);
     try {
-      const yvyRes = await env.YVY.fetch('https://yvyspace.internal/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemPrompt,
-          messages,
-          model,
-          ...(attachment ? { attachment } : {}),
-        }),
-      });
-      if (yvyRes.ok) {
-        const yvyData = await yvyRes.json();
-        rawReply = String(yvyData?.reply || yvyData?.response || yvyData?.text || yvyData?.message || '').trim();
+      const gRes = await callGeminiApi(geminiModel, systemPrompt, messages, attachment, env);
+      if (gRes.ok) {
+        rawReply = gRes.reply;
+      } else {
+        rawReply = `⚠️ ${gRes.error}`;
       }
     } catch (err) {
-      console.error('YVY service binding error:', err);
+      console.error('Gemini API error:', err);
+      rawReply = '⚠️ Hubo un error de conexión al consultar Google Gemini. Intentá nuevamente o seleccioná un motor Yvy.';
     }
-  }
+  } else {
+    // Primary: Smart Techs official AI Worker ("yvyspace") via Service Binding
+    if (env?.YVY) {
+      try {
+        const yvyRes = await env.YVY.fetch('https://yvyspace.internal/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            systemPrompt,
+            messages,
+            model,
+            ...(attachment ? { attachment } : {}),
+          }),
+        });
+        if (yvyRes.ok) {
+          const yvyData = await yvyRes.json();
+          rawReply = String(yvyData?.reply || yvyData?.response || yvyData?.text || yvyData?.message || '').trim();
+        }
+      } catch (err) {
+        console.error('YVY service binding error:', err);
+      }
+    }
 
-  // Fallback: direct Workers AI
-  if (!rawReply && env?.AI) {
-    try {
-      const aiRes = await env.AI.run('@cf/meta/llama-3.1-8b-instruct-fast', {
-        messages: [{ role: 'system', content: systemPrompt }, ...messages],
-        max_tokens: 2048,
-      });
-      rawReply = String(aiRes?.response || '').trim();
-    } catch (err) {
-      console.error('Direct Workers AI fallback error:', err);
+    // Fallback: direct Workers AI
+    if (!rawReply && env?.AI) {
+      try {
+        const aiRes = await env.AI.run('@cf/meta/llama-3.1-8b-instruct-fast', {
+          messages: [{ role: 'system', content: systemPrompt }, ...messages],
+          max_tokens: 2048,
+        });
+        rawReply = String(aiRes?.response || '').trim();
+      } catch (err) {
+        console.error('Direct Workers AI fallback error:', err);
+      }
     }
   }
 

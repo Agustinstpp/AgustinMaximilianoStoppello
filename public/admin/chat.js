@@ -4,10 +4,14 @@ import { api, esc, toast, fmtDateTime, invalidateApiCache } from './api.js';
 import { icon } from './icons.js';
 
 const MODELS = [
-  { id: '@cf/meta/llama-3.1-8b-instruct-fast', label: 'Yvy Flash' },
-  { id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', label: 'Yvy Pro' },
-  { id: '@cf/qwen/qwen2.5-coder-32b-instruct', label: 'Yvy Code' },
-  { id: '@cf/meta/llama-3.2-11b-vision-instruct', label: 'Yvy Vision' },
+  { id: '@cf/meta/llama-3.1-8b-instruct-fast', label: 'Yvy Flash', group: 'Yvy · Smart Techs' },
+  { id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', label: 'Yvy Pro', group: 'Yvy · Smart Techs' },
+  { id: '@cf/qwen/qwen2.5-coder-32b-instruct', label: 'Yvy Code', group: 'Yvy · Smart Techs' },
+  { id: '@cf/meta/llama-3.2-11b-vision-instruct', label: 'Yvy Vision', group: 'Yvy · Smart Techs' },
+  { id: 'gemini:gemini-2.5-flash', label: 'Gemini 2.5 Flash', group: 'Google Gemini' },
+  { id: 'gemini:gemini-2.5-pro', label: 'Gemini 2.5 Pro', group: 'Google Gemini' },
+  { id: 'gemini:gemini-3-flash-preview', label: 'Gemini 3 Flash', group: 'Google Gemini' },
+  { id: 'gemini:gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro', group: 'Google Gemini' },
 ];
 
 const SUGGESTIONS = [
@@ -135,8 +139,17 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
 
   topbarRight.innerHTML = `
     <button type="button" class="os-btn os-btn-sm os-btn-pill yvy-mobile-hist-btn" id="yvy-toggle-hist">${icon('list', 14)} Historial</button>
-    <select class="gtask-filter-select" id="yvy-model-select" title="Modelo de Yvy IA">
-      ${MODELS.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('')}
+    <select class="gtask-filter-select" id="yvy-model-select" title="Motor de IA">
+      <optgroup label="Yvy · Smart Techs">
+        ${MODELS.filter((m) => m.group === 'Yvy · Smart Techs')
+          .map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`)
+          .join('')}
+      </optgroup>
+      <optgroup label="Google Gemini">
+        ${MODELS.filter((m) => m.group === 'Google Gemini')
+          .map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`)
+          .join('')}
+      </optgroup>
     </select>
     <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="yvy-new-chat-top">${icon('plus', 14)} Nuevo chat</button>
   `;
@@ -339,7 +352,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
           type: isImg ? 'image' : file.type || 'text/plain',
           data: reader.result,
         };
-        if (isImg) {
+        if (isImg && !selectedModel.startsWith('gemini:')) {
           selectedModel = '@cf/meta/llama-3.2-11b-vision-instruct';
           const sel = document.getElementById('yvy-model-select');
           if (sel) sel.value = selectedModel;
