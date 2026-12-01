@@ -42,6 +42,9 @@ import {
   getGithubPrFiles,
   addGithubIssueComment,
   editGithubIssue,
+  getGithubRepoTree,
+  getGithubFileContent,
+  createGithubBranchAndPr,
 } from './github.js';
 
 import {
@@ -86,6 +89,20 @@ import {
   getYvyUsage,
   updateYvyUsageBudgets,
 } from './yvy-chat.js';
+
+import {
+  listCodeSessions,
+  createCodeSession,
+  getCodeSession,
+  updateCodeSession,
+  deleteCodeSession,
+  sendCodeSessionMessage,
+  serveCodePreviewFrame,
+  getCodeRepoBranches,
+  getCodeRepoTree,
+  getCodeRepoFile,
+  publishCodeToGithub,
+} from './yvy-code.js';
 
 const APP_VERSION = '3.3.0';
 
@@ -1318,6 +1335,36 @@ async function handleApi(request, url, env) {
     const authErr = await requireAdmin(request, env);
     if (authErr) return authErr;
 
+    if (route === 'yvy/code/sessions') {
+      if (method === 'GET') return listCodeSessions(env);
+      if (method === 'POST') return createCodeSession(request, env);
+      return methodNotAllowed();
+    }
+    if (route.startsWith('yvy/code/sessions/')) {
+      const rest = route.slice('yvy/code/sessions/'.length).split('/');
+      const sid = rest[0];
+      if (rest.length === 2 && rest[1] === 'send') {
+        return method === 'POST' ? sendCodeSessionMessage(sid, request, env) : methodNotAllowed();
+      }
+      if (rest.length === 1 && sid) {
+        if (method === 'GET') return getCodeSession(sid, env);
+        if (method === 'PUT' || method === 'PATCH') return updateCodeSession(sid, request, env);
+        if (method === 'DELETE') return deleteCodeSession(sid, env);
+        return methodNotAllowed();
+      }
+    }
+    if (route === 'yvy/code/github/branches') {
+      return method === 'GET' ? getCodeRepoBranches(url, env) : methodNotAllowed();
+    }
+    if (route === 'yvy/code/github/tree') {
+      return method === 'GET' ? getCodeRepoTree(url, env) : methodNotAllowed();
+    }
+    if (route === 'yvy/code/github/file') {
+      return method === 'GET' ? getCodeRepoFile(url, env) : methodNotAllowed();
+    }
+    if (route === 'yvy/code/github/publish') {
+      return method === 'POST' ? publishCodeToGithub(request, env) : methodNotAllowed();
+    }
     if (route === 'yvy/usage') {
       return method === 'GET' ? getYvyUsage(env) : methodNotAllowed();
     }
@@ -1364,6 +1411,15 @@ async function handleApi(request, url, env) {
     }
     if (route === 'github/pr-files') {
       return method === 'GET' ? getGithubPrFiles(url, env) : methodNotAllowed();
+    }
+    if (route === 'github/repo-tree') {
+      return method === 'GET' ? getGithubRepoTree(url, env) : methodNotAllowed();
+    }
+    if (route === 'github/file') {
+      return method === 'GET' ? getGithubFileContent(url, env) : methodNotAllowed();
+    }
+    if (route === 'github/create-branch-pr') {
+      return method === 'POST' ? createGithubBranchAndPr(request, env) : methodNotAllowed();
     }
 
     if (route === 'workspace/pages') {
@@ -1573,6 +1629,10 @@ export default {
           return new Response(null, { status: 204, headers: CORS_HEADERS });
         }
         return withSecurityHeaders(await handleHealth(env));
+      }
+
+      if (url.pathname === '/code-preview') {
+        return serveCodePreviewFrame();
       }
 
       if (url.pathname.startsWith('/api/')) {

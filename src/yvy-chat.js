@@ -16,7 +16,7 @@ async function readJson(request) {
   }
 }
 
-const ALLOWED_MODELS = [
+export const ALLOWED_MODELS = [
   '@cf/meta/llama-3.1-8b-instruct-fast',
   '@cf/qwen/qwen2.5-coder-32b-instruct',
   '@cf/meta/llama-3.2-11b-vision-instruct',
@@ -27,7 +27,7 @@ const ALLOWED_MODELS = [
   'gemini:gemini-3.1-pro-preview',
 ];
 
-async function callGeminiApi(geminiModel, systemPrompt, messages, attachment, env) {
+async function callGeminiApi(geminiModel, systemPrompt, messages, attachment, env, maxOutputTokens = 4096) {
   const apiKey = env?.GEMINI_API_KEY;
   if (!apiKey) {
     return { ok: false, error: 'GEMINI_API_KEY no está configurada en el servidor.' };
@@ -72,7 +72,7 @@ async function callGeminiApi(geminiModel, systemPrompt, messages, attachment, en
       contents,
       generationConfig: {
         temperature: 0.7,
-        maxOutputTokens: 4096,
+        maxOutputTokens: Math.max(1024, Math.min(32768, Number(maxOutputTokens) || 4096)),
       },
     }),
   });
@@ -291,7 +291,7 @@ export async function deleteYvyChat(chatId, env) {
   return json({ ok: true, id: chatId });
 }
 
-async function buildLiveWorkspaceContext(env) {
+export async function buildLiveWorkspaceContext(env) {
   const nowAr = new Date().toLocaleString('es-AR', {
     timeZone: 'America/Argentina/Buenos_Aires',
     weekday: 'long',
@@ -448,7 +448,7 @@ async function executeYvyActions(rawReply, env) {
   return { cleanReply, executed };
 }
 
-async function generateAiChatTitle(userText, assistantReply, env) {
+export async function generateAiChatTitle(userText, assistantReply, env) {
   const fallback = userText.replace(/\s+/g, ' ').slice(0, 52) + (userText.length > 52 ? '…' : '');
   const titlePrompt = `Generá un título muy corto y descriptivo (entre 2 y 5 palabras, en español, sin comillas, sin emojis, sin punto final) que resuma exactamente qué está pidiendo o de qué trata esta conversación.\n\nPedido del usuario: ${String(userText || '').slice(0, 500)}\nRespuesta: ${String(assistantReply || '').slice(0, 350)}\n\nRespondé ÚNICAMENTE con el título.`;
   let raw = '';
@@ -499,10 +499,162 @@ async function generateAiChatTitle(userText, assistantReply, env) {
   return fallback || 'Nuevo chat';
 }
 
+/**
+ * Shared AI completion runner for Chat IA and Code Studio.
+ * Routes to Google Gemini (model prefix "gemini:") or Smart Techs Yvy (yvyspace + Workers AI fallback)
+ * and records token usage in yvy_usage_log.
+ */
+export async function runYvyCompletion(env, { model, systemPrompt, messages, attachment = null, maxTokens = 4096 }) {
+  let rawReply = '';
+  let turnUsage = null;
+  const provider = String(model || '').startsWith('gemini:') ? 'gemini' : 'yvy';
+
+  if (provider === 'gemini') {
+    const geminiModel = model.slice('gemini:'.length);
+    try {
+      const gRes = await callGeminiApi(geminiModel, systemPrompt, messages, attachment, env, maxTokens);
+      if (gRes.ok) {
+        rawReply = gRes.reply;
+        turnUsage = gRes.usage || null;
+      } else {
+        rawReply = `⚠️ ${gRes.error}`;
+      }
+    } catch (err) {
+      console.error('Gemini API error:', err);
+      rawReply = '⚠️ Hubo un error de conexión al consultar Google Gemini. Intentá nuevamente o seleccioná un motor Yvy.';
+    }
+  } else {
+    if (env?.YVY) {
+      try {
+        const yvyRes = await env.YVY.fetch('https://yvyspace.internal/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            systemPrompt,
+            messages,
+            model,
+            max_tokens: maxTokens,
+            ...(attachment ? { attachment } : {}),
+          }),
+        });
+        if (yvyRes.ok) {
+          const yvyData = await yvyRes.json();
+          rawReply = String(yvyData?.reply || yvyData?.response || yvyData?.text || yvyData?.message || '').trim();
+          if (yvyData?.usage) {
+            const pt = Number(yvyData.usage.prompt_tokens || yvyData.usage.promptTokenCount || 0);
+            const ct = Number(yvyData.usage.completion_tokens || yvyData.usage.candidatesTokenCount || 0);
+            const tt = Number(yvyData.usage.total_tokens || yvyData.usage.totalTokenCount || pt + ct);
+            if (tt > 0) turnUsage = { promptTokens: pt, completionTokens: ct, totalTokens: tt };
+          }
+        }
+      } catch (err) {
+        console.error('YVY service binding error:', err);
+      }
+    }
+
+    if (!rawReply && env?.AI) {
+      try {
+        const fallbackModel = ALLOWED_MODELS.includes(model) && !model.startsWith('gemini:') ? model : '@cf/meta/llama-3.1-8b-instruct-fast';
+        const aiRes = await env.AI.run(fallbackModel, {
+          messages: [{ role: 'system', content: systemPrompt }, ...messages],
+          max_tokens: Math.min(maxTokens, 4096),
+        });
+        rawReply = String(aiRes?.response || '').trim();
+      } catch (err) {
+        console.error('Direct Workers AI fallback error:', err);
+      }
+    }
+  }
+
+  if (!rawReply) {
+    rawReply = '⚠️ Hubo una intermitencia temporal al conectar con la IA. Intentá enviar tu mensaje nuevamente.';
+  }
+
+  if (!rawReply.startsWith('⚠️')) {
+    const promptEst = estimateTokens(systemPrompt) + messages.reduce((acc, m) => acc + estimateTokens(m.content), 0);
+    const compEst = estimateTokens(rawReply);
+    const pt = turnUsage?.promptTokens || promptEst;
+    const ct = turnUsage?.completionTokens || compEst;
+    const tt = turnUsage?.totalTokens || pt + ct;
+    turnUsage = { promptTokens: pt, completionTokens: ct, totalTokens: tt };
+    try {
+      await env.DB.prepare(
+        `INSERT INTO yvy_usage_log (provider, model, prompt_tokens, completion_tokens, total_tokens)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+        .bind(provider, model, pt, ct, tt)
+        .run();
+    } catch (err) {
+      console.error('Usage log insert error:', err);
+    }
+  }
+
+  return { reply: rawReply, usage: turnUsage, provider };
+}
+
+function extractGeneratedFiles(rawReply, mode) {
+  const files = [];
+  const fileTagRegex = /\[\[FILE:([^\]]+)\]\]([\s\S]*?)\[\[\/FILE\]\]/g;
+  let match;
+  let cleaned = String(rawReply || '');
+
+  while ((match = fileTagRegex.exec(rawReply)) !== null) {
+    const path = String(match[1] || '').trim().replace(/^\/+/, '').slice(0, 180);
+    let code = String(match[2] || '').replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+    // Strip accidental outer markdown code fence if model wrapped content inside [[FILE]]
+    const fence = code.match(/^```[a-zA-Z0-9_-]*\r?\n([\s\S]*?)\r?\n```$/);
+    if (fence) code = fence[1];
+    if (path) {
+      files.push({ path, content: code });
+    }
+  }
+
+  if (files.length) {
+    cleaned = cleaned.replace(fileTagRegex, (_, p) => `\n> Archivo actualizado en Code Studio: \`${String(p).trim()}\`\n`);
+    return { files, cleanedReply: cleaned.replace(/\n{3,}/g, '\n\n').trim() };
+  }
+
+  // Fallback in Code mode: if model emitted standard fenced html/css/js blocks, extract them for live Preview
+  if (mode === 'code') {
+    const fenceRegex = /```([a-zA-Z0-9_.-]+)?\r?\n([\s\S]*?)```/g;
+    let fm;
+    let htmlCount = 0;
+    let cssCount = 0;
+    let jsCount = 0;
+    while ((fm = fenceRegex.exec(rawReply)) !== null) {
+      const lang = String(fm[1] || '').toLowerCase();
+      const code = String(fm[2] || '').trim();
+      if (!code || code.length < 18) continue;
+      if (lang === 'html' || lang === 'htm' || (!lang && /<(!doctype|html|div|section|main|style|script)/i.test(code))) {
+        htmlCount += 1;
+        files.push({ path: htmlCount === 1 ? 'index.html' : `view-${htmlCount}.html`, content: code });
+      } else if (lang === 'css') {
+        cssCount += 1;
+        files.push({ path: cssCount === 1 ? 'styles.css' : `styles-${cssCount}.css`, content: code });
+      } else if (lang === 'js' || lang === 'javascript') {
+        jsCount += 1;
+        files.push({ path: jsCount === 1 ? 'app.js' : `script-${jsCount}.js`, content: code });
+      } else if (lang === 'svg') {
+        files.push({ path: 'preview.svg', content: code });
+      }
+    }
+  }
+
+  return { files, cleanedReply: cleaned.trim() };
+}
+
 export async function sendYvyChatMessage(chatId, request, env) {
   const body = await readJson(request);
   const content = String(body.content || '').trim().slice(0, 12000);
   const attachment = body.attachment && typeof body.attachment === 'object' ? body.attachment : null;
+  const mode = body.mode === 'code' ? 'code' : 'chat';
+  const plugins = body.plugins && typeof body.plugins === 'object' ? body.plugins : {};
+  const useWorkspacePlugin = plugins.workspace !== false;
+  const useActionsPlugin = plugins.actions !== false;
+  const workspaceFiles = Array.isArray(body.workspaceFiles) ? body.workspaceFiles.slice(0, 10) : [];
+  const activeFile = typeof body.activeFile === 'string' ? body.activeFile.trim() : '';
+  const repoContext = body.repoContext && typeof body.repoContext === 'object' ? body.repoContext : null;
+
   if (!content && !attachment) {
     return json({ error: 'Escribí un mensaje o adjuntá un archivo.' }, 400);
   }
@@ -529,21 +681,55 @@ export async function sendYvyChatMessage(chatId, request, env) {
     env.DB.prepare('SELECT role, content FROM yvy_messages WHERE chat_id = ? ORDER BY id DESC LIMIT 20')
       .bind(chatId)
       .all(),
-    buildLiveWorkspaceContext(env),
+    useWorkspacePlugin ? buildLiveWorkspaceContext(env) : Promise.resolve(''),
   ]);
 
   const messages = (histRows || [])
     .reverse()
     .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }));
 
-  const systemPrompt = `Sos Yvy, la asistente oficial de inteligencia artificial de Smart Techs Argentina integrada dentro del sistema privado de Agustín Stoppello (agustinst.code).
-Tenés acceso en tiempo real a las tareas, issues de GitHub, calendario, artículos del blog, proyectos, notas, comentarios de lectores y estadísticas de Agustín.
-Respondé de forma clara, proactiva, amigable (español de Argentina) y usando Markdown limpio.
+  const isGemini = model.startsWith('gemini:');
+  let systemPrompt = isGemini
+    ? `Sos un asistente de inteligencia artificial avanzado integrado en el panel privado de Agustín Stoppello (agustinst.code). Respondé de forma clara, precisa y directa (español de Argentina) usando Markdown limpio.`
+    : `Sos Yvy, la asistente oficial de inteligencia artificial de Smart Techs Argentina integrada dentro del sistema privado de Agustín Stoppello (agustinst.code). Respondé de forma clara, proactiva, amigable (español de Argentina) y usando Markdown limpio.`;
 
-DATOS EN VIVO DEL SISTEMA DE AGUSTÍN:
-${liveWorkspaceCtx}
+  if (mode === 'code') {
+    const filesSummary = workspaceFiles.length
+      ? workspaceFiles
+          .map((f) => {
+            const p = String(f.path || 'archivo.txt').slice(0, 140);
+            const c = String(f.content || '').slice(0, 6000);
+            return `--- ARCHIVO: ${p}${p === activeFile ? ' (ACTIVO)' : ''} ---\n${c}`;
+          })
+          .join('\n\n')
+      : '(Todavía no hay archivos cargados en Code Studio.)';
 
-ACCIONES QUE PODÉS EJECUTAR EN EL SISTEMA:
+    const repoNote = repoContext?.repo
+      ? `REPOSITORIO GITHUB CONECTADO: ${repoContext.repo} (rama base: ${repoContext.branch || 'main'}). Agustín puede revisar tus cambios en la pestaña Review/Diff y crear una rama alternativa + Pull Request con un clic.`
+      : 'WORKSPACE VIRTUAL: Agustín puede previsualizar en vivo HTML/CSS/JS en la pestaña Preview, editar archivos y revisar cambios en Review/Diff.';
+
+    systemPrompt += `\n\nESTÁS EN MODO CÓDIGO (CODE STUDIO — PANTALLA DIVIDIDA CON PREVIEW, ARCHIVOS Y REVIEW/DIFF):
+${repoNote}
+
+REGLAS OBLIGATORIAS PARA GENERAR O MODIFICAR ARCHIVOS:
+1. Cada vez que crees o modifiques un archivo de código, devolvé su contenido COMPLETO usando EXACTAMENTE estas etiquetas:
+[[FILE:ruta/del/archivo.ext]]
+...código completo...
+[[/FILE]]
+2. Si Agustín pide una interfaz web, landing, dashboard, componente o app visual, generá al menos [[FILE:index.html]] (podés separar estilos en [[FILE:styles.css]] y lógica en [[FILE:app.js]], que el Preview enlaza automáticamente) con diseño moderno, responsivo y listo para renderizarse en vivo.
+3. Si modificás un archivo existente del workspace o de GitHub, mantené su ruta exacta en [[FILE:ruta]] para que el visor de Review/Diff muestre exactamente las líneas agregadas y eliminadas.
+4. Fuera de las etiquetas [[FILE:...]], explicá brevemente qué hiciste y cómo probarlo.
+
+ARCHIVOS ACTUALES EN CODE STUDIO:
+${filesSummary}`;
+  }
+
+  if (useWorkspacePlugin && liveWorkspaceCtx) {
+    systemPrompt += `\n\nDATOS EN VIVO DEL SISTEMA DE AGUSTÍN:\n${liveWorkspaceCtx}`;
+  }
+
+  if (useActionsPlugin) {
+    systemPrompt += `\n\nACCIONES QUE PODÉS EJECUTAR EN EL SISTEMA:
 Cuando Agustín te pida explícitamente crear o completar una tarea, agendar un evento, crear una nota o guardar un borrador de artículo para el blog, incluí al final de tu respuesta uno o más bloques con este formato EXACTO (JSON válido en una sola línea):
 - Crear tarea: [[ACTION:{"type":"create_todo","title":"...","priority":"high|medium|low","due_date":"YYYY-MM-DD","notes":"..."}]]
 - Completar tarea existente (usando su ID): [[ACTION:{"type":"complete_todo","id":123}]]
@@ -551,94 +737,33 @@ Cuando Agustín te pida explícitamente crear o completar una tarea, agendar un 
 - Crear nota en Mis Notas: [[ACTION:{"type":"create_note","title":"...","content":"..."}]]
 - Crear borrador en el Blog (oculto para revisar): [[ACTION:{"type":"create_blog_draft","title":"...","summary":"...","content":"...markdown...","tags":["..."]}]]
 Solo usá [[ACTION:...]] cuando el usuario realmente pida crear/guardar/completar algo.`;
+  }
 
   let rawReply = '';
   let turnUsage = null;
-  const provider = model.startsWith('gemini:') ? 'gemini' : 'yvy';
-
-  if (provider === 'gemini') {
-    const geminiModel = model.slice('gemini:'.length);
-    try {
-      const gRes = await callGeminiApi(geminiModel, systemPrompt, messages, attachment, env);
-      if (gRes.ok) {
-        rawReply = gRes.reply;
-        turnUsage = gRes.usage || null;
-      } else {
-        rawReply = `⚠️ ${gRes.error}`;
-      }
-    } catch (err) {
-      console.error('Gemini API error:', err);
-      rawReply = '⚠️ Hubo un error de conexión al consultar Google Gemini. Intentá nuevamente o seleccioná un motor Yvy.';
-    }
-  } else {
-    // Primary: Smart Techs official AI Worker ("yvyspace") via Service Binding
-    if (env?.YVY) {
-      try {
-        const yvyRes = await env.YVY.fetch('https://yvyspace.internal/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            systemPrompt,
-            messages,
-            model,
-            ...(attachment ? { attachment } : {}),
-          }),
-        });
-        if (yvyRes.ok) {
-          const yvyData = await yvyRes.json();
-          rawReply = String(yvyData?.reply || yvyData?.response || yvyData?.text || yvyData?.message || '').trim();
-          if (yvyData?.usage) {
-            const pt = Number(yvyData.usage.prompt_tokens || yvyData.usage.promptTokenCount || 0);
-            const ct = Number(yvyData.usage.completion_tokens || yvyData.usage.candidatesTokenCount || 0);
-            const tt = Number(yvyData.usage.total_tokens || yvyData.usage.totalTokenCount || pt + ct);
-            if (tt > 0) turnUsage = { promptTokens: pt, completionTokens: ct, totalTokens: tt };
-          }
-        }
-      } catch (err) {
-        console.error('YVY service binding error:', err);
-      }
-    }
-
-    // Fallback: direct Workers AI
-    if (!rawReply && env?.AI) {
-      try {
-        const aiRes = await env.AI.run('@cf/meta/llama-3.1-8b-instruct-fast', {
-          messages: [{ role: 'system', content: systemPrompt }, ...messages],
-          max_tokens: 2048,
-        });
-        rawReply = String(aiRes?.response || '').trim();
-      } catch (err) {
-        console.error('Direct Workers AI fallback error:', err);
-      }
-    }
+  {
+    const r = await runYvyCompletion(env, {
+      model,
+      systemPrompt,
+      messages,
+      attachment,
+      maxTokens: mode === 'code' ? 6144 : 4096,
+    });
+    rawReply = r.reply;
+    turnUsage = r.usage;
   }
 
-  if (!rawReply) {
-    rawReply = 'Hubo una intermitencia temporal al conectar con Yvy. Intentá enviar tu mensaje nuevamente.';
-  }
-
-  // Record token usage (exact from provider or estimated if provider didn't return counts)
-  if (!rawReply.startsWith('⚠️')) {
-    const promptEst = estimateTokens(systemPrompt) + messages.reduce((acc, m) => acc + estimateTokens(m.content), 0);
-    const compEst = estimateTokens(rawReply);
-    const pt = turnUsage?.promptTokens || promptEst;
-    const ct = turnUsage?.completionTokens || compEst;
-    const tt = turnUsage?.totalTokens || pt + ct;
-    turnUsage = { promptTokens: pt, completionTokens: ct, totalTokens: tt };
-    try {
-      await env.DB.prepare(
-        `INSERT INTO yvy_usage_log (provider, model, prompt_tokens, completion_tokens, total_tokens)
-         VALUES (?, ?, ?, ?, ?)`
-      )
-        .bind(provider, model, pt, ct, tt)
-        .run();
-    } catch (err) {
-      console.error('Usage log insert error:', err);
-    }
-  }
-
-  const { cleanReply, executed } = await executeYvyActions(rawReply, env);
-  const finalReply = cleanReply || (executed.length ? 'Listo, ya ejecuté los cambios en tu sistema.' : rawReply);
+  const { files: generatedFiles, cleanedReply: replyWithoutFiles } = extractGeneratedFiles(rawReply, mode);
+  const { cleanReply, executed } = useActionsPlugin
+    ? await executeYvyActions(replyWithoutFiles, env)
+    : { cleanReply: replyWithoutFiles, executed: [] };
+  const finalReply =
+    cleanReply ||
+    (generatedFiles.length
+      ? `Listo, actualicé ${generatedFiles.length} archivo(s) en Code Studio.`
+      : executed.length
+        ? 'Listo, ya ejecuté los cambios en tu sistema.'
+        : rawReply);
 
   if (needsAiTitle) {
     nextTitle = await generateAiChatTitle(userText, finalReply, env);
@@ -664,6 +789,7 @@ Solo usá [[ACTION:...]] cuando el usuario realmente pida crear/guardar/completa
     userMessage: userMsg,
     assistantMessage: assistantMsg,
     executedActions: executed,
+    generatedFiles,
     lastTurnTokens: turnUsage?.totalTokens || 0,
     usage,
   });

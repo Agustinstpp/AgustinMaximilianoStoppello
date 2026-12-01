@@ -2,6 +2,14 @@
 
 import { api, esc, toast, fmtDateTime, invalidateApiCache } from './api.js';
 import { icon } from './icons.js';
+import {
+  CODE_SUGGESTIONS,
+  createCodeStudioState,
+  addStudioLog,
+  applyAiFilesToStudio,
+  renderCodeStudioHtml,
+  wireCodeStudioEvents,
+} from './code-studio.js';
 
 const MODELS = [
   { id: '@cf/meta/llama-3.1-8b-instruct-fast', label: 'Yvy Flash', group: 'Yvy · Smart Techs' },
@@ -137,6 +145,23 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
   let recognition = null;
   let mobileHistoryOpen = false;
   let usageData = null;
+  let chatMode = 'chat'; // 'chat' | 'code'
+  let mobileCodePane = 'chat'; // 'chat' | 'studio'
+  const studio = createCodeStudioState();
+
+  if (window.__yvyPreviewLogHandler) {
+    window.removeEventListener('message', window.__yvyPreviewLogHandler);
+  }
+  window.__yvyPreviewLogHandler = (ev) => {
+    if (ev?.data?.__yvyPreviewLog) {
+      addStudioLog(studio, ev.data.level || 'log', ev.data.text || '');
+      if (chatMode === 'code' && studio.tab === 'console') {
+        const body = container.querySelector('.cs-console-body');
+        if (body) render();
+      }
+    }
+  };
+  window.addEventListener('message', window.__yvyPreviewLogHandler);
 
   const fmtTokens = (n) => {
     const v = Number(n) || 0;
@@ -324,6 +349,10 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
 
   topbarRight.innerHTML = `
     <button type="button" class="os-btn os-btn-sm os-btn-pill yvy-mobile-hist-btn" id="yvy-toggle-hist">${icon('list', 14)} Historial</button>
+    <div class="yvy-mode-switch" role="tablist" aria-label="Modo de Chat IA">
+      <button type="button" class="yvy-mode-btn active" data-yvy-mode="chat" title="Chat normal">${icon('messageSquare', 13)} <span>Chat</span></button>
+      <button type="button" class="yvy-mode-btn" data-yvy-mode="code" title="Modo Código (Preview, Files, Review y GitHub)">${icon('code', 13)} <span>Código</span></button>
+    </div>
     <select class="gtask-filter-select" id="yvy-model-select" title="Motor de IA">
       <optgroup label="Yvy · Smart Techs">
         ${MODELS.filter((m) => m.group === 'Yvy · Smart Techs')
@@ -434,17 +463,32 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     scrollToBottom();
 
     try {
+      const workspaceFilesPayload =
+        chatMode === 'code'
+          ? Array.from(studio.files.values()).map((f) => ({ path: f.path, content: f.content }))
+          : [];
       const res = await api(`/api/yvy/chats/${encodeURIComponent(activeChatId)}/send`, {
         method: 'POST',
-        timeoutMs: 45000,
+        timeoutMs: 60000,
         body: {
           content: text,
           model: selectedModel,
+          mode: chatMode,
+          plugins: studio.plugins,
+          ...(chatMode === 'code'
+            ? {
+                workspaceFiles: workspaceFilesPayload,
+                activeFile: studio.activeFile || '',
+                repoContext: studio.github.selectedRepo
+                  ? { repo: studio.github.selectedRepo, branch: studio.github.branch }
+                  : null,
+              }
+            : {}),
           ...(attToSend ? { attachment: attToSend } : {}),
         },
       });
 
-      // Replace optimistic message & append Yvy reply
+      // Replace optimistic message & append AI reply
       messages = messages.filter((m) => !String(m.id).startsWith('tmp-'));
       if (res.userMessage) messages.push(res.userMessage);
       if (res.assistantMessage) {
@@ -454,6 +498,16 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
           toast(`Yvy ejecutó ${res.executedActions.length} acción(es) en tu sistema`);
         }
         messages.push(res.assistantMessage);
+      }
+
+      if (Array.isArray(res.generatedFiles) && res.generatedFiles.length) {
+        const count = applyAiFilesToStudio(studio, res.generatedFiles);
+        if (chatMode !== 'code') {
+          chatMode = 'code';
+          topbarRight.querySelectorAll('[data-yvy-mode]').forEach((b) => b.classList.toggle('active', b.dataset.yvyMode === 'code'));
+        }
+        mobileCodePane = 'studio';
+        toast(`Code Studio actualizó ${count} archivo(s)`);
       }
 
       if (res.usage) usageData = res.usage;
@@ -622,8 +676,10 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
         </div>`;
     });
 
+    const activeSuggestions = chatMode === 'code' ? CODE_SUGGESTIONS : SUGGESTIONS;
+
     container.innerHTML = `
-      <div class="yvy-layout ${mobileHistoryOpen ? 'history-open' : ''}">
+      <div class="yvy-layout ${mobileHistoryOpen ? 'history-open' : ''} ${chatMode === 'code' ? 'is-code-mode' : ''} ${chatMode === 'code' && mobileCodePane === 'studio' ? 'mobile-studio-active' : ''}">
         <aside class="yvy-sidebar">
           <button type="button" class="os-btn os-btn-accent os-btn-pill" id="yvy-new-chat-side" style="width:100%;margin-bottom:12px;">
             ${icon('plus', 14)} Nuevo chat
@@ -641,11 +697,20 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
                     </div>`
                     )
                     .join('')
-                : `<div style="padding:10px 8px;font-size:12px;color:var(--os-text-3);">Empezá tu primer chat con Yvy.</div>`
+                : `<div style="padding:10px 8px;font-size:12px;color:var(--os-text-3);">Empezá tu primer chat.</div>`
             }
           </div>
           ${renderSidebarUsageHtml()}
         </aside>
+
+        ${
+          chatMode === 'code'
+            ? `<div class="cs-mobile-pane-bar">
+                 <button type="button" class="os-btn os-btn-sm ${mobileCodePane === 'chat' ? 'os-btn-accent' : 'os-btn-ghost'}" data-cs-mobile-pane="chat">${icon('messageSquare', 13)} Chat</button>
+                 <button type="button" class="os-btn os-btn-sm ${mobileCodePane === 'studio' ? 'os-btn-accent' : 'os-btn-ghost'}" data-cs-mobile-pane="studio">${icon('code', 13)} Code Studio (${studio.files.size})</button>
+               </div>`
+            : ''
+        }
 
         <section class="yvy-main">
           <div id="yvy-messages-scroll" class="yvy-messages-scroll">
@@ -665,15 +730,17 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
                      }
                    </div>`
                 : `<div class="yvy-welcome">
-                     <div class="yvy-welcome-orb">${icon('sparkles', 28)}</div>
+                     <div class="yvy-welcome-orb">${icon(chatMode === 'code' ? 'code' : 'sparkles', 28)}</div>
                      <h1 class="yvy-welcome-title">${isGemini ? 'Hola <span>Agustín</span>' : 'Hola, <span>Agustín</span>'}</h1>
                      <p class="yvy-welcome-sub">${
-                       isGemini
-                         ? '¿En qué te puedo ayudar hoy? Preguntame lo que necesites, adjuntá archivos o hablame con el micrófono.'
-                         : 'Soy <strong>Yvy</strong>, la IA oficial de Smart Techs. Preguntame lo que necesites, adjuntá archivos o hablame con el micrófono.'
+                       chatMode === 'code'
+                         ? 'Modo <strong>Code Studio</strong> activo: generá interfaces con Preview en vivo, editá archivos reales de GitHub, revisá cambios en Review/Diff y abrí ramas alternativas.'
+                         : isGemini
+                           ? '¿En qué te puedo ayudar hoy? Preguntame lo que necesites, adjuntá archivos o hablame con el micrófono.'
+                           : 'Soy <strong>Yvy</strong>, la IA oficial de Smart Techs. Preguntame lo que necesites, adjuntá archivos o hablame con el micrófono.'
                      }</p>
                      <div class="yvy-suggestions">
-                       ${SUGGESTIONS.map(
+                       ${activeSuggestions.map(
                          (s, idx) => `
                          <button type="button" class="yvy-suggestion-card" data-yvy-sugg="${idx}">
                            <span class="yvy-suggestion-icon">${icon(s.icon, 16)}</span>
@@ -689,7 +756,13 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
           <div class="yvy-composer-wrap">
             <div class="yvy-composer">
               <div id="yvy-att-bar" style="display:none;align-items:center;gap:6px;padding:0 4px 8px;"></div>
-              <textarea id="yvy-input" class="yvy-textarea" rows="1" placeholder="${isGemini ? 'Escribí tu consulta… (Enter para enviar)' : 'Preguntale a Yvy lo que quieras… (Enter para enviar)'}"></textarea>
+              <textarea id="yvy-input" class="yvy-textarea" rows="1" placeholder="${
+                chatMode === 'code'
+                  ? 'Pedí código, una interfaz con preview o cambios sobre un archivo… (Enter para enviar)'
+                  : isGemini
+                    ? 'Escribí tu consulta… (Enter para enviar)'
+                    : 'Preguntale a Yvy lo que quieras… (Enter para enviar)'
+              }"></textarea>
               <div class="yvy-composer-bar">
                 <div style="display:flex;align-items:center;gap:4px;">
                   <button type="button" class="os-icon-action" id="yvy-btn-attach" title="Adjuntar imagen, PDF o código">${icon('paperclip', 16)}</button>
@@ -702,6 +775,8 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
             </div>
           </div>
         </section>
+
+        ${chatMode === 'code' ? renderCodeStudioHtml(studio) : ''}
       </div>
     `;
 
@@ -733,7 +808,8 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
 
     container.querySelectorAll('[data-yvy-sugg]').forEach((btn) => {
       btn.onclick = () => {
-        const s = SUGGESTIONS[Number(btn.dataset.yvySugg)];
+        const list = chatMode === 'code' ? CODE_SUGGESTIONS : SUGGESTIONS;
+        const s = list[Number(btn.dataset.yvySugg)];
         if (s) handleSend(s.prompt);
       };
     });
@@ -805,10 +881,19 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     document.getElementById('yvy-btn-send').onclick = () => handleSend();
     document.getElementById('yvy-btn-attach').onclick = pickAttachment;
     document.getElementById('yvy-btn-mic').onclick = toggleVoiceInput;
-    const strip = document.getElementById('yvy-usage-strip');
-    if (strip) strip.onclick = openUsageModal;
     const sideUsage = document.getElementById('yvy-side-usage');
     if (sideUsage) sideUsage.onclick = openUsageModal;
+
+    container.querySelectorAll('[data-cs-mobile-pane]').forEach((btn) => {
+      btn.onclick = () => {
+        mobileCodePane = btn.dataset.csMobilePane;
+        render();
+      };
+    });
+
+    if (chatMode === 'code') {
+      wireCodeStudioEvents(container, studio, render);
+    }
   }
 
   document.getElementById('yvy-new-chat-top').onclick = () => openChat(null);
@@ -816,6 +901,20 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     mobileHistoryOpen = !mobileHistoryOpen;
     document.querySelector('.yvy-layout')?.classList.toggle('history-open', mobileHistoryOpen);
   };
+  topbarRight.querySelectorAll('[data-yvy-mode]').forEach((btn) => {
+    btn.onclick = () => {
+      const next = btn.dataset.yvyMode === 'code' ? 'code' : 'chat';
+      if (chatMode === next) return;
+      chatMode = next;
+      topbarRight.querySelectorAll('[data-yvy-mode]').forEach((b) => b.classList.toggle('active', b.dataset.yvyMode === chatMode));
+      if (chatMode === 'code' && selectedModel === '@cf/meta/llama-3.1-8b-instruct-fast') {
+        selectedModel = '@cf/qwen/qwen2.5-coder-32b-instruct';
+        const sel = document.getElementById('yvy-model-select');
+        if (sel) sel.value = selectedModel;
+      }
+      render();
+    };
+  });
   document.getElementById('yvy-model-select').onchange = (e) => {
     selectedModel = e.target.value;
     render();

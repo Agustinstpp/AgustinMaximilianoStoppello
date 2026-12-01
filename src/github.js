@@ -16,7 +16,7 @@ async function readJson(request) {
   }
 }
 
-function getTokens(env) {
+export function getTokens(env) {
   return [env.GITHUB_TOKEN, env.GITHUB_ORG_TOKEN].filter(Boolean);
 }
 
@@ -29,7 +29,7 @@ function ghHeaders(token) {
   };
 }
 
-async function ghFetchWithToken(token, path, options = {}) {
+export async function ghFetchWithToken(token, path, options = {}) {
   const res = await fetch(`https://api.github.com${path}`, {
     ...options,
     headers: {
@@ -709,6 +709,195 @@ export async function editGithubIssue(request, env) {
     }
 
     return json({ ok: true, issue: updated });
+  } catch (err) {
+    return json({ error: err.message }, 502);
+  }
+}
+
+// ─── Code Studio: Repo Tree, File Content, Create Branch & PR ────────────────
+
+function decodeBase64Utf8(b64) {
+  const clean = String(b64 || '').replace(/\s+/g, '');
+  const bin = atob(clean);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
+function encodeBase64Utf8(str) {
+  const bytes = new TextEncoder().encode(String(str || ''));
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+const SKIP_FILE_EXT = /\.(png|jpe?g|gif|webp|ico|bmp|svgz|mp4|mov|webm|mp3|wav|ogg|woff2?|ttf|eot|otf|pdf|zip|tar|gz|7z|rar|exe|dll|so|dylib|pyc|class|lock)$/i;
+
+export async function getGithubRepoTree(url, env) {
+  const repo = String(url.searchParams.get('repo') || '').trim();
+  const reqBranch = String(url.searchParams.get('branch') || '').trim();
+  if (!repo || !repo.includes('/')) return json({ error: 'repo inválido (owner/name)' }, 400);
+
+  try {
+    const [repoInfo, branchesRaw] = await Promise.all([
+      ghFetchAny(env, `/repos/${repo}`),
+      ghFetchAny(env, `/repos/${repo}/branches?per_page=30`).catch(() => []),
+    ]);
+    const defaultBranch = repoInfo.default_branch || 'main';
+    const branch = reqBranch || defaultBranch;
+
+    const treeData = await ghFetchAny(env, `/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`);
+    const files = (treeData.tree || [])
+      .filter((item) => item.type === 'blob' && !SKIP_FILE_EXT.test(item.path) && !item.path.includes('node_modules/') && !item.path.startsWith('.git/'))
+      .slice(0, 300)
+      .map((item) => ({ path: item.path, size: item.size || 0, sha: item.sha }));
+
+    return json({
+      repo,
+      branch,
+      defaultBranch,
+      branches: (Array.isArray(branchesRaw) ? branchesRaw : []).map((b) => b.name),
+      files,
+    });
+  } catch (err) {
+    return json({ error: err.message }, 502);
+  }
+}
+
+export async function getGithubFileContent(url, env) {
+  const repo = String(url.searchParams.get('repo') || '').trim();
+  const filePath = String(url.searchParams.get('path') || '').replace(/^\/+/, '').trim();
+  const ref = String(url.searchParams.get('ref') || '').trim();
+  if (!repo || !filePath) return json({ error: 'repo y path son obligatorios' }, 400);
+
+  try {
+    const qs = ref ? `?ref=${encodeURIComponent(ref)}` : '';
+    const encodedPath = filePath.split('/').map(encodeURIComponent).join('/');
+    const data = await ghFetchAny(env, `/repos/${repo}/contents/${encodedPath}${qs}`);
+    if (Array.isArray(data) || data.type !== 'file') {
+      return json({ error: 'La ruta no corresponde a un archivo' }, 400);
+    }
+    const content = data.encoding === 'base64' ? decodeBase64Utf8(data.content) : String(data.content || '');
+    return json({
+      repo,
+      path: data.path,
+      sha: data.sha,
+      size: data.size,
+      html_url: data.html_url,
+      content,
+    });
+  } catch (err) {
+    return json({ error: err.message }, 502);
+  }
+}
+
+export async function createGithubBranchAndPr(request, env) {
+  const body = await readJson(request);
+  const repo = String(body.repo || '').trim();
+  const baseBranch = String(body.baseBranch || 'main').trim();
+  const newBranch = String(body.newBranch || '').trim().replace(/[^a-zA-Z0-9._/-]/g, '-');
+  const commitMessage = String(body.commitMessage || 'feat: cambios generados en Chat IA Code Studio').trim().slice(0, 160);
+  const prTitle = String(body.prTitle || commitMessage).trim().slice(0, 160);
+  const prBody = String(body.prBody || 'Cambios generados y revisados desde **agustinst.code · Chat IA (Modo Código)**.');
+  const createPr = body.createPr !== false;
+  const files = Array.isArray(body.files) ? body.files.filter((f) => f && f.path && typeof f.content === 'string') : [];
+
+  if (!repo || !repo.includes('/')) return json({ error: 'Seleccioná un repositorio válido' }, 400);
+  if (!newBranch) return json({ error: 'Indicá el nombre de la nueva rama' }, 400);
+  if (newBranch === baseBranch) return json({ error: 'Por seguridad, usá una rama alternativa distinta de la rama base' }, 400);
+  if (!files.length) return json({ error: 'No hay archivos modificados para subir' }, 400);
+
+  try {
+    // 1. Resolve base branch HEAD SHA
+    const baseRef = await ghFetchAny(env, `/repos/${repo}/git/ref/heads/${encodeURIComponent(baseBranch)}`);
+    const baseSha = baseRef?.object?.sha;
+    if (!baseSha) return json({ error: `No se encontró la rama base "${baseBranch}"` }, 404);
+
+    // 2. Create alternative branch (or reuse if already exists)
+    let branchCreated = false;
+    try {
+      await ghFetchAny(env, `/repos/${repo}/git/refs`, {
+        method: 'POST',
+        body: JSON.stringify({ ref: `refs/heads/${newBranch}`, sha: baseSha }),
+      });
+      branchCreated = true;
+    } catch (err) {
+      if (err.status !== 422) throw err; // 422 = Reference already exists
+    }
+
+    // 3. Commit each file onto newBranch
+    const committedFiles = [];
+    for (const f of files.slice(0, 20)) {
+      const cleanPath = String(f.path).replace(/^\/+/, '');
+      const encodedPath = cleanPath.split('/').map(encodeURIComponent).join('/');
+      let existingSha = null;
+      try {
+        const cur = await ghFetchAny(env, `/repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(newBranch)}`);
+        if (cur && cur.sha) existingSha = cur.sha;
+      } catch {
+        // new file on this branch
+      }
+
+      await ghFetchAny(env, `/repos/${repo}/contents/${encodedPath}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          message: commitMessage,
+          content: encodeBase64Utf8(f.content),
+          branch: newBranch,
+          ...(existingSha ? { sha: existingSha } : {}),
+        }),
+      });
+      committedFiles.push(cleanPath);
+    }
+
+    // 4. Optionally create Pull Request
+    let prUrl = null;
+    let prNumber = null;
+    if (createPr) {
+      try {
+        const pr = await ghFetchAny(env, `/repos/${repo}/pulls`, {
+          method: 'POST',
+          body: JSON.stringify({
+            title: prTitle,
+            head: newBranch,
+            base: baseBranch,
+            body: prBody,
+          }),
+        });
+        prUrl = pr.html_url || null;
+        prNumber = pr.number || null;
+      } catch (prErr) {
+        // If PR already exists for this branch, fetch it
+        if (prErr.status === 422) {
+          const owner = repo.split('/')[0];
+          const existing = await ghFetchAny(
+            env,
+            `/repos/${repo}/pulls?head=${encodeURIComponent(`${owner}:${newBranch}`)}&state=open`
+          ).catch(() => []);
+          if (Array.isArray(existing) && existing[0]) {
+            prUrl = existing[0].html_url;
+            prNumber = existing[0].number;
+          }
+        } else {
+          throw prErr;
+        }
+      }
+    }
+
+    return json({
+      ok: true,
+      repo,
+      branch: newBranch,
+      baseBranch,
+      branchCreated,
+      branchUrl: `https://github.com/${repo}/tree/${encodeURIComponent(newBranch)}`,
+      prUrl,
+      prNumber,
+      committedFiles,
+    });
   } catch (err) {
     return json({ error: err.message }, 502);
   }
