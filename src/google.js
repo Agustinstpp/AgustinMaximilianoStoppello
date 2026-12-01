@@ -680,24 +680,111 @@ export async function getMailLiveStatus(env) {
 }
 
 async function translateChunk(text, targetLang) {
-  const url =
-    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=` +
-    encodeURIComponent(text);
-  const res = await fetch(url, {
-    headers: { 'User-Agent': 'Mozilla/5.0' },
-  });
-  if (!res.ok) throw new Error('Error al conectar con el servicio de traducción');
-  const data = await res.json();
-  const translated = Array.isArray(data?.[0]) ? data[0].map((seg) => seg?.[0] || '').join('') : text;
-  const detectedLang = typeof data?.[2] === 'string' ? data[2] : 'auto';
-  return { translated, detectedLang };
+  const clean = String(text || '').trim();
+  if (!clean) return { translated: '', detectedLang: 'auto' };
+
+  // Provider 1: Google Translate POST (avoids URL length limits)
+  try {
+    const res = await fetch(
+      `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        },
+        body: `q=${encodeURIComponent(clean)}`,
+      }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data?.[0])) {
+        const translated = data[0].map((seg) => seg?.[0] || '').join('');
+        const detectedLang = typeof data?.[2] === 'string' ? data[2] : 'auto';
+        if (translated) return { translated, detectedLang };
+      }
+    }
+  } catch {}
+
+  // Provider 2: Google dict-chrome-ex endpoint
+  try {
+    const res = await fetch(
+      `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(targetLang)}&q=${encodeURIComponent(clean)}`,
+      {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        },
+      }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data) && Array.isArray(data[0]) && typeof data[0][0] === 'string') {
+        return { translated: data[0][0], detectedLang: data[0][1] || 'auto' };
+      }
+      if (Array.isArray(data) && typeof data[0] === 'string') {
+        return { translated: data[0], detectedLang: 'auto' };
+      }
+    }
+  } catch {}
+
+  // Provider 3: MyMemory open translation API (works reliably from edge/cloud IPs)
+  const guessSource = targetLang === 'es' ? 'en' : 'es';
+  const mmRes = await fetch(
+    `https://api.mymemory.translated.net/get?q=${encodeURIComponent(clean.slice(0, 480))}&langpair=${encodeURIComponent(guessSource)}|${encodeURIComponent(targetLang)}&de=agustinst.code@gmail.com`
+  );
+  if (mmRes.ok) {
+    const mm = await mmRes.json();
+    const out = mm?.responseData?.translatedText;
+    if (out && typeof out === 'string') {
+      return { translated: out, detectedLang: guessSource };
+    }
+  }
+
+  throw new Error('No se pudo conectar con los servicios de traducción. Intentá nuevamente.');
+}
+
+function splitIntoChunks(rawText, maxLen = 450) {
+  const paragraphs = String(rawText || '').split('\n');
+  const chunks = [];
+  let buf = '';
+
+  const flush = () => {
+    if (buf) {
+      chunks.push(buf);
+      buf = '';
+    }
+  };
+
+  for (const para of paragraphs) {
+    if (para.length > maxLen) {
+      flush();
+      // Split long paragraph by sentences or spaces
+      let rem = para;
+      while (rem.length > maxLen) {
+        let cut = rem.lastIndexOf('. ', maxLen);
+        if (cut < maxLen * 0.4) cut = rem.lastIndexOf(' ', maxLen);
+        if (cut <= 0) cut = maxLen;
+        else cut += 1;
+        chunks.push(rem.slice(0, cut).trim());
+        rem = rem.slice(cut).trim();
+      }
+      if (rem) chunks.push(rem);
+    } else if (buf.length + para.length + 1 > maxLen && buf) {
+      flush();
+      buf = para;
+    } else {
+      buf = buf ? `${buf}\n${para}` : para;
+    }
+  }
+  flush();
+  return chunks;
 }
 
 export async function translateMailContent(request) {
   const body = await readJson(request);
   const targetLang = ['es', 'en', 'pt', 'fr', 'it', 'de'].includes(body.targetLang) ? body.targetLang : 'es';
-  const subject = String(body.subject || '').trim().slice(0, 500);
-  const rawText = String(body.text || '').trim().slice(0, 12000);
+  const subject = String(body.subject || '').trim().slice(0, 450);
+  const rawText = String(body.text || '').trim().slice(0, 9000);
 
   if (!subject && !rawText) {
     return json({ error: 'No hay texto para traducir' }, 400);
@@ -714,25 +801,17 @@ export async function translateMailContent(request) {
 
     let translatedText = '';
     if (rawText) {
-      // Split into <= 1400-char chunks along line breaks so long emails translate cleanly
-      const lines = rawText.split('\n');
-      const chunks = [];
-      let buf = '';
-      for (const line of lines) {
-        if (buf.length + line.length + 1 > 1400 && buf) {
-          chunks.push(buf);
-          buf = line;
-        } else {
-          buf = buf ? `${buf}\n${line}` : line;
-        }
-      }
-      if (buf) chunks.push(buf);
-
+      const chunks = splitIntoChunks(rawText, 450).slice(0, 18);
+      // Translate chunks in parallel batches of 4 for fast response
       const parts = [];
-      for (const ch of chunks.slice(0, 10)) {
-        const res = await translateChunk(ch, targetLang);
-        parts.push(res.translated);
-        if (detectedLang === 'auto' && res.detectedLang) detectedLang = res.detectedLang;
+      for (let i = 0; i < chunks.length; i += 4) {
+        const batch = await Promise.all(chunks.slice(i, i + 4).map((ch) => translateChunk(ch, targetLang)));
+        for (const r of batch) {
+          parts.push(r.translated);
+          if (detectedLang === 'auto' && r.detectedLang && r.detectedLang !== 'auto') {
+            detectedLang = r.detectedLang;
+          }
+        }
       }
       translatedText = parts.join('\n');
     }
