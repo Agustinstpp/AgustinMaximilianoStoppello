@@ -16,6 +16,7 @@ import {
 import { getArgentinaTodayIso } from './finance.js';
 import {
   listReposArray,
+  listOpenGithubIssues,
   readGithubRepoContext,
   readGithubIssueContext,
   listOpenPullRequests,
@@ -31,12 +32,13 @@ import {
 import { readMailNotificationContext } from './google.js';
 
 const DEFAULT_PR_REVIEW_REPO = 'Smart-Techs-Arg/PeakSocial';
-const TG_COMMANDS_VERSION = '2026-12-08-v3-gh-account';
+const TG_COMMANDS_VERSION = '2026-12-08-v4-issues-prs';
 const TG_BOT_COMMANDS = [
   { command: 'start', description: 'Panel completo de inicio (Dashboard)' },
   { command: 'hoy', description: 'Resumen de agenda, tareas y novedades' },
   { command: 'finanzas', description: 'Balance del mes, saldos y vencimientos' },
-  { command: 'prs', description: 'Revisar, comentar y mergear PRs abiertos' },
+  { command: 'prs', description: 'Revisar, aprobar y mergear todos los PRs abiertos' },
+  { command: 'issues', description: 'Ver issues abiertos reales de GitHub' },
   { command: 'cuenta', description: 'Elegir cuenta de GitHub (Yvy Bot o Personal)' },
   { command: 'code', description: 'Activar o desactivar Modo Código' },
   { command: 'repo', description: 'Ver o conectar repositorio de GitHub' },
@@ -853,6 +855,51 @@ async function processTelegramUpdate(update, env) {
     return;
   }
 
+  if (rawText === '/issues' || rawText.startsWith('/issues ')) {
+    const arg = rawText.slice(7).trim();
+    const wantsMine = /\b(mios|míos|yo|agustin)\b/i.test(arg);
+    const repoArg = arg.replace(/\b(mios|míos|yo|agustin)\b/gi, '').trim();
+    await tgApi(token, 'sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
+    try {
+      const repo = await resolvePrReviewRepo(ghEnv, repoArg);
+      const issues = await listOpenGithubIssues(ghEnv, repo, {
+        assignee: wantsMine ? 'Agustinstpp' : '',
+        limit: 35,
+      });
+      if (!issues.length) {
+        await tgSendMessage(
+          token,
+          chatId,
+          `✅ No hay issues abiertos${wantsMine ? ' asignados a `@Agustinstpp`' : ''} en \`${repo}\`.`
+        );
+        return;
+      }
+
+      const byMilestone = new Map();
+      for (const issue of issues) {
+        const key = issue.milestone || 'Sin Sprint / Backlog';
+        if (!byMilestone.has(key)) byMilestone.set(key, []);
+        byMilestone.get(key).push(issue);
+      }
+
+      const lines = [
+        `📋 **Issues abiertos en \`${repo}\`** (${issues.length}${wantsMine ? ' · @Agustinstpp' : ''})`,
+      ];
+      for (const [ms, group] of byMilestone.entries()) {
+        lines.push('', `**${ms}**`);
+        for (const it of group) {
+          const asg = it.assignees.length ? ` · @${it.assignees.join(', @')}` : '';
+          lines.push(`- **#${it.number}** ${it.title}${asg}`);
+        }
+      }
+      lines.push('', `Tip: usá \`/issues mios\` para ver solo los tuyos.`);
+      await tgSendMessage(token, chatId, lines.join('\n'));
+    } catch (err) {
+      await tgSendMessage(token, chatId, `⚠️ No pude leer los issues: ${err?.message || 'error interno'}`);
+    }
+    return;
+  }
+
   if (rawText === '/prs' || rawText.startsWith('/prs ')) {
     const repoArg = rawText.slice(4).trim();
     const chat = await ensureTelegramChatSession(env, chatId);
@@ -1220,7 +1267,9 @@ async function processTelegramUpdate(update, env) {
         buildLiveWorkspaceContext(env),
         webQueryText ? fetchLiveWebContext(webQueryText) : Promise.resolve(''),
         activeCodeRepo ? readGithubRepoContext(ghEnv, activeCodeRepo, combinedLookupText) : Promise.resolve(''),
-        readGithubIssueContext(ghEnv, combinedLookupText),
+        readGithubIssueContext(ghEnv, combinedLookupText, {
+          defaultRepo: activeCodeRepo || DEFAULT_PR_REVIEW_REPO,
+        }),
         readMailNotificationContext(env, combinedLookupText),
       ]);
 
@@ -1518,6 +1567,26 @@ async function resolvePrReviewRepo(env, repoHint = '') {
   return activeRepo || DEFAULT_PR_REVIEW_REPO;
 }
 
+function sanitizePrReviewComment(rawComment, author) {
+  let text = String(rawComment || '').trim();
+  if (!text) return '';
+
+  // Quitar cualquier encabezado meta que el modelo haya copiado del prompt (ej. "1. Saludo y lo que está bien hecho:", "Saludo y explico:")
+  const metaHeaderRegex =
+    /^(?:#{1,4}\s*)?(?:\d+\.\s*)?(?:\*\*|__)?(?:saludo\s+y\s+(?:explico|lo\s+que\s+est[aá]\s+bien\s+hecho|reconocimiento|resumen)[^:\n]*:?\s*(?:\*\*|__)?\s*\n*)+/i;
+  text = text.replace(metaHeaderRegex, '').trim();
+
+  // Quitar prefijo suelto tipo "Saludo:" o "**Saludo:**"
+  text = text.replace(/^(?:\*\*|__)?saludo\s*:\s*(?:\*\*|__)?\s*/i, '').trim();
+
+  // Garantizar que arranque directamente con "Hola @autor" si el modelo no saludó
+  if (!/^(?:¡\s*)?hola\b/i.test(text)) {
+    const cleanAuthor = String(author || '').replace(/^@/, '').trim();
+    text = `Hola${cleanAuthor ? ` @${cleanAuthor}` : ''},\n\n${text}`;
+  }
+  return text;
+}
+
 async function runTelegramPrReviewFlow(env, token, chatId, { repoHint = '', sessionId = null, accountMode = 'personal' } = {}) {
   const hasBotToken = Boolean(String(env?.GITHUB_BOT_TOKEN || '').trim());
   const viewerLogin = await getGithubViewerLogin(env, accountMode);
@@ -1533,22 +1602,36 @@ async function runTelegramPrReviewFlow(env, token, chatId, { repoHint = '', sess
     }
   };
 
+  let lockKey = '';
   try {
     await tgApi(token, 'sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
     const repo = await resolvePrReviewRepo(env, repoHint);
-    await tgSendMessage(
-      token,
-      chatId,
-      `🔍 Revisando Pull Requests abiertos en \`${repo}\`...\n🔑 Cuenta activa: **${accountBadge}**`
-    );
+
+    // Lock anti-duplicados (90 s) para evitar doble ejecución simultánea de /prs
+    lockKey = `tg_prs_lock:${repo.toLowerCase()}`;
+    const existingLock = Number((await getKv(env, lockKey)) || 0);
+    const nowMs = Date.now();
+    if (existingLock && nowMs - existingLock < 90_000) {
+      await tgSendMessage(
+        token,
+        chatId,
+        `⏳ Ya hay una revisión de PRs en curso para \`${repo}\`. Esperá unos segundos a que termine el reporte.`
+      );
+      lockKey = '';
+      return;
+    }
+    await setKv(env, lockKey, String(nowMs));
 
     const openPrs = await listOpenPullRequests(env, repo);
     const drafts = openPrs.filter((p) => p.draft);
-    const readyPrs = openPrs.filter((p) => !p.draft);
+    const readyPrs = openPrs
+      .filter((p) => !p.draft)
+      .sort((a, b) => Number(a.number) - Number(b.number));
 
     if (!readyPrs.length) {
       const lines = [
         `### 🤖 Reporte de PRs — ${repo}`,
+        `🔑 **Cuenta usada:** ${accountBadge}`,
         '',
         `✅ **No hay Pull Requests abiertos pendientes de revisión** en \`${repo}\`.`,
       ];
@@ -1559,91 +1642,91 @@ async function runTelegramPrReviewFlow(env, token, chatId, { repoHint = '', sess
           lines.push(`- #${d.number} — ${d.title} (@${d.user?.login || 'autor'})`);
         }
       }
-      await saveAndSend(lines.join('\n'));
+      await saveAndSend(lines.join('\n'), {
+        replyMarkup: buildGithubAccountKeyboard(accountMode, hasBotToken),
+      });
       return;
     }
+
+    await tgSendMessage(
+      token,
+      chatId,
+      `🔍 Revisando **${readyPrs.length} Pull Requests** abiertos en \`${repo}\` (${readyPrs.map((p) => `#${p.number}`).join(', ')})...\n🔑 Cuenta activa: **${accountBadge}**`
+    );
 
     const approvedList = [];
     const changesList = [];
     const pendingCiList = [];
     const skippedList = [];
+    const errorList = [];
 
     const reviewModel = String(env?.GEMINI_API_KEY || '').trim() ? GEMINI_TG_MODEL : CODE_TG_MODEL;
 
-    for (const item of readyPrs) {
+    // Fase 1: analizar todos los PRs en lotes paralelos de 3 (evita timeout y procesa todos juntos)
+    const analyzedItems = [];
+    const BATCH_SIZE = 3;
+    for (let i = 0; i < readyPrs.length; i += BATCH_SIZE) {
+      const batch = readyPrs.slice(i, i + BATCH_SIZE);
       await tgApi(token, 'sendChatAction', { chat_id: chatId, action: 'typing' }).catch(() => {});
-      const ctx = await getPullRequestReviewContext(env, repo, item.number);
-      const {
-        pr,
-        files,
-        ciStatus,
-        passedChecks,
-        failedChecks,
-        failedCheckDetails,
-        pendingChecks,
-        ignoredChecks,
-        hasConflicts,
-        alreadyReviewedSha,
-        policyIssues,
-      } = ctx;
 
-      if (alreadyReviewedSha) {
-        skippedList.push(`- **#${pr.number}** — ${pr.title} (@${pr.author}): ya revisado en el último commit, pendiente de cambios del autor.`);
-        continue;
-      }
+      const settled = await Promise.allSettled(
+        batch.map(async (item) => {
+          const ctx = await getPullRequestReviewContext(env, repo, item.number);
+          const {
+            pr,
+            files,
+            ciStatus,
+            passedChecks,
+            failedChecks,
+            failedCheckDetails,
+            pendingChecks,
+            ignoredChecks,
+            hasConflicts,
+            alreadyReviewedSha,
+            policyIssues,
+          } = ctx;
 
-      // Build rich diff payload for LLM review (up to ~20,000 chars)
-      let diffBudget = 20000;
-      const fileSnippets = [];
-      for (const f of files) {
-        if (diffBudget <= 0) break;
-        const header = `### ${f.filename} (${f.status}, +${f.additions}/-${f.deletions})`;
-        const patch = f.patch ? f.patch.slice(0, Math.min(3500, diffBudget)) : '[sin diff textual / binario]';
-        diffBudget -= patch.length;
-        fileSnippets.push(`${header}\n\`\`\`diff\n${patch}\n\`\`\``);
-      }
+          if (alreadyReviewedSha) {
+            return { item, ctx, skipped: true };
+          }
 
-      const hardBlockers = [];
-      if (hasConflicts) hardBlockers.push('El PR tiene conflictos de merge con la rama base.');
-      if (ciStatus === 'fail') hardBlockers.push(`Checks obligatorios de CI fallidos: ${failedChecks.join(', ')}.`);
-      for (const issue of policyIssues) hardBlockers.push(issue);
+          let diffBudget = 12000;
+          const fileSnippets = [];
+          for (const f of files) {
+            if (diffBudget <= 0) break;
+            const header = `### ${f.filename} (${f.status}, +${f.additions}/-${f.deletions})`;
+            const patch = f.patch ? f.patch.slice(0, Math.min(2500, diffBudget)) : '[sin diff textual / binario]';
+            diffBudget -= patch.length;
+            fileSnippets.push(`${header}\n\`\`\`diff\n${patch}\n\`\`\``);
+          }
 
-      const ciDetailsBlock = failedCheckDetails?.length
-        ? `\n--- DETALLE DE ERRORES DE CI ---\n${failedCheckDetails.join('\n\n')}`
-        : '';
+          const hardBlockers = [];
+          if (hasConflicts) hardBlockers.push('El PR tiene conflictos de merge con la rama base.');
+          if (ciStatus === 'fail') hardBlockers.push(`Checks obligatorios de CI fallidos: ${failedChecks.join(', ')}.`);
+          for (const issue of policyIssues) hardBlockers.push(issue);
 
-      const reviewPrompt = `Sos un tech lead / revisor técnico senior del repositorio ${repo}.
-Tu tarea es hacer una revisión **profunda, retroalimentativa, clara y didáctica** en español (voseo argentino cálido y profesional) del Pull Request.
+          const ciDetailsBlock = failedCheckDetails?.length
+            ? `\n--- DETALLE DE ERRORES DE CI ---\n${failedCheckDetails.join('\n\n')}`
+            : '';
 
-Respondé usando EXACTAMENTE estas 3 etiquetas (sin bloques JSON, así podés usar Markdown rico dentro de <COMMENT>):
+          const reviewPrompt = `Sos un tech lead / revisor técnico senior del repositorio ${repo}.
+Tu tarea es hacer una revisión **profunda, clara y constructiva** en español (voseo argentino cálido y profesional) del Pull Request.
+
+Respondé usando EXACTAMENTE estas 3 etiquetas (sin bloques JSON):
 
 <DECISION>APPROVE o REQUEST_CHANGES</DECISION>
 <SUMMARY>Resumen conciso en 1 línea para Telegram</SUMMARY>
 <COMMENT>
-(Escribí aquí el comentario completo para GitHub en Markdown estructurado)
+(Escribí aquí el comentario final listo para publicar en GitHub)
 </COMMENT>
 
-### Estructura OBLIGATORIA de <COMMENT> (SIEMPRE completa, esté aprobado o no):
-1. **Saludo y lo que está bien hecho (siempre reconocer el trabajo concreto):**
-   - Empezá saludando al autor (@${pr.author}) y enumerando con \`- ✅\` 2 a 5 aspectos concretos bien implementados, **citando archivos exactos, funciones, endpoints, esquemas Zod, migraciones o tests** que viste en el diff.
-2. **Sección \`### 📋 Análisis técnico\` (SIEMPRE obligatoria):**
-   - Documentá brevemente el análisis de: estado de CI (${passedChecks.join(', ') || 'sin checks pasados'} / fallidos: ${failedChecks.join(', ') || 'ninguno'}), conflictos de merge, inmutabilidad de migraciones D1, seguridad/secretos y aislamiento multi-tenant.
-3. **Si es REQUEST_CHANGES:**
-   - Agregá \`### 🔴 Bloqueantes para mergear\` con lista numerada. Para CADA error/bloqueo explicá:
-     - **Archivo y ubicación** (nombre exacto de archivo y función/símbolo).
-     - **Qué falla y por qué es un problema** (técnicamente, no genérico).
-     - **Cómo corregirlo** paso a paso (con ejemplo o patrón concreto).
-   - Agregá \`### 💡 Observaciones y mejoras recomendadas\` (no bloqueantes, si aplica).
-   - Cerrá indicando constructivamente que no se hace merge hasta resolver estos puntos.
-4. **Si es APPROVE:**
-   - Agregá **SIEMPRE** la sección \`### 💡 Observaciones y seguimiento (no bloqueantes)\` documentando cualquier mejora futura, detalle menor o deuda técnica detectada citando archivos exactos (si no hay ninguna, dejá explícitamente documentado: *"Sin observaciones pendientes ni deuda técnica detectada en este cambio."*).
-   - Cerrá indicando: *"¡Aprobado y mergeado! La rama será cerrada y eliminada. 🚀"*.
-
-### Reglas estrictas de decisión:
-- Si existe CUALQUIER bloqueante duro listado abajo (conflictos, CI obligatorio fallido, migración D1 existente modificada/borrada o secretos/.env commiteados), \`<DECISION>\` DEBE ser \`REQUEST_CHANGES\`.
-- NO inventes errores ni menciones checks externos ignorados (como previews de Workers Builds) como bloqueantes.
-- Revisá el diff real buscando: bugs lógicos, errores de tipos/imports, falta de aislamiento multi-tenant (\`club_id\`), secretos hardcodeados o fallbacks inseguros de JWT/OAuth, o tests faltantes/rotos.
-- NUNCA escribas un párrafo corto genérico: citá siempre archivos y símbolos reales del diff.
+### Reglas de formato OBLIGATORIAS para <COMMENT>:
+- **PROHIBIDO** escribir títulos o frases meta de instrucciones como "1. Saludo y lo que está bien hecho", "Saludo y explico", "Saludo:" o numerar las pautas del prompt.
+- La **PRIMERA línea** de <COMMENT> DEBE comenzar LITERALMENTE con: \`Hola @${pr.author}, ...\` seguido directamente del reconocimiento concreto del PR (con 2 a 4 bullets \`- ✅\` citando archivos, funciones, migraciones o tests reales del diff).
+- Luego incluí \`### 📋 Análisis técnico\` con: estado de CI (${passedChecks.join(', ') || 'sin checks pasados'} / fallidos: ${failedChecks.join(', ') || 'ninguno'}), conflictos, migraciones D1, seguridad y aislamiento multi-tenant.
+- **Si es REQUEST_CHANGES:** agregá \`### 🔴 Bloqueantes para mergear\` (archivo, qué falla y cómo corregirlo) y cerrá indicando que no se mergea hasta resolver esos puntos.
+- **Si es APPROVE:** agregá \`### 💡 Observaciones y seguimiento (no bloqueantes)\` (o *"Sin observaciones pendientes ni deuda técnica detectada en este cambio."*) y cerrá con: *"¡Aprobado y mergeado! La rama será cerrada y eliminada. 🚀"*.
+- Si existe CUALQUIER bloqueante duro listado abajo, \`<DECISION>\` DEBE ser \`REQUEST_CHANGES\`. NO menciones checks de preview ignorados como bloqueantes.
 
 --- DATOS DEL PR ---
 PR #${pr.number}: ${pr.title}
@@ -1653,90 +1736,122 @@ Cambios: ${pr.changedFiles} archivos (+${pr.additions} / -${pr.deletions})
 Descripción: ${pr.body || '(sin descripción)'}
 Conflictos de merge: ${hasConflicts ? 'SÍ' : 'No'}
 Estado CI obligatorio: ${ciStatus} (pasados: ${passedChecks.join(', ') || 'ninguno'} | fallidos: ${failedChecks.join(', ') || 'ninguno'} | pendientes: ${pendingChecks.join(', ') || 'ninguno'})
-Checks de preview no bloqueantes (ignorar para decisión): ${ignoredChecks?.join(', ') || 'ninguno'}
-Bloqueantes duros detectados automáticamente: ${hardBlockers.length ? hardBlockers.join(' | ') : 'Ninguno'}${ciDetailsBlock}
+Checks de preview no bloqueantes (ignorar): ${ignoredChecks?.join(', ') || 'ninguno'}
+Bloqueantes duros detectados: ${hardBlockers.length ? hardBlockers.join(' | ') : 'Ninguno'}${ciDetailsBlock}
 
 --- ARCHIVOS Y DIFF (${files.length} archivos) ---
 ${fileSnippets.join('\n\n') || '(sin archivos)'}`;
 
-      const completion = await runYvyCompletion(env, {
-        model: reviewModel,
-        systemPrompt:
-          'Sos un tech lead senior que hace code reviews detallados, constructivos y educativos en español. Respondés siempre con las etiquetas <DECISION>, <SUMMARY> y <COMMENT>.',
-        messages: [{ role: 'user', content: reviewPrompt }],
-        maxTokens: 3200,
-        forceDirectAi: true,
-        fallbackToWorkersAi: true,
-      });
+          const completion = await runYvyCompletion(env, {
+            model: reviewModel,
+            systemPrompt:
+              'Sos un tech lead senior que hace code reviews en español. Respondés siempre con <DECISION>, <SUMMARY> y <COMMENT>. Dentro de <COMMENT> NUNCA escribas encabezados meta como "Saludo y explico"; arrancá SIEMPRE directamente con "Hola @autor, ...".',
+            messages: [{ role: 'user', content: reviewPrompt }],
+            maxTokens: 1600,
+            forceDirectAi: true,
+            fallbackToWorkersAi: true,
+          });
 
-      const parsed = parseTaggedReviewResponse(completion.reply);
-      let decision = parsed.decision === 'APPROVE' ? 'APPROVE' : 'REQUEST_CHANGES';
-      if (hardBlockers.length > 0) decision = 'REQUEST_CHANGES';
+          const parsed = parseTaggedReviewResponse(completion.reply);
+          let decision = parsed.decision === 'APPROVE' ? 'APPROVE' : 'REQUEST_CHANGES';
+          if (hardBlockers.length > 0) decision = 'REQUEST_CHANGES';
 
-      const summary =
-        parsed.summary ||
-        (decision === 'APPROVE' ? 'Aprobado y mergeado correctamente.' : hardBlockers[0] || 'Requiere correcciones.');
+          const summary =
+            parsed.summary ||
+            (decision === 'APPROVE' ? 'Aprobado y mergeado correctamente.' : hardBlockers[0] || 'Requiere correcciones.');
 
-      const commentBodyBase =
-        parsed.comment ||
-        (decision === 'APPROVE'
-          ? `¡Buen trabajo, @${pr.author}! 👏\n\n- ✅ Checks de CI validados (${passedChecks.join(', ') || 'sin errores'}).\n- ✅ Revisión de archivos (${pr.changedFiles} archivos, +${pr.additions}/-${pr.deletions}) sin conflictos ni problemas bloqueantes.\n\n¡Aprobado y mergeado! 🚀`
-          : `¡Hola @${pr.author}! Gracias por el PR. Todavía no podemos mergear porque detectamos los siguientes bloqueantes:\n\n### 🔴 Bloqueantes para mergear\n${hardBlockers.map((b, i) => `${i + 1}. ${b}`).join('\n') || '1. Revisar las observaciones de código y volver a correr el CI.'}\n\nApenas estén resueltos estos puntos lo volvemos a revisar y mergeamos.`);
+          const rawComment =
+            parsed.comment ||
+            (decision === 'APPROVE'
+              ? `Hola @${pr.author}, ¡excelente trabajo! 👏\n\n- ✅ Checks de CI validados (${passedChecks.join(', ') || 'sin errores'}).\n- ✅ Revisión de archivos (${pr.changedFiles} archivos, +${pr.additions}/-${pr.deletions}) sin conflictos ni bloqueantes.\n\n¡Aprobado y mergeado! La rama será cerrada y eliminada. 🚀`
+              : `Hola @${pr.author}, gracias por el PR. Todavía no podemos mergear porque detectamos los siguientes bloqueantes:\n\n### 🔴 Bloqueantes para mergear\n${hardBlockers.map((b, idx) => `${idx + 1}. ${b}`).join('\n') || '1. Revisar las observaciones de código y volver a correr el CI.'}\n\nApenas estén resueltos estos puntos lo volvemos a revisar y mergeamos.`);
 
-      const marker = pr.headSha ? `\n\n<!-- yvy-pr-review:${pr.headSha} -->` : '';
-      const finalComment = `${commentBodyBase}${marker}`;
+          const commentBodyBase = sanitizePrReviewComment(rawComment, pr.author);
+          return { item, ctx, skipped: false, decision, summary, commentBodyBase };
+        })
+      );
 
-      // If CI is still running and there are no hard failures or code errors, document analysis and wait without merging
-      if (ciStatus === 'pending' && decision === 'APPROVE') {
-        const pendingBody = `${commentBodyBase}\n\n---\n⏳ **Estado del merge:** En espera porque los checks de CI todavía están corriendo (${pendingChecks.join(', ')}). Se mergeará y borrará la rama en cuanto finalicen en verde.${marker}`;
-        await postPullRequestComment(env, repo, pr.number, pendingBody).catch(() => {});
-        pendingCiList.push(
-          `- **#${pr.number}** — ${pr.title} (@${pr.author}): análisis documentado, esperando CI (${pendingChecks.join(', ')}). No se mergeó todavía.\n  ${pr.htmlUrl}`
-        );
+      for (let j = 0; j < settled.length; j++) {
+        const res = settled[j];
+        if (res.status === 'fulfilled') {
+          analyzedItems.push(res.value);
+        } else {
+          const failedItem = batch[j];
+          errorList.push(
+            `- **#${failedItem.number}** — ${failedItem.title}: ⚠️ Error al analizar (${res.reason?.message || 'error interno'})`
+          );
+        }
+      }
+    }
+
+    // Fase 2: aplicar reviews y merges en orden de PR con aislamiento de errores por PR
+    for (const entry of analyzedItems) {
+      const { ctx, skipped, decision, summary, commentBodyBase } = entry;
+      const { pr, ciStatus, pendingChecks } = ctx;
+
+      if (skipped) {
+        skippedList.push(`- **#${pr.number}** — ${pr.title} (@${pr.author}): ya revisado en el último commit, sin cambios nuevos.`);
         continue;
       }
 
-      if (decision === 'APPROVE') {
-        await submitPullRequestReview(env, repo, pr.number, { event: 'APPROVE', body: finalComment });
-        try {
-          await mergePullRequest(env, repo, pr.number, {
-            commitTitle: `${pr.title} (#${pr.number})`,
-            mergeMethod: 'squash',
-          });
-          // Close & delete head branch after merge (only if same repo, never forks/main)
-          let branchNote = '';
-          const isSameRepo = !pr.headRepoFullName || pr.headRepoFullName.toLowerCase() === repo.toLowerCase();
-          if (isSameRepo && pr.headRef && pr.headRef !== pr.baseRef) {
-            const delRes = await deleteGithubBranch(env, repo, pr.headRef);
-            branchNote = delRes.deleted
-              ? ` · rama \`${pr.headRef}\` eliminada`
-              : ` · ⚠️ no se pudo borrar rama \`${pr.headRef}\` (${delRes.error || delRes.reason})`;
-          }
-          approvedList.push(
-            `- **#${pr.number}** — ${pr.title} (@${pr.author}): ${summary}${branchNote}\n  ${pr.htmlUrl}`
+      try {
+        const marker = pr.headSha ? `\n\n<!-- yvy-pr-review:${pr.headSha} -->` : '';
+        const finalComment = `${commentBodyBase}${marker}`;
+
+        if (ciStatus === 'pending' && decision === 'APPROVE') {
+          const pendingBody = `${commentBodyBase}\n\n---\n⏳ **Estado del merge:** En espera porque los checks de CI todavía están corriendo (${pendingChecks.join(', ')}). Se mergeará y borrará la rama en cuanto finalicen en verde.${marker}`;
+          await postPullRequestComment(env, repo, pr.number, pendingBody).catch(() => {});
+          pendingCiList.push(
+            `- **#${pr.number}** — ${pr.title} (@${pr.author}): análisis documentado, esperando CI (${pendingChecks.join(', ')}).\n  ${pr.htmlUrl}`
           );
-        } catch (mergeErr) {
-          const errMsg = mergeErr?.message || 'error al ejecutar merge';
-          await postPullRequestComment(
-            env,
-            repo,
-            pr.number,
-            `⚠️ **Bloqueo al ejecutar el merge automático:** el PR fue aprobado en revisión de código, pero GitHub rechazó el merge con el siguiente error:\n\n> \`${errMsg}\`\n\nRevisá el estado del PR / reglas de rama para completar el cierre y borrado de la rama.`
-          ).catch(() => {});
-          changesList.push(
-            `- **#${pr.number}** — ${pr.title} (@${pr.author}): Aprobado pero falló el merge (${errMsg}) — documentado en el PR.\n  ${pr.htmlUrl}`
-          );
+          continue;
         }
-      } else {
-        await submitPullRequestReview(env, repo, pr.number, { event: 'REQUEST_CHANGES', body: finalComment });
-        changesList.push(`- **#${pr.number}** — ${pr.title} (@${pr.author}): ${summary}\n  ${pr.htmlUrl}`);
+
+        if (decision === 'APPROVE') {
+          await submitPullRequestReview(env, repo, pr.number, { event: 'APPROVE', body: finalComment });
+          try {
+            await mergePullRequest(env, repo, pr.number, {
+              commitTitle: `${pr.title} (#${pr.number})`,
+              mergeMethod: 'squash',
+            });
+            let branchNote = '';
+            const isSameRepo = !pr.headRepoFullName || pr.headRepoFullName.toLowerCase() === repo.toLowerCase();
+            if (isSameRepo && pr.headRef && pr.headRef !== pr.baseRef) {
+              const delRes = await deleteGithubBranch(env, repo, pr.headRef);
+              branchNote = delRes.deleted
+                ? ` · rama \`${pr.headRef}\` eliminada`
+                : ` · ⚠️ no se pudo borrar rama \`${pr.headRef}\` (${delRes.error || delRes.reason})`;
+            }
+            approvedList.push(
+              `- **#${pr.number}** — ${pr.title} (@${pr.author}): ${summary}${branchNote}\n  ${pr.htmlUrl}`
+            );
+          } catch (mergeErr) {
+            const errMsg = mergeErr?.message || 'error al ejecutar merge';
+            await postPullRequestComment(
+              env,
+              repo,
+              pr.number,
+              `Hola @${pr.author}, aprobé la revisión de código pero GitHub rechazó el merge automático:\n\n> \`${errMsg}\`\n\nRevisá conflictos o reglas de rama para completar el cierre.`
+            ).catch(() => {});
+            changesList.push(
+              `- **#${pr.number}** — ${pr.title} (@${pr.author}): Aprobado pero falló el merge (${errMsg}).\n  ${pr.htmlUrl}`
+            );
+          }
+        } else {
+          await submitPullRequestReview(env, repo, pr.number, { event: 'REQUEST_CHANGES', body: finalComment });
+          changesList.push(`- **#${pr.number}** — ${pr.title} (@${pr.author}): ${summary}\n  ${pr.htmlUrl}`);
+        }
+      } catch (prErr) {
+        errorList.push(
+          `- **#${pr.number}** — ${pr.title}: ⚠️ Error al publicar review/merge (${prErr?.message || 'error'})`
+        );
       }
     }
 
     const reportLines = [
       `### 🤖 Reporte de PRs — ${repo}`,
       `🔑 **Cuenta usada:** ${accountBadge}`,
-      `📊 **Revisados:** ${readyPrs.length} | ✅ **Mergeados:** ${approvedList.length} | ❌ **Con cambios:** ${changesList.length}`,
+      `📊 **Totales:** ${readyPrs.length} | ✅ **Mergeados:** ${approvedList.length} | ❌ **Con cambios:** ${changesList.length}${errorList.length ? ` | ⚠️ **Errores:** ${errorList.length}` : ''}`,
     ];
 
     if (approvedList.length) {
@@ -1750,6 +1865,9 @@ ${fileSnippets.join('\n\n') || '(sin archivos)'}`;
     }
     if (skippedList.length) {
       reportLines.push('', '**🔁 Pendientes sin commits nuevos:**', ...skippedList);
+    }
+    if (errorList.length) {
+      reportLines.push('', '**⚠️ Errores puntuales:**', ...errorList);
     }
     if (drafts.length) {
       reportLines.push(
@@ -1765,6 +1883,26 @@ ${fileSnippets.join('\n\n') || '(sin archivos)'}`;
   } catch (err) {
     console.error('runTelegramPrReviewFlow error:', err);
     await saveAndSend(`⚠️ No pude completar la revisión de PRs: ${err?.message || 'error interno'}`);
+  } finally {
+    if (lockKey) {
+      await setKv(env, lockKey, '0').catch(() => {});
+    }
+  }
+}
+
+async function claimTelegramUpdateOnce(env, updateId) {
+  if (updateId === undefined || updateId === null) return true;
+  const key = `tg_upd:${updateId}`;
+  try {
+    const res = await env.DB.prepare(
+      `INSERT OR IGNORE INTO system_kv (key, value, updated_at) VALUES (?, '1', datetime('now'))`
+    )
+      .bind(key)
+      .run();
+    const changes = Number(res?.meta?.changes ?? 1);
+    return changes > 0;
+  } catch {
+    return true;
   }
 }
 
@@ -1782,6 +1920,12 @@ export async function handleTelegramWebhook(request, env, ctx) {
     update = await request.json();
   } catch {
     return json({ ok: true });
+  }
+
+  // Deduplicación atómica de reintentos de Telegram por update_id (evita respuestas y comentarios repetidos)
+  const isFirstDelivery = await claimTelegramUpdateOnce(env, update?.update_id);
+  if (!isFirstDelivery) {
+    return json({ ok: true, deduped: true });
   }
 
   if (ctx && typeof ctx.waitUntil === 'function') {

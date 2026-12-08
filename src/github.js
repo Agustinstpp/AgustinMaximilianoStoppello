@@ -1584,14 +1584,37 @@ export async function buildGithubIssueTelegramDigest(env, fullRepo, number, { si
   }
 }
 
-export async function readGithubIssueContext(env, rawText = '') {
+export async function listOpenGithubIssues(env, repo, { assignee = '', limit = 40 } = {}) {
+  const raw = await ghFetchAny(env, `/repos/${repo}/issues?state=open&per_page=100`);
+  const onlyIssues = (Array.isArray(raw) ? raw : []).filter((item) => !item.pull_request);
+  const cleanAssignee = String(assignee || '').trim().toLowerCase().replace(/^@/, '');
+  const filtered = cleanAssignee
+    ? onlyIssues.filter((item) =>
+        (item.assignees || []).some((a) => String(a?.login || '').toLowerCase() === cleanAssignee)
+      )
+    : onlyIssues;
+
+  filtered.sort((a, b) => Number(a.number) - Number(b.number));
+  return filtered.slice(0, limit).map((item) => ({
+    number: item.number,
+    title: item.title,
+    state: item.state,
+    html_url: item.html_url,
+    milestone: item.milestone?.title || null,
+    assignees: (item.assignees || []).map((a) => a.login),
+    labels: (item.labels || []).map((l) => (typeof l === 'string' ? l : l.name)).filter(Boolean),
+    updated_at: item.updated_at,
+  }));
+}
+
+export async function readGithubIssueContext(env, rawText = '', { defaultRepo = 'Smart-Techs-Arg/PeakSocial' } = {}) {
   if (!getTokens(env).length) return '';
   let text = String(rawText || '').trim();
   if (!text) return '';
 
   // Only trigger if the text references GitHub, an issue, or a #number alongside repo/github cues
   const hasGithubCue =
-    /\b(github|issue|issues|novedad en github|pull request|pr\s*#)\b/i.test(text) ||
+    /\b(github|issue|issues|issies|novedad en github|pull request|pr\s*#|sprint|backlog|asignad[oa]s?)\b/i.test(text) ||
     /🐙/.test(text) ||
     /[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+\s*#\d+/.test(text) ||
     /[a-zA-Z0-9_.-]+\s+#\d+/.test(text);
@@ -1635,8 +1658,39 @@ export async function readGithubIssueContext(env, rawText = '') {
 
   let candidates = extractCandidates(text);
 
-  // If user asked about "notificación de github" / "último issue" without a number, peek at latest github notification in D1
-  if (!candidates.length && /\b(github|issue|issues)\b/i.test(text)) {
+  // Si pregunta por issues en general ("mis issues", "issues abiertos", "qué issues hay") sin #número,
+  // consultar DIRECTAMENTE la lista real de issues abiertos en GitHub para evitar alucinaciones.
+  if (!candidates.length && /\b(issue|issues|issies|sprint|backlog|pendientes|asignad[oa]s?)\b/i.test(text)) {
+    try {
+      const targetRepo = defaultRepo || 'Smart-Techs-Arg/PeakSocial';
+      const wantsMine = /\b(mis|míos|mios|a mi nombre|asignados a m[ií]|tengo que hacer|me tocan)\b/i.test(text);
+      const allOpen = await listOpenGithubIssues(env, targetRepo, { limit: 45 });
+      const filtered = wantsMine
+        ? allOpen.filter((i) => i.assignees.some((a) => a.toLowerCase() === 'agustinstpp'))
+        : allOpen;
+
+      const list = filtered.length ? filtered : allOpen;
+      if (list.length) {
+        const lines = list.slice(0, 30).map((i) => {
+          const ms = i.milestone ? ` | ${i.milestone}` : '';
+          const asg = i.assignees.length ? ` | @${i.assignees.join(', @')}` : ' | sin asignar';
+          const lbl = i.labels.length ? ` | [${i.labels.join(', ')}]` : '';
+          return `- #${i.number}: ${i.title}${ms}${asg}${lbl}`;
+        });
+        return (
+          `[ISSUES ABIERTOS REALES EN GITHUB — ${targetRepo} (${list.length} encontrados${wantsMine ? ', filtrados para @Agustinstpp' : ''})]\n` +
+          `IMPORTANTE: Respondé EXCLUSIVAMENTE con estos datos reales verificados. NO inventes números, títulos ni estados de issues.\n` +
+          lines.join('\n')
+        );
+      }
+      return `[ISSUES ABIERTOS REALES EN GITHUB — ${targetRepo}]: No hay issues abiertos actualmente.`;
+    } catch {
+      // Fallback below
+    }
+  }
+
+  // If user asked about "notificación de github" without a number, peek at latest github notification in D1
+  if (!candidates.length && /\b(github|notificaci[oó]n)\b/i.test(text)) {
     try {
       const latestNotif = await env.DB.prepare(
         `SELECT title, body FROM admin_notifications WHERE category = 'github' ORDER BY id DESC LIMIT 1`
