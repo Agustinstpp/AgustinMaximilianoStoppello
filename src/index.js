@@ -33,9 +33,12 @@ import {
 
 import {
   listGithubRepos,
+  listGithubProjects,
   syncGithubIssues,
   createGithubIssue,
   updateGithubIssueState,
+  updateGithubProjectItemStatus,
+  isDoneStatusText,
   getGithubIssueDetail,
   getGithubBranchCommits,
   getGithubCommitDetail,
@@ -88,7 +91,24 @@ import {
   sendYvyChatMessage,
   getYvyUsage,
   updateYvyUsageBudgets,
+  transcribeYvyAudio,
+  synthesizeYvySpeech,
 } from './yvy-chat.js';
+import { handleTelegramWebhook, dispatchQueuedTelegramNotice } from './telegram.js';
+import {
+  getFinanceSummary,
+  handleCreateFinanceAccount,
+  handleUpdateFinanceAccount,
+  handleDeleteFinanceAccount,
+  handleCreateFinanceTx,
+  handleDeleteFinanceTx,
+  handleCreateFinanceReminder,
+  handleUpdateFinanceReminder,
+  handleDeleteFinanceReminder,
+  checkFinanceRemindersForPush,
+  syncSubscriptionPrices,
+  handleSyncSubscriptionPrices,
+} from './finance.js';
 import {
   Sandbox,
   handleSandboxStatus,
@@ -113,7 +133,7 @@ import {
   publishCodeToGithub,
 } from './yvy-code.js';
 
-const APP_VERSION = '3.4.2';
+const APP_VERSION = '3.5.0';
 
 const SECURITY_HEADERS = {
   'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
@@ -653,13 +673,17 @@ async function updateTodo(request, env, paramId = null, restFormat = false) {
   if (!existing) return jsonResponse({ error: 'Todo not found' }, 404);
 
   const nextTask = body.task !== undefined ? body.task : existing.task;
-  let nextStatus = body.status !== undefined ? body.status : existing.status || 'todo';
+  let nextStatus = body.status !== undefined ? String(body.status) : existing.status || 'todo';
   let nextCompleted =
     body.is_completed !== undefined ? (body.is_completed ? 1 : 0) : existing.is_completed;
   if (body.status !== undefined && body.is_completed === undefined) {
-    nextCompleted = nextStatus === 'done' ? 1 : 0;
+    nextCompleted = isDoneStatusText(nextStatus) ? 1 : 0;
   } else if (body.is_completed !== undefined && body.status === undefined) {
-    nextStatus = nextCompleted ? 'done' : existing.status === 'done' ? 'todo' : existing.status || 'todo';
+    nextStatus = nextCompleted
+      ? 'Done'
+      : isDoneStatusText(existing.status)
+        ? 'todo'
+        : existing.status || 'todo';
   }
   const nextPriority = body.priority !== undefined ? body.priority : existing.priority || 'medium';
   const nextDueDate = body.due_date !== undefined ? body.due_date || null : existing.due_date;
@@ -678,6 +702,19 @@ async function updateTodo(request, env, paramId = null, restFormat = false) {
       nextGithubState = nextCompleted ? 'closed' : 'open';
     } catch (err) {
       return jsonResponse({ error: `Error sincronizando estado con GitHub: ${err.message}` }, 502);
+    }
+  }
+
+  // Also sync GitHub Projects v2 Status column when status changed
+  if (
+    existing.github_repo &&
+    existing.github_issue_number &&
+    nextStatus !== existing.status
+  ) {
+    try {
+      await updateGithubProjectItemStatus(env, existing.github_repo, existing.github_issue_number, nextStatus);
+    } catch (err) {
+      console.error('GitHub Project column sync error (non-fatal):', err);
     }
   }
 
@@ -1205,13 +1242,18 @@ async function resetAnalytics(env) {
 
 // ─── API Router ───────────────────────────────────────────────────────────────
 
-async function handleApi(request, url, env) {
+async function handleApi(request, url, env, ctx) {
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
 
   const route = url.pathname.replace(/^\/api\/?/, '').replace(/\/$/, '');
   const method = request.method;
+
+  // ─── Telegram Bot Webhook (verified via X-Telegram-Bot-Api-Secret-Token) ──
+  if (route === 'telegram/webhook') {
+    return method === 'POST' ? handleTelegramWebhook(request, env, ctx) : methodNotAllowed();
+  }
 
   // ─── Admin OS Auth Routes ─────────────────────────────────────────────────
   if (route === 'admin/login') {
@@ -1340,7 +1382,8 @@ async function handleApi(request, url, env) {
     route.startsWith('mail') ||
     route.startsWith('github') ||
     route.startsWith('yvy') ||
-    route.startsWith('sandbox')
+    route.startsWith('sandbox') ||
+    route.startsWith('finance')
   ) {
     const authErr = await requireAdmin(request, env);
     if (authErr) return authErr;
@@ -1394,6 +1437,44 @@ async function handleApi(request, url, env) {
     if (route === 'yvy/usage/budgets') {
       return method === 'PUT' || method === 'POST' ? updateYvyUsageBudgets(request, env) : methodNotAllowed();
     }
+    if (route === 'yvy/transcribe') {
+      return method === 'POST' ? transcribeYvyAudio(request, env) : methodNotAllowed();
+    }
+    if (route === 'yvy/tts') {
+      return method === 'POST' ? synthesizeYvySpeech(request, env) : methodNotAllowed();
+    }
+
+    if (route === 'finance/summary') {
+      return method === 'GET' ? getFinanceSummary(url, env) : methodNotAllowed();
+    }
+    if (route === 'finance/accounts') {
+      return method === 'POST' ? handleCreateFinanceAccount(request, env) : methodNotAllowed();
+    }
+    if (route.startsWith('finance/accounts/')) {
+      const fid = route.slice('finance/accounts/'.length);
+      if (method === 'PUT' || method === 'PATCH') return handleUpdateFinanceAccount(fid, request, env);
+      if (method === 'DELETE') return handleDeleteFinanceAccount(fid, env);
+      return methodNotAllowed();
+    }
+    if (route === 'finance/transactions') {
+      return method === 'POST' ? handleCreateFinanceTx(request, env) : methodNotAllowed();
+    }
+    if (route.startsWith('finance/transactions/')) {
+      const fid = route.slice('finance/transactions/'.length);
+      return method === 'DELETE' ? handleDeleteFinanceTx(fid, env) : methodNotAllowed();
+    }
+    if (route === 'finance/reminders') {
+      return method === 'POST' ? handleCreateFinanceReminder(request, env) : methodNotAllowed();
+    }
+    if (route === 'finance/subscriptions/sync') {
+      return method === 'POST' ? handleSyncSubscriptionPrices(request, env) : methodNotAllowed();
+    }
+    if (route.startsWith('finance/reminders/')) {
+      const fid = route.slice('finance/reminders/'.length);
+      if (method === 'PUT' || method === 'PATCH') return handleUpdateFinanceReminder(fid, request, env);
+      if (method === 'DELETE') return handleDeleteFinanceReminder(fid, env);
+      return methodNotAllowed();
+    }
     if (route === 'yvy/chats') {
       if (method === 'GET') return listYvyChats(env);
       if (method === 'POST') return createYvyChat(request, env);
@@ -1414,6 +1495,9 @@ async function handleApi(request, url, env) {
 
     if (route === 'github/repos') {
       return method === 'GET' ? listGithubRepos(env) : methodNotAllowed();
+    }
+    if (route === 'github/projects') {
+      return method === 'GET' ? listGithubProjects(url, env) : methodNotAllowed();
     }
     if (route === 'github/sync') {
       return method === 'POST' ? syncGithubIssues(request, env) : methodNotAllowed();
@@ -1643,7 +1727,7 @@ async function handleApi(request, url, env) {
 // ─── Worker Entrypoint ────────────────────────────────────────────────────────
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
       const url = new URL(request.url);
 
@@ -1659,7 +1743,7 @@ export default {
       }
 
       if (url.pathname.startsWith('/api/')) {
-        return withSecurityHeaders(await handleApi(request, url, env));
+        return withSecurityHeaders(await handleApi(request, url, env, ctx));
       }
 
       if (url.pathname.startsWith('/media/')) {
@@ -1702,6 +1786,9 @@ export default {
         checkGithubUpdatesForPush(env).catch((err) => console.error('Cron GH error:', err)),
         checkMailUpdatesForPush(env).catch((err) => console.error('Cron Mail error:', err)),
         checkCalendarRemindersForPush(env).catch((err) => console.error('Cron Calendar error:', err)),
+        checkFinanceRemindersForPush(env).catch((err) => console.error('Cron Finance error:', err)),
+        syncSubscriptionPrices(env, { force: false }).catch((err) => console.error('Cron Subs Sync error:', err)),
+        dispatchQueuedTelegramNotice(env).catch((err) => console.error('Cron TG notice error:', err)),
       ])
     );
   },

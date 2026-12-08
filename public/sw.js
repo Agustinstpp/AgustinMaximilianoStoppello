@@ -1,4 +1,4 @@
-// Service Worker v3.4.0 for agustinst.code PWA + 24/7 Web Push Notifications (Android & iOS)
+// Service Worker v3.5.0 for agustinst.code PWA + 24/7 Web Push Notifications (Android & iOS)
 
 self.addEventListener('install', () => {
   self.skipWaiting();

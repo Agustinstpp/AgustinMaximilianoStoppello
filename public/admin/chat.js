@@ -1,6 +1,6 @@
 // Gemini-style Yvy IA Chat View (Smart Techs Official AI via yvyspace Worker)
 
-import { api, esc, toast, fmtDateTime, invalidateApiCache } from './api.js';
+import { api, esc, toast, fmtDateTime, invalidateApiCache, registerViewCleanup } from './api.js';
 import { icon } from './icons.js';
 import {
   CODE_SUGGESTIONS,
@@ -17,6 +17,7 @@ const MODELS = [
   { id: '@cf/qwen/qwen2.5-coder-32b-instruct', label: 'Yvy Code', group: 'Yvy · Smart Techs' },
   { id: '@cf/meta/llama-3.2-11b-vision-instruct', label: 'Yvy Vision', group: 'Yvy · Smart Techs' },
   { id: 'gemini:gemini-2.5-flash', label: 'Gemini 2.5 Flash', group: 'Google Gemini' },
+  { id: 'gemini:gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (Gratis)', group: 'Google Gemini' },
   { id: 'gemini:gemini-2.5-pro', label: 'Gemini 2.5 Pro', group: 'Google Gemini' },
   { id: 'gemini:gemini-3-flash-preview', label: 'Gemini 3 Flash', group: 'Google Gemini' },
   { id: 'gemini:gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro', group: 'Google Gemini' },
@@ -142,7 +143,37 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
   let pendingAttachment = null; // { name, type, data }
   let isSending = false;
   let isListening = false;
+  let isTranscribing = false;
   let recognition = null;
+  let dictationRecorder = null;
+  let dictationStream = null;
+  let dictationChunks = [];
+  let dictationCancelFlag = false;
+  let dictationTimer = null;
+  let dictationSeconds = 0;
+  let dictationAudioCtx = null;
+  let dictationRaf = null;
+  let currentTtsAudio = null;
+  let currentTtsUrl = null;
+  let selectedVoiceSpeaker = localStorage.getItem('yvy_voice_speaker') || 'antonia';
+
+  // Hands-free Voice Conversation ("Hablar con Yvy") state
+  const voiceCall = {
+    open: false,
+    phase: 'idle', // idle | listening | transcribing | thinking | speaking | paused
+    paused: false,
+    stream: null,
+    recorder: null,
+    chunks: [],
+    audioCtx: null,
+    analyser: null,
+    raf: null,
+    lastUserTranscript: '',
+    lastAiReply: '',
+    lastActions: [],
+    discardNext: false,
+  };
+
   let mobileHistoryOpen = false;
   let usageData = null;
   let chatMode = 'chat'; // 'chat' | 'code'
@@ -368,18 +399,99 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="yvy-new-chat-top">${icon('plus', 14)} Nuevo chat</button>
   `;
 
-  function speakText(text) {
-    if (!('speechSynthesis' in window)) {
-      toast('Tu navegador no soporta lectura en voz alta', 'err');
-      return;
+  function stopCurrentAudio() {
+    if (currentTtsAudio) {
+      try {
+        currentTtsAudio.pause();
+        currentTtsAudio.src = '';
+      } catch {
+        // ignore
+      }
+      currentTtsAudio = null;
     }
-    window.speechSynthesis.cancel();
-    const clean = String(text || '').replace(/```[\s\S]*?```/g, ' bloque de código ').replace(/[#*_`]/g, '');
-    const utter = new SpeechSynthesisUtterance(clean);
-    utter.lang = 'es-AR';
-    utter.rate = 1.04;
-    window.speechSynthesis.speak(utter);
-    toast('Leyendo respuesta…');
+    if (currentTtsUrl) {
+      try {
+        URL.revokeObjectURL(currentTtsUrl);
+      } catch {
+        // ignore
+      }
+      currentTtsUrl = null;
+    }
+    if ('speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function speakWithBrowserFallback(text) {
+    return new Promise((resolve) => {
+      if (!('speechSynthesis' in window)) {
+        resolve();
+        return;
+      }
+      window.speechSynthesis.cancel();
+      const clean = String(text || '')
+        .replace(/```[\s\S]*?```/g, ' bloque de código. ')
+        .replace(/[#*_`~>]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!clean) {
+        resolve();
+        return;
+      }
+      const utter = new SpeechSynthesisUtterance(clean);
+      utter.lang = 'es-AR';
+      utter.rate = 1.04;
+      utter.onend = () => resolve();
+      utter.onerror = () => resolve();
+      window.speechSynthesis.speak(utter);
+    });
+  }
+
+  async function speakText(text, { silentToast = false } = {}) {
+    stopCurrentAudio();
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    if (!silentToast) toast('Generando voz de Yvy…');
+
+    // Try Cloudflare Workers AI neural Spanish TTS (Deepgram Aura-2-ES) first
+    try {
+      const res = await fetch('/api/yvy/tts', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: clean, speaker: selectedVoiceSpeaker }),
+      });
+      if (res.ok && (res.headers.get('Content-Type') || '').includes('audio')) {
+        const blob = await res.blob();
+        if (blob && blob.size > 100) {
+          const url = URL.createObjectURL(blob);
+          currentTtsUrl = url;
+          const audio = new Audio(url);
+          currentTtsAudio = audio;
+          await new Promise((resolve) => {
+            audio.onended = () => resolve();
+            audio.onerror = () => resolve();
+            audio.play().catch(() => resolve());
+          });
+          if (currentTtsAudio === audio) {
+            currentTtsAudio = null;
+          }
+          if (currentTtsUrl === url) {
+            URL.revokeObjectURL(url);
+            currentTtsUrl = null;
+          }
+          return;
+        }
+      }
+    } catch {
+      // fall through to browser speechSynthesis
+    }
+
+    await speakWithBrowserFallback(clean);
   }
 
   async function loadChats() {
@@ -421,16 +533,16 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     });
   }
 
-  async function handleSend(prefillText = null) {
-    if (isSending) return;
+  async function handleSend(prefillText = null, { voiceMode = false } = {}) {
+    if (isSending) return null;
     const inp = document.getElementById('yvy-input');
     const text = (prefillText !== null ? prefillText : inp?.value || '').trim();
-    if (!text && !pendingAttachment) return;
+    if (!text && !pendingAttachment) return null;
 
     isSending = true;
     const attToSend = pendingAttachment;
     pendingAttachment = null;
-    if (inp) {
+    if (inp && prefillText === null) {
       inp.value = '';
       inp.style.height = 'auto';
     }
@@ -447,7 +559,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
       } catch (err) {
         isSending = false;
         toast(err.message, 'err');
-        return;
+        return null;
       }
     }
 
@@ -464,6 +576,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     render();
     scrollToBottom();
 
+    let resultPayload = null;
     try {
       const workspaceFilesPayload =
         chatMode === 'code'
@@ -476,6 +589,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
           content: text,
           model: selectedModel,
           mode: chatMode,
+          voiceMode,
           plugins: studio.plugins,
           ...(chatMode === 'code'
             ? {
@@ -500,6 +614,10 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
           toast(`Yvy ejecutó ${res.executedActions.length} acción(es) en tu sistema`);
         }
         messages.push(res.assistantMessage);
+        resultPayload = {
+          assistantText: res.assistantMessage.content || '',
+          actions: Array.isArray(res.executedActions) ? res.executedActions : [],
+        };
       }
 
       if (Array.isArray(res.generatedFiles) && res.generatedFiles.length) {
@@ -533,36 +651,146 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
       render();
       scrollToBottom();
     }
+    return resultPayload;
   }
 
-  function toggleVoiceInput() {
-    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRec) {
-      toast('Tu navegador no soporta dictado por voz', 'err');
+  function pickBestAudioMime() {
+    if (typeof MediaRecorder === 'undefined') return '';
+    const candidates = [
+      'audio/webm;codecs=opus',
+      'audio/webm',
+      'audio/mp4',
+      'audio/ogg;codecs=opus',
+    ];
+    for (const m of candidates) {
+      if (MediaRecorder.isTypeSupported?.(m)) return m;
+    }
+    return '';
+  }
+
+  async function transcribeBlobWithWhisper(blob) {
+    const fd = new FormData();
+    const ext = (blob.type || '').includes('mp4') ? 'm4a' : (blob.type || '').includes('ogg') ? 'ogg' : 'webm';
+    fd.append('audio', blob, `voice.${ext}`);
+    fd.append('language', 'es');
+    const res = await api('/api/yvy/transcribe', {
+      method: 'POST',
+      body: fd,
+      timeoutMs: 35000,
+    });
+    return String(res?.text || '').trim();
+  }
+
+  function fmtRecTime(sec) {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  function updateDictationBar() {
+    const bar = document.getElementById('yvy-dictation-bar');
+    const micBtn = document.getElementById('yvy-btn-mic');
+    if (micBtn) micBtn.classList.toggle('is-recording', isListening);
+    if (!bar) return;
+
+    if (!isListening && !isTranscribing) {
+      bar.style.display = 'none';
+      bar.innerHTML = '';
       return;
     }
-    if (isListening && recognition) {
-      recognition.stop();
+    bar.style.display = 'flex';
+    if (isTranscribing) {
+      bar.innerHTML = `
+        <div class="yvy-rec-pill is-transcribing">
+          <span class="os-spinner" style="width:13px;height:13px;border-width:2px;"></span>
+          <span>Transcribiendo dictado con Whisper…</span>
+        </div>`;
+      return;
+    }
+    bar.innerHTML = `
+      <div class="yvy-rec-pill">
+        <span class="yvy-rec-dot"></span>
+        <span>Dictando</span>
+        <strong id="yvy-rec-clock">${fmtRecTime(dictationSeconds)}</strong>
+        <div class="yvy-rec-bars" id="yvy-rec-bars">
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+        <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="yvy-rec-cancel" style="padding:2px 8px;font-size:11px;">Cancelar</button>
+        <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="yvy-rec-done" style="padding:3px 10px;font-size:11.5px;">Listo</button>
+      </div>`;
+    document.getElementById('yvy-rec-cancel')?.addEventListener('click', () => stopDictation(true));
+    document.getElementById('yvy-rec-done')?.addEventListener('click', () => stopDictation(false));
+  }
+
+  function cleanupDictationMedia() {
+    clearInterval(dictationTimer);
+    dictationTimer = null;
+    if (dictationRaf) {
+      cancelAnimationFrame(dictationRaf);
+      dictationRaf = null;
+    }
+    if (dictationAudioCtx) {
+      dictationAudioCtx.close().catch(() => {});
+      dictationAudioCtx = null;
+    }
+    if (dictationStream) {
+      dictationStream.getTracks().forEach((t) => t.stop());
+      dictationStream = null;
+    }
+    dictationRecorder = null;
+  }
+
+  function stopDictation(cancel = false) {
+    dictationCancelFlag = cancel;
+    if (dictationRecorder && dictationRecorder.state !== 'inactive') {
+      try {
+        dictationRecorder.stop();
+      } catch {
+        cleanupDictationMedia();
+        isListening = false;
+        updateDictationBar();
+      }
+      return;
+    }
+    if (recognition) {
+      try {
+        recognition.stop();
+      } catch {
+        // ignore
+      }
+      recognition = null;
+    }
+    cleanupDictationMedia();
+    isListening = false;
+    updateDictationBar();
+  }
+
+  function startLegacySpeechDictation() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      toast('Tu navegador no soporta micrófono ni dictado de voz.', 'err');
       return;
     }
     recognition = new SpeechRec();
     recognition.lang = 'es-AR';
     recognition.interimResults = true;
-    recognition.continuous = false;
-
+    recognition.continuous = true;
     const inp = document.getElementById('yvy-input');
     const baseText = inp ? inp.value : '';
 
     recognition.onstart = () => {
       isListening = true;
-      document.getElementById('yvy-btn-mic')?.classList.add('is-recording');
-      toast('Escuchando… hablá ahora');
+      dictationSeconds = 0;
+      dictationTimer = setInterval(() => {
+        dictationSeconds++;
+        const clk = document.getElementById('yvy-rec-clock');
+        if (clk) clk.textContent = fmtRecTime(dictationSeconds);
+      }, 1000);
+      updateDictationBar();
     };
     recognition.onresult = (e) => {
       let transcript = '';
-      for (let i = 0; i < e.results.length; i++) {
-        transcript += e.results[i][0].transcript;
-      }
+      for (let i = 0; i < e.results.length; i++) transcript += e.results[i][0].transcript;
       if (inp) {
         inp.value = (baseText ? `${baseText} ` : '') + transcript;
         inp.style.height = 'auto';
@@ -571,14 +799,477 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     };
     recognition.onerror = () => {
       isListening = false;
-      document.getElementById('yvy-btn-mic')?.classList.remove('is-recording');
+      clearInterval(dictationTimer);
+      updateDictationBar();
     };
     recognition.onend = () => {
       isListening = false;
-      document.getElementById('yvy-btn-mic')?.classList.remove('is-recording');
+      clearInterval(dictationTimer);
+      updateDictationBar();
     };
     recognition.start();
   }
+
+  async function toggleVoiceInput() {
+    if (isTranscribing) return;
+    if (isListening) {
+      stopDictation(false);
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      startLegacySpeechDictation();
+      return;
+    }
+
+    try {
+      dictationStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = pickBestAudioMime();
+      dictationChunks = [];
+      dictationCancelFlag = false;
+      dictationSeconds = 0;
+
+      dictationRecorder = mimeType
+        ? new MediaRecorder(dictationStream, { mimeType })
+        : new MediaRecorder(dictationStream);
+
+      dictationRecorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) dictationChunks.push(ev.data);
+      };
+
+      dictationRecorder.onstop = async () => {
+        const wasCancelled = dictationCancelFlag;
+        const chunks = dictationChunks.slice();
+        const finalMime = dictationRecorder?.mimeType || mimeType || 'audio/webm';
+        cleanupDictationMedia();
+        isListening = false;
+
+        if (wasCancelled || !chunks.length) {
+          updateDictationBar();
+          if (wasCancelled) toast('Dictado cancelado');
+          return;
+        }
+
+        const blob = new Blob(chunks, { type: finalMime });
+        if (blob.size < 600) {
+          updateDictationBar();
+          toast('No se detectó audio suficiente', 'err');
+          return;
+        }
+
+        isTranscribing = true;
+        updateDictationBar();
+        try {
+          const text = await transcribeBlobWithWhisper(blob);
+          if (text) {
+            const inp = document.getElementById('yvy-input');
+            if (inp) {
+              const cur = inp.value.trim();
+              inp.value = cur ? `${cur} ${text}` : text;
+              inp.style.height = 'auto';
+              inp.style.height = `${Math.min(180, inp.scrollHeight)}px`;
+              inp.focus();
+            }
+            toast('Dictado transcripto listo para enviar');
+          } else {
+            toast('No pude entender el audio. Probá hablar un poco más cerca.', 'err');
+          }
+        } catch (err) {
+          toast(err.message || 'Error transcribiendo audio', 'err');
+        } finally {
+          isTranscribing = false;
+          updateDictationBar();
+        }
+      };
+
+      // Live audio level visualizer
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          dictationAudioCtx = new AudioCtx();
+          const src = dictationAudioCtx.createMediaStreamSource(dictationStream);
+          const analyser = dictationAudioCtx.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          const dataArr = new Uint8Array(analyser.frequencyBinCount);
+          const tickBars = () => {
+            if (!isListening) return;
+            analyser.getByteFrequencyData(dataArr);
+            let sum = 0;
+            for (let i = 0; i < 24; i++) sum += dataArr[i];
+            const lvl = Math.min(1, sum / (24 * 140));
+            const bars = document.querySelectorAll('#yvy-rec-bars span');
+            bars.forEach((b, idx) => {
+              const factor = idx === 2 ? 1 : idx === 1 || idx === 3 ? 0.78 : 0.55;
+              const h = Math.max(4, Math.round(4 + lvl * 16 * factor));
+              b.style.height = `${h}px`;
+            });
+            dictationRaf = requestAnimationFrame(tickBars);
+          };
+          dictationRaf = requestAnimationFrame(tickBars);
+        }
+      } catch {
+        // visualizer optional
+      }
+
+      isListening = true;
+      dictationRecorder.start(250);
+      dictationTimer = setInterval(() => {
+        dictationSeconds++;
+        const clk = document.getElementById('yvy-rec-clock');
+        if (clk) clk.textContent = fmtRecTime(dictationSeconds);
+        // Auto-stop at 2 minutes so payload stays fast
+        if (dictationSeconds >= 120) stopDictation(false);
+      }, 1000);
+      updateDictationBar();
+    } catch (err) {
+      cleanupDictationMedia();
+      isListening = false;
+      updateDictationBar();
+      toast(
+        err?.name === 'NotAllowedError'
+          ? 'Permiso de micrófono denegado. Habilitalo en el navegador.'
+          : 'No se pudo acceder al micrófono.',
+        'err'
+      );
+    }
+  }
+
+  // ─── Hands-Free Verbal Conversation Mode ("Hablar con Yvy") ────────────────
+
+  function renderVoiceCallOverlay() {
+    let overlay = document.getElementById('yvy-voice-call-overlay');
+    if (!voiceCall.open) {
+      overlay?.remove();
+      return;
+    }
+    if (!overlay) {
+      overlay = document.createElement('div');
+      overlay.id = 'yvy-voice-call-overlay';
+      overlay.className = 'yvy-vc-backdrop';
+      document.body.appendChild(overlay);
+    }
+
+    const phaseLabel =
+      voiceCall.phase === 'listening'
+        ? 'Escuchando… hablá con naturalidad'
+        : voiceCall.phase === 'transcribing'
+          ? 'Entendiendo tu voz…'
+          : voiceCall.phase === 'thinking'
+            ? 'Yvy está pensando…'
+            : voiceCall.phase === 'speaking'
+              ? 'Yvy está respondiendo…'
+              : voiceCall.phase === 'paused'
+                ? 'En pausa · tocá Reanudar para hablar'
+                : 'Conectando micrófono…';
+
+    overlay.innerHTML = `
+      <div class="yvy-vc-card">
+        <div class="yvy-vc-head">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="yvy-vc-live-dot ${voiceCall.phase === 'paused' ? 'is-paused' : ''}"></span>
+            <strong>Conversación verbal con Yvy</strong>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <select class="gtask-filter-select" id="yvy-vc-speaker" title="Voz de Yvy" style="font-size:11.5px;padding:4px 8px;">
+              <option value="antonia" ${selectedVoiceSpeaker === 'antonia' ? 'selected' : ''}>Voz: Antonia (Arg)</option>
+              <option value="selena" ${selectedVoiceSpeaker === 'selena' ? 'selected' : ''}>Voz: Selena (Latam)</option>
+              <option value="celeste" ${selectedVoiceSpeaker === 'celeste' ? 'selected' : ''}>Voz: Celeste</option>
+              <option value="diana" ${selectedVoiceSpeaker === 'diana' ? 'selected' : ''}>Voz: Diana</option>
+              <option value="alvaro" ${selectedVoiceSpeaker === 'alvaro' ? 'selected' : ''}>Voz: Álvaro</option>
+              <option value="nestor" ${selectedVoiceSpeaker === 'nestor' ? 'selected' : ''}>Voz: Néstor</option>
+            </select>
+            <button type="button" class="os-icon-action" id="yvy-vc-close" title="Cerrar modo voz">×</button>
+          </div>
+        </div>
+
+        <div class="yvy-vc-stage">
+          <button type="button" class="yvy-vc-orb is-${esc(voiceCall.phase)}" id="yvy-vc-orb" title="${voiceCall.phase === 'listening' ? 'Tocá para enviar ahora' : voiceCall.phase === 'speaking' ? 'Tocá para interrumpir y hablar' : 'Estado de voz'}">
+            <span class="yvy-vc-orb-ring"></span>
+            <span class="yvy-vc-orb-core">${icon(voiceCall.phase === 'speaking' ? 'volume' : 'mic', 32)}</span>
+          </button>
+          <div class="yvy-vc-status">${esc(phaseLabel)}</div>
+          <div class="yvy-vc-hint">
+            ${
+              voiceCall.phase === 'listening'
+                ? 'Se envía automáticamente al hacer una pausa, o tocá el orbe para enviar ya.'
+                : voiceCall.phase === 'speaking'
+                  ? 'Tocá el orbe si querés interrumpirla y hablar.'
+                  : 'Podés pedirle agendar/modificar eventos, crear tareas o charlar normalmente.'
+            }
+          </div>
+        </div>
+
+        <div class="yvy-vc-transcript">
+          ${
+            voiceCall.lastUserTranscript
+              ? `<div class="yvy-vc-line is-user"><span>Vos:</span> ${esc(voiceCall.lastUserTranscript)}</div>`
+              : ''
+          }
+          ${
+            voiceCall.lastAiReply
+              ? `<div class="yvy-vc-line is-ai"><span>Yvy:</span> ${esc(voiceCall.lastAiReply.slice(0, 420))}${voiceCall.lastAiReply.length > 420 ? '…' : ''}</div>`
+              : ''
+          }
+          ${
+            voiceCall.lastActions.length
+              ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+                   ${voiceCall.lastActions.map((a) => `<span class="os-pill os-pill--accent">✓ ${esc(a.label)}</span>`).join('')}
+                 </div>`
+              : ''
+          }
+        </div>
+
+        <div class="yvy-vc-controls">
+          <button type="button" class="os-btn os-btn-ghost os-btn-pill" id="yvy-vc-pause">
+            ${voiceCall.paused ? 'Reanudar' : 'Pausar'}
+          </button>
+          ${
+            voiceCall.phase === 'listening'
+              ? `<button type="button" class="os-btn os-btn-accent os-btn-pill" id="yvy-vc-send-now">${icon('send', 14)} Enviar ahora</button>`
+              : voiceCall.phase === 'speaking'
+                ? `<button type="button" class="os-btn os-btn-accent os-btn-pill" id="yvy-vc-interrupt">${icon('mic', 14)} Interrumpir</button>`
+                : ''
+          }
+          <button type="button" class="os-btn os-btn-danger os-btn-pill" id="yvy-vc-hangup">Terminar</button>
+        </div>
+      </div>
+    `;
+
+    document.getElementById('yvy-vc-speaker')?.addEventListener('change', (e) => {
+      selectedVoiceSpeaker = e.target.value;
+      localStorage.setItem('yvy_voice_speaker', selectedVoiceSpeaker);
+    });
+    document.getElementById('yvy-vc-close')?.addEventListener('click', closeVoiceCall);
+    document.getElementById('yvy-vc-hangup')?.addEventListener('click', closeVoiceCall);
+    document.getElementById('yvy-vc-pause')?.addEventListener('click', toggleVoiceCallPause);
+    document.getElementById('yvy-vc-send-now')?.addEventListener('click', () => finishVoiceCallRecording(false));
+    document.getElementById('yvy-vc-interrupt')?.addEventListener('click', interruptYvyAndListen);
+    document.getElementById('yvy-vc-orb')?.addEventListener('click', () => {
+      if (voiceCall.phase === 'listening') finishVoiceCallRecording(false);
+      else if (voiceCall.phase === 'speaking') interruptYvyAndListen();
+      else if (voiceCall.paused) toggleVoiceCallPause();
+    });
+  }
+
+  function stopVoiceCallVad() {
+    if (voiceCall.raf) {
+      cancelAnimationFrame(voiceCall.raf);
+      voiceCall.raf = null;
+    }
+  }
+
+  function finishVoiceCallRecording(discard = false) {
+    voiceCall.discardNext = discard;
+    stopVoiceCallVad();
+    if (voiceCall.recorder && voiceCall.recorder.state !== 'inactive') {
+      try {
+        voiceCall.recorder.stop();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function interruptYvyAndListen() {
+    stopCurrentAudio();
+    if (!voiceCall.open || voiceCall.paused) return;
+    startVoiceCallListeningTurn();
+  }
+
+  function toggleVoiceCallPause() {
+    voiceCall.paused = !voiceCall.paused;
+    if (voiceCall.paused) {
+      stopCurrentAudio();
+      finishVoiceCallRecording(true);
+      voiceCall.phase = 'paused';
+      renderVoiceCallOverlay();
+    } else {
+      startVoiceCallListeningTurn();
+    }
+  }
+
+  function closeVoiceCall() {
+    voiceCall.open = false;
+    voiceCall.paused = false;
+    voiceCall.phase = 'idle';
+    voiceCall.discardNext = true;
+    stopCurrentAudio();
+    stopVoiceCallVad();
+    if (voiceCall.recorder && voiceCall.recorder.state !== 'inactive') {
+      try {
+        voiceCall.recorder.stop();
+      } catch {
+        // ignore
+      }
+    }
+    voiceCall.recorder = null;
+    if (voiceCall.audioCtx) {
+      voiceCall.audioCtx.close().catch(() => {});
+      voiceCall.audioCtx = null;
+      voiceCall.analyser = null;
+    }
+    if (voiceCall.stream) {
+      voiceCall.stream.getTracks().forEach((t) => t.stop());
+      voiceCall.stream = null;
+    }
+    renderVoiceCallOverlay();
+  }
+
+  function startVoiceCallListeningTurn() {
+    if (!voiceCall.open || voiceCall.paused || !voiceCall.stream) return;
+    stopCurrentAudio();
+    stopVoiceCallVad();
+
+    const mimeType = pickBestAudioMime();
+    voiceCall.chunks = [];
+    voiceCall.discardNext = false;
+    voiceCall.phase = 'listening';
+    renderVoiceCallOverlay();
+
+    const rec = mimeType ? new MediaRecorder(voiceCall.stream, { mimeType }) : new MediaRecorder(voiceCall.stream);
+    voiceCall.recorder = rec;
+
+    rec.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) voiceCall.chunks.push(ev.data);
+    };
+
+    rec.onstop = async () => {
+      stopVoiceCallVad();
+      if (!voiceCall.open || voiceCall.paused || voiceCall.discardNext) return;
+      const blob = new Blob(voiceCall.chunks, { type: rec.mimeType || mimeType || 'audio/webm' });
+      if (blob.size < 700) {
+        // Too short / silence — keep listening
+        startVoiceCallListeningTurn();
+        return;
+      }
+
+      voiceCall.phase = 'transcribing';
+      renderVoiceCallOverlay();
+
+      let transcript = '';
+      try {
+        transcript = await transcribeBlobWithWhisper(blob);
+      } catch (err) {
+        toast(err.message || 'Error transcribiendo tu voz', 'err');
+      }
+
+      if (!voiceCall.open || voiceCall.paused) return;
+      if (!transcript || transcript.length < 2) {
+        startVoiceCallListeningTurn();
+        return;
+      }
+
+      voiceCall.lastUserTranscript = transcript;
+      voiceCall.phase = 'thinking';
+      renderVoiceCallOverlay();
+
+      const replyData = await handleSend(transcript, { voiceMode: true });
+      if (!voiceCall.open || voiceCall.paused) return;
+
+      const replyText = replyData?.assistantText || '';
+      voiceCall.lastAiReply = replyText;
+      voiceCall.lastActions = replyData?.actions || [];
+
+      if (replyText && !replyText.startsWith('⚠️')) {
+        voiceCall.phase = 'speaking';
+        renderVoiceCallOverlay();
+        await speakText(replyText, { silentToast: true });
+      }
+
+      if (voiceCall.open && !voiceCall.paused) {
+        startVoiceCallListeningTurn();
+      }
+    };
+
+    rec.start(250);
+
+    // Automatic silence detection (VAD) + reactive orb animation
+    if (voiceCall.analyser) {
+      const data = new Uint8Array(voiceCall.analyser.fftSize);
+      const startedAt = Date.now();
+      let spokeAt = 0;
+      let silenceSince = 0;
+
+      const monitor = () => {
+        if (!voiceCall.open || voiceCall.phase !== 'listening') return;
+        voiceCall.analyser.getByteTimeDomainData(data);
+        let sumSq = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = (data[i] - 128) / 128;
+          sumSq += v * v;
+        }
+        const rms = Math.sqrt(sumSq / data.length);
+        const orb = document.getElementById('yvy-vc-orb');
+        if (orb) {
+          const scale = 1 + Math.min(0.22, rms * 1.4);
+          orb.style.transform = `scale(${scale.toFixed(3)})`;
+        }
+
+        const now = Date.now();
+        if (rms > 0.028) {
+          spokeAt = now;
+          silenceSince = 0;
+        } else if (spokeAt > 0) {
+          if (!silenceSince) silenceSince = now;
+          // 1.6s of silence after speech -> auto send!
+          if (now - silenceSince >= 1600 && now - startedAt >= 1200) {
+            finishVoiceCallRecording(false);
+            return;
+          }
+        }
+        // Safety max 30s per verbal turn
+        if (now - startedAt >= 30000) {
+          finishVoiceCallRecording(false);
+          return;
+        }
+        voiceCall.raf = requestAnimationFrame(monitor);
+      };
+      voiceCall.raf = requestAnimationFrame(monitor);
+    }
+  }
+
+  async function openVoiceCallModal() {
+    if (isListening) stopDictation(true);
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      toast('Tu navegador no soporta grabación de audio para Modo Voz.', 'err');
+      return;
+    }
+
+    voiceCall.open = true;
+    voiceCall.paused = false;
+    voiceCall.phase = 'idle';
+    renderVoiceCallOverlay();
+
+    try {
+      voiceCall.stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        voiceCall.audioCtx = new AudioCtx();
+        const src = voiceCall.audioCtx.createMediaStreamSource(voiceCall.stream);
+        voiceCall.analyser = voiceCall.audioCtx.createAnalyser();
+        voiceCall.analyser.fftSize = 512;
+        src.connect(voiceCall.analyser);
+      }
+      startVoiceCallListeningTurn();
+    } catch (err) {
+      closeVoiceCall();
+      toast(
+        err?.name === 'NotAllowedError'
+          ? 'Permiso de micrófono denegado. Habilitalo para hablar con Yvy.'
+          : 'No se pudo iniciar el micrófono.',
+        'err'
+      );
+    }
+  }
+
+  registerViewCleanup(() => {
+    stopDictation(true);
+    closeVoiceCall();
+    stopCurrentAudio();
+  });
 
   function fmtFileSize(bytes) {
     const b = Number(bytes) || 0;
@@ -615,6 +1306,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
         data: reader.result,
       };
       renderAttachmentBar();
+    updateDictationBar();
       if (sourceLabel) {
         toast(`${sourceLabel}: ${safeName}`);
       }
@@ -682,6 +1374,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     document.getElementById('yvy-att-remove').onclick = () => {
       pendingAttachment = null;
       renderAttachmentBar();
+    updateDictationBar();
     };
     const zoomEl = document.getElementById('yvy-att-zoom');
     if (zoomEl) zoomEl.onclick = () => openImageLightbox(pendingAttachment.data, pendingAttachment.name);
@@ -823,18 +1516,22 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
 
           <div class="yvy-composer-wrap">
             <div class="yvy-composer">
+              <div id="yvy-dictation-bar" style="display:none;align-items:center;gap:6px;padding:0 4px 8px;"></div>
               <div id="yvy-att-bar" style="display:none;align-items:center;gap:6px;padding:0 4px 8px;"></div>
               <textarea id="yvy-input" class="yvy-textarea" rows="1" placeholder="${
                 chatMode === 'code'
                   ? 'Pedí código, una interfaz con preview o cambios sobre un archivo… (Enter para enviar)'
                   : isGemini
-                    ? 'Escribí tu consulta… (Enter para enviar)'
-                    : 'Preguntale a Yvy lo que quieras… (Enter para enviar)'
+                    ? 'Escribí o dictá tu consulta… (Enter para enviar · Alt+V para dictar)'
+                    : 'Preguntale o hablale a Yvy… (Enter para enviar · Alt+V para dictar)'
               }"></textarea>
               <div class="yvy-composer-bar">
-                <div style="display:flex;align-items:center;gap:4px;">
+                <div style="display:flex;align-items:center;gap:6px;">
                   <button type="button" class="os-icon-action" id="yvy-btn-attach" title="Adjuntar imagen, PDF o código">${icon('paperclip', 16)}</button>
-                  <button type="button" class="os-icon-action ${isListening ? 'is-recording' : ''}" id="yvy-btn-mic" title="Hablar por micrófono (es-AR)">${icon('mic', 16)}</button>
+                  <button type="button" class="os-icon-action ${isListening ? 'is-recording' : ''}" id="yvy-btn-mic" title="Dictado de voz con Whisper (Alt+V)">${icon('mic', 16)}</button>
+                  <button type="button" class="os-btn os-btn-ghost os-btn-sm os-btn-pill yvy-voice-call-btn" id="yvy-btn-voice-call" title="Conversación verbal manos libres con Yvy">
+                    ${icon('volume', 14)} <span>Hablar</span>
+                  </button>
                 </div>
                 <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="yvy-btn-send" ${isSending ? 'disabled' : ''}>
                   ${icon('send', 14)} Enviar
@@ -849,6 +1546,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     `;
 
     renderAttachmentBar();
+    updateDictationBar();
 
     // Wire events
     document.getElementById('yvy-new-chat-side').onclick = () => openChat(null);
@@ -987,6 +1685,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     document.getElementById('yvy-btn-send').onclick = () => handleSend();
     document.getElementById('yvy-btn-attach').onclick = pickAttachment;
     document.getElementById('yvy-btn-mic').onclick = toggleVoiceInput;
+    document.getElementById('yvy-btn-voice-call')?.addEventListener('click', openVoiceCallModal);
     const sideUsage = document.getElementById('yvy-side-usage');
     if (sideUsage) sideUsage.onclick = openUsageModal;
 
@@ -1020,6 +1719,15 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     selectedModel = e.target.value;
     render();
   };
+
+  const onVoiceHotkey = (e) => {
+    if (e.altKey && (e.key === 'v' || e.key === 'V')) {
+      e.preventDefault();
+      toggleVoiceInput();
+    }
+  };
+  window.addEventListener('keydown', onVoiceHotkey);
+  registerViewCleanup(() => window.removeEventListener('keydown', onVoiceHotkey));
 
   await loadChats();
   render();

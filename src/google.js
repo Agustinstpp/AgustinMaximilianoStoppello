@@ -679,6 +679,115 @@ export async function getMailLiveStatus(env) {
   return { unreadCount, latest };
 }
 
+export async function readMailNotificationContext(env, rawText = '') {
+  const text = String(rawText || '').trim();
+  if (!text) return '';
+  const hasMailCue = /✉️|\b(nuevo correo|correo|correos|mail|mails|email|emails|gmail|bandeja)\b/i.test(text);
+  if (!hasMailCue) return '';
+
+  try {
+    const { results: accounts } = await env.DB.prepare('SELECT * FROM google_accounts ORDER BY id ASC').all();
+    if (!accounts || !accounts.length) return '';
+
+    // Parse structured Telegram mail alert if present:
+    // "✉️ Nuevo correo\nNuevo correo (AccountLabel) · Sender\nSubject"
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    let accountHint = '';
+    let senderHint = '';
+    let subjectHint = '';
+
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/Nuevo correo\s*\(([^)]+)\)\s*[·•-]\s*(.+)$/i);
+      if (m) {
+        accountHint = m[1].trim().toLowerCase();
+        senderHint = m[2].trim();
+        if (lines[i + 1] && !lines[i + 1].startsWith('[')) {
+          subjectHint = lines[i + 1].trim();
+        }
+        break;
+      }
+    }
+
+    const targetAccounts = accountHint
+      ? accounts.filter(
+          (a) =>
+            String(a.label || '').toLowerCase().includes(accountHint) ||
+            String(a.email || '').toLowerCase().includes(accountHint)
+        )
+      : accounts;
+    const listToSearch = targetAccounts.length ? targetAccounts : accounts;
+
+    const cleanQTerm = (s) => String(s || '').replace(/["\\]/g, '').trim().slice(0, 80);
+    const gmailQuery = subjectHint
+      ? `"${cleanQTerm(subjectHint)}"`
+      : senderHint
+        ? `from:"${cleanQTerm(senderHint)}"`
+        : 'in:inbox';
+
+    const matches = [];
+    await Promise.all(
+      listToSearch.slice(0, 3).map(async (acc) => {
+        try {
+          const token = await getValidAccessToken(env, acc);
+          const listRes = await fetch(
+            `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=2&q=${encodeURIComponent(gmailQuery)}`,
+            { headers: { Authorization: `Bearer ${token}` } }
+          );
+          if (!listRes.ok) return;
+          const listData = await listRes.json();
+          const ids = (listData.messages || []).slice(0, 2).map((m) => m.id).filter(Boolean);
+          for (const msgId of ids) {
+            const fullRes = await fetch(
+              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(msgId)}?format=full`,
+              { headers: { Authorization: `Bearer ${token}` } }
+            );
+            if (!fullRes.ok) continue;
+            const d = await fullRes.json();
+            const headers = d.payload?.headers || [];
+            const body = extractBodyParts(d.payload);
+            const plainText = (
+              body.text ||
+              String(body.html || '')
+                .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+                .replace(/<[^>]+>/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim() ||
+              d.snippet ||
+              ''
+            ).slice(0, 1600);
+
+            matches.push({
+              accountLabel: acc.label || acc.email,
+              from: getHeader(headers, 'From') || 'Remitente',
+              subject: getHeader(headers, 'Subject') || '(Sin asunto)',
+              date: getHeader(headers, 'Date') || '',
+              internalDate: Number(d.internalDate || 0),
+              body: plainText,
+            });
+          }
+        } catch {
+          // ignore individual account error
+        }
+      })
+    );
+
+    if (!matches.length) return '';
+    matches.sort((a, b) => b.internalDate - a.internalDate);
+
+    return matches
+      .slice(0, 2)
+      .map(
+        (m) =>
+          `DETALLE EN VIVO DEL CORREO (${m.accountLabel}):\n- De: ${m.from}\n- Asunto: ${m.subject}\n- Fecha: ${m.date}\n- Contenido:\n${m.body || '(Sin texto visible)'}`
+      )
+      .join('\n\n');
+  } catch (err) {
+    console.error('readMailNotificationContext error:', err);
+    return '';
+  }
+}
+
 async function translateChunk(text, targetLang) {
   const clean = String(text || '').trim();
   if (!clean) return { translated: '', detectedLang: 'auto' };
@@ -968,6 +1077,7 @@ export async function fetchAllGoogleCalendarEvents(env, timeMin, timeMax) {
             id: `gcal-${acc.id}-${item.id}`,
             google_account_id: acc.id,
             google_event_id: item.id,
+            ical_uid: item.iCalUID || null,
             account_label: acc.label,
             account_email: acc.email,
             title: item.summary || '(Sin título)',
@@ -991,15 +1101,21 @@ export async function fetchAllGoogleCalendarEvents(env, timeMin, timeMax) {
   return { events, errors };
 }
 
-export async function createGoogleCalendarEvent(env, accountId, eventData) {
-  const account = await getAccountById(env, accountId);
-  const token = await getValidAccessToken(env, account);
+const SHARED_CALENDAR_EMAILS = ['agusstop84@gmail.com', 'agustinst.code@gmail.com'];
 
+function buildGoogleCalendarBody(eventData, attendeeEmails = []) {
   const body = {
     summary: eventData.title,
     description: eventData.description || '',
     location: eventData.location || '',
   };
+
+  if (Array.isArray(attendeeEmails) && attendeeEmails.length) {
+    const unique = [...new Set(attendeeEmails.map((e) => String(e || '').trim().toLowerCase()).filter(Boolean))];
+    if (unique.length) {
+      body.attendees = unique.map((email) => ({ email }));
+    }
+  }
 
   if (eventData.all_day) {
     const startDate = String(eventData.start_at).slice(0, 10);
@@ -1007,15 +1123,26 @@ export async function createGoogleCalendarEvent(env, accountId, eventData) {
     body.start = { date: startDate };
     body.end = { date: endDate };
   } else {
-    const startIso = new Date(eventData.start_at).toISOString();
-    const endIso = eventData.end_at
-      ? new Date(eventData.end_at).toISOString()
-      : new Date(new Date(eventData.start_at).getTime() + 3600000).toISOString();
-    body.start = { dateTime: startIso };
-    body.end = { dateTime: endIso };
+    const startMs = new Date(eventData.start_at).getTime();
+    const safeStart = Number.isNaN(startMs) ? new Date() : new Date(startMs);
+    const endMs = eventData.end_at ? new Date(eventData.end_at).getTime() : NaN;
+    const safeEnd =
+      !Number.isNaN(endMs) && endMs > safeStart.getTime()
+        ? new Date(endMs)
+        : new Date(safeStart.getTime() + 3600000);
+    body.start = { dateTime: safeStart.toISOString() };
+    body.end = { dateTime: safeEnd.toISOString() };
   }
+  return body;
+}
 
-  const res = await fetch('https://www.googleapis.com/calendar/v3/calendars/primary/events', {
+export async function createGoogleCalendarEvent(env, accountId, eventData, attendeeEmails = []) {
+  const account = await getAccountById(env, accountId);
+  const token = await getValidAccessToken(env, account);
+  const body = buildGoogleCalendarBody(eventData, attendeeEmails);
+
+  const qs = attendeeEmails.length ? '?sendUpdates=all' : '';
+  const res = await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events${qs}`, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -1030,6 +1157,7 @@ export async function createGoogleCalendarEvent(env, accountId, eventData) {
     id: `gcal-${account.id}-${data.id}`,
     google_account_id: account.id,
     google_event_id: data.id,
+    ical_uid: data.iCalUID || null,
     account_label: account.label,
     account_email: account.email,
     title: data.summary,
@@ -1044,6 +1172,28 @@ export async function createGoogleCalendarEvent(env, accountId, eventData) {
   };
 }
 
+export async function updateGoogleCalendarEvent(env, accountId, googleEventId, eventData, attendeeEmails = []) {
+  const account = await getAccountById(env, accountId);
+  const token = await getValidAccessToken(env, account);
+  const body = buildGoogleCalendarBody(eventData, attendeeEmails);
+
+  const qs = attendeeEmails.length ? '?sendUpdates=all' : '';
+  const res = await fetch(
+    `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(googleEventId)}${qs}`,
+    {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error?.message || 'Error actualizando evento en Google');
+  return data;
+}
+
 export async function deleteGoogleCalendarEvent(env, accountId, eventId) {
   const account = await getAccountById(env, accountId);
   const token = await getValidAccessToken(env, account);
@@ -1055,4 +1205,110 @@ export async function deleteGoogleCalendarEvent(env, accountId, eventId) {
   if (!res.ok && res.status !== 404) {
     throw new Error('No se pudo eliminar el evento de Google Calendar');
   }
+}
+
+export function parseSyncedGoogleMap(row) {
+  if (!row?.google_event_id) return {};
+  const raw = String(row.google_event_id).trim();
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      return {};
+    }
+  }
+  if (row.google_account_id && raw) {
+    return { [row.google_account_id]: raw };
+  }
+  return {};
+}
+
+export async function syncEventToAllGoogleCalendars(env, localEventId, eventData) {
+  const { results: accounts } = await env.DB.prepare(
+    'SELECT id, email, label FROM google_accounts ORDER BY created_at ASC'
+  ).all();
+  if (!accounts || !accounts.length) return { syncedEmails: [], map: {} };
+
+  // Create ONE single event on the primary connected account and invite both emails as attendees (no duplicates!)
+  const primaryAcc =
+    accounts.find((a) => String(a.email || '').toLowerCase() === 'agustinst.code@gmail.com') ||
+    accounts[0];
+  const allEmails = [
+    ...new Set([
+      ...SHARED_CALENDAR_EMAILS,
+      ...accounts.map((a) => String(a.email || '').trim().toLowerCase()).filter(Boolean),
+    ]),
+  ];
+
+  const map = {};
+  const syncedEmails = [];
+  try {
+    const created = await createGoogleCalendarEvent(env, primaryAcc.id, eventData, allEmails);
+    if (created?.google_event_id) {
+      map[primaryAcc.id] = created.google_event_id;
+      syncedEmails.push(...allEmails);
+    }
+  } catch (err) {
+    console.error(`Google Calendar single-event sync failed on ${primaryAcc.email}:`, err);
+  }
+
+  if (localEventId && Object.keys(map).length) {
+    await env.DB.prepare(
+      `UPDATE calendar_events SET google_account_id = ?, google_event_id = ?, updated_at = datetime('now') WHERE id = ?`
+    )
+      .bind(primaryAcc.id, JSON.stringify(map), localEventId)
+      .run();
+  }
+
+  return { syncedEmails, map };
+}
+
+export async function updateSyncedGoogleCalendarEvents(env, existingRow, eventData) {
+  const existingMap = parseSyncedGoogleMap(existingRow);
+  const { results: accounts } = await env.DB.prepare(
+    'SELECT id, email, label FROM google_accounts ORDER BY created_at ASC'
+  ).all();
+  if (!accounts || !accounts.length) return { syncedEmails: [] };
+
+  const allEmails = [
+    ...new Set([
+      ...SHARED_CALENDAR_EMAILS,
+      ...accounts.map((a) => String(a.email || '').trim().toLowerCase()).filter(Boolean),
+    ]),
+  ];
+
+  const entries = Object.entries(existingMap);
+  if (!entries.length) {
+    return syncEventToAllGoogleCalendars(env, existingRow?.id, eventData);
+  }
+
+  const syncedEmails = [];
+  await Promise.all(
+    entries.map(async ([accId, gEventId]) => {
+      try {
+        await updateGoogleCalendarEvent(env, accId, gEventId, eventData, allEmails);
+        syncedEmails.push(...allEmails);
+      } catch (err) {
+        console.error(`Google Calendar update sync failed for account ${accId}:`, err);
+      }
+    })
+  );
+
+  return { syncedEmails: [...new Set(syncedEmails)] };
+}
+
+export async function deleteSyncedGoogleCalendarEvents(env, existingRow) {
+  const map = parseSyncedGoogleMap(existingRow);
+  const entries = Object.entries(map);
+  if (!entries.length) return;
+  await Promise.all(
+    entries.map(async ([accId, gEventId]) => {
+      try {
+        await deleteGoogleCalendarEvent(env, accId, gEventId);
+      } catch (err) {
+        console.error(`Google Calendar delete sync failed for account ${accId}:`, err);
+      }
+    })
+  );
 }

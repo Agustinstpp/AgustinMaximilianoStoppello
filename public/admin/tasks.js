@@ -3,14 +3,57 @@
 import { api, esc, toast, fmtDate, fmtDateTime, withLoading, invalidateApiCache, registerViewCleanup } from './api.js';
 import { icon } from './icons.js';
 
-const COLUMNS = [
-  { key: 'todo', label: 'Por hacer', badge: 'os-pill' },
-  { key: 'in_progress', label: 'En progreso', badge: 'os-pill os-pill--blue' },
-  { key: 'done', label: 'Completadas', badge: 'os-pill os-pill--accent' },
+const DEFAULT_COLUMNS = [
+  { key: 'todo', label: 'Por hacer', color: 'GREEN', description: '', isDone: false },
+  { key: 'in_progress', label: 'En progreso', color: 'YELLOW', description: '', isDone: false },
+  { key: 'done', label: 'Completadas', color: 'PURPLE', description: '', isDone: true },
 ];
+
+const GH_COLOR_HEX = {
+  GREEN: '#22c55e',
+  BLUE: '#38bdf8',
+  YELLOW: '#eab308',
+  ORANGE: '#f97316',
+  PURPLE: '#a855f7',
+  RED: '#ef4444',
+  PINK: '#ec4899',
+  GRAY: '#94a3b8',
+};
+
+const GH_COLOR_PILL = {
+  GREEN: 'os-pill os-pill--accent',
+  BLUE: 'os-pill os-pill--blue',
+  YELLOW: 'os-pill os-pill--warn',
+  ORANGE: 'os-pill os-pill--warn',
+  PURPLE: 'os-pill os-pill--purple',
+  RED: 'os-pill os-pill--danger',
+  PINK: 'os-pill os-pill--purple',
+  GRAY: 'os-pill',
+};
+
+function isDoneColName(name) {
+  const s = String(name || '').trim().toLowerCase();
+  return s === 'done' || s.includes('complet') || s.includes('cerrad') || s.includes('finaliz');
+}
+
+function isInProgressColName(name) {
+  const s = String(name || '').trim().toLowerCase();
+  return (
+    s.includes('progress') ||
+    s.includes('progreso') ||
+    s.includes('curso') ||
+    s === 'wip' ||
+    s.includes('doing') ||
+    s.includes('review') ||
+    s.includes('revisi')
+  );
+}
 
 let todosCache = [];
 let reposCache = [];
+let githubProjectsCache = [];
+let issueAssignmentsCache = {}; // { "owner/repo#123": [{ projectId, projectTitle, statusName, ... }] }
+let selectedProjectId = 'all'; // 'all' or a specific GitHub ProjectV2 id
 let githubConfigured = false;
 let selectedSyncRepo = 'all';
 let lastAutoSyncAt = 0;
@@ -24,6 +67,7 @@ const filters = {
   q: '',
   source: 'all', // all | github | local
   state: 'open', // open | in_progress | closed | all
+  column: 'all', // all | specific column name
   org: 'all',
   repo: 'all',
   label: 'all',
@@ -38,6 +82,7 @@ function hasActiveFilters() {
     filters.q !== '' ||
     filters.source !== 'all' ||
     filters.state !== 'open' ||
+    filters.column !== 'all' ||
     filters.org !== 'all' ||
     filters.repo !== 'all' ||
     filters.label !== 'all' ||
@@ -50,11 +95,111 @@ function resetFilters() {
   filters.q = '';
   filters.source = 'all';
   filters.state = 'open';
+  filters.column = 'all';
   filters.org = 'all';
   filters.repo = 'all';
   filters.label = 'all';
   filters.priority = 'all';
   filters.sort = 'newest';
+}
+
+function getSelectedProject() {
+  if (selectedProjectId && selectedProjectId !== 'all') {
+    const found = githubProjectsCache.find((p) => p.id === selectedProjectId);
+    if (found) return found;
+  }
+  // If user filtered by a specific repo that belongs to a single GitHub Project, use its exact columns
+  if (filters.repo !== 'all') {
+    const matching = githubProjectsCache.filter((p) => Array.isArray(p.repos) && p.repos.includes(filters.repo));
+    if (matching.length === 1) return matching[0];
+  }
+  return null;
+}
+
+function getActiveColumns() {
+  const activeProj = getSelectedProject();
+  if (activeProj && Array.isArray(activeProj.options) && activeProj.options.length) {
+    return activeProj.options.map((o) => ({
+      key: o.name,
+      label: o.name,
+      color: o.color || 'GRAY',
+      description: o.description || '',
+      isDone: isDoneColName(o.name),
+      badge: GH_COLOR_PILL[o.color] || 'os-pill',
+      dotColor: GH_COLOR_HEX[o.color] || '#94a3b8',
+    }));
+  }
+
+  // Combined mode: merge ALL unique columns across all synced GitHub Projects in workflow order
+  if (githubProjectsCache.length) {
+    const seen = new Map();
+    // Order projects with most columns first so e.g. Backlog -> Ready -> In progress -> In review -> Done sets the backbone
+    const orderedProjs = [...githubProjectsCache].sort((a, b) => (b.options?.length || 0) - (a.options?.length || 0));
+    for (const p of orderedProjs) {
+      for (const o of p.options || []) {
+        const norm = String(o.name || '').trim().toLowerCase();
+        if (!norm || seen.has(norm)) continue;
+        seen.set(norm, {
+          key: o.name,
+          label: o.name,
+          color: o.color || 'GRAY',
+          description: o.description || '',
+          isDone: isDoneColName(o.name),
+          badge: GH_COLOR_PILL[o.color] || 'os-pill',
+          dotColor: GH_COLOR_HEX[o.color] || '#94a3b8',
+        });
+      }
+    }
+    const cols = Array.from(seen.values());
+    if (cols.length) {
+      // Keep Done columns at the right end
+      const nonDone = cols.filter((c) => !c.isDone);
+      const doneCols = cols.filter((c) => c.isDone);
+      return [...nonDone, ...doneCols];
+    }
+  }
+
+  return DEFAULT_COLUMNS.map((c) => ({
+    ...c,
+    badge: GH_COLOR_PILL[c.color] || 'os-pill',
+    dotColor: GH_COLOR_HEX[c.color] || '#94a3b8',
+  }));
+}
+
+function getTodoProjectAssignment(t, projectId = null) {
+  if (!t?.github_repo || !t?.github_issue_number) return null;
+  const list = issueAssignmentsCache[`${t.github_repo}#${t.github_issue_number}`];
+  if (!Array.isArray(list) || !list.length) return null;
+  if (projectId && projectId !== 'all') {
+    return list.find((a) => a.projectId === projectId) || null;
+  }
+  return list[0];
+}
+
+function resolveTodoColumnKey(t, columns, activeProj = null) {
+  const assign = getTodoProjectAssignment(t, activeProj?.id || null);
+  const rawStatus = String((assign?.statusName || t.status || '')).trim();
+  const rawNorm = rawStatus.toLowerCase();
+
+  // 1. Exact case-insensitive match with a column
+  const exact = columns.find((c) => c.key.trim().toLowerCase() === rawNorm);
+  if (exact) return exact.key;
+
+  // 2. Completed / Done match
+  if (t.is_completed || isDoneColName(rawNorm)) {
+    const doneCol = columns.find((c) => c.isDone);
+    if (doneCol) return doneCol.key;
+  }
+
+  // 3. In-progress legacy key match
+  if (rawNorm === 'in_progress' || isInProgressColName(rawNorm)) {
+    const progCol = columns.find((c) => isInProgressColName(c.key) && !c.isDone);
+    if (progCol) return progCol.key;
+  }
+
+  // 4. Todo / Backlog fallback -> first non-done column
+  const firstOpen = columns.find((c) => !c.isDone);
+  return firstOpen ? firstOpen.key : columns[0]?.key || 'todo';
 }
 
 function getRepoOwner(full) {
@@ -248,22 +393,64 @@ export async function renderTasksView(container, topbarRight, openModal) {
     }
   }
 
+  async function loadGithubProjects(forceRefresh = false) {
+    try {
+      const data = await api(`/api/github/projects${forceRefresh ? '?refresh=1' : ''}`, forceRefresh ? { cache: false } : {});
+      if (data?.configured) githubConfigured = true;
+      githubProjectsCache = Array.isArray(data?.projects) ? data.projects : [];
+      issueAssignmentsCache = data?.issueAssignments && typeof data.issueAssignments === 'object' ? data.issueAssignments : {};
+    } catch {
+      // keep existing cache
+    }
+  }
+
   async function fetchTodos() {
     todosCache = (await api('/api/todos')) || [];
     render();
   }
 
-  function applyFilters(list) {
+  async function moveTodoToColumn(todoId, targetColKey, isDoneFlag = null) {
+    const isDone = isDoneFlag !== null ? Boolean(isDoneFlag) : isDoneColName(targetColKey);
+    await api(`/api/todos/${todoId}`, {
+      method: 'PUT',
+      body: { status: targetColKey, is_completed: isDone },
+    });
+    // Optimistically update local assignment cache if linked to a GitHub issue
+    const todo = todosCache.find((x) => String(x.id) === String(todoId));
+    if (todo?.github_repo && todo?.github_issue_number) {
+      const k = `${todo.github_repo}#${todo.github_issue_number}`;
+      if (Array.isArray(issueAssignmentsCache[k])) {
+        issueAssignmentsCache[k] = issueAssignmentsCache[k].map((a) => ({ ...a, statusName: targetColKey }));
+      }
+    }
+    invalidateApiCache('/api/todos');
+    await fetchTodos();
+  }
+
+  function applyFilters(list, activeCols, activeProj) {
     const q = filters.q.trim().toLowerCase();
     const out = list.filter((t) => {
+      // If a specific GitHub Project board is selected, show issues belonging to that project
+      if (activeProj && selectedProjectId !== 'all') {
+        const key = t.github_repo && t.github_issue_number ? `${t.github_repo}#${t.github_issue_number}` : '';
+        if (!key || !Array.isArray(activeProj.issueKeys) || !activeProj.issueKeys.includes(key)) {
+          return false;
+        }
+      }
+
       if (filters.source === 'github' && !t.github_repo) return false;
       if (filters.source === 'local' && t.github_repo) return false;
 
       const isDone = Boolean(t.is_completed);
-      const st = isDone ? 'done' : t.status === 'in_progress' ? 'in_progress' : 'todo';
+      const colKey = resolveTodoColumnKey(t, activeCols, activeProj);
+      const isInProg = !isDone && isInProgressColName(colKey);
       if (filters.state === 'open' && isDone) return false;
-      if (filters.state === 'in_progress' && st !== 'in_progress') return false;
+      if (filters.state === 'in_progress' && !isInProg) return false;
       if (filters.state === 'closed' && !isDone) return false;
+
+      if (filters.column !== 'all' && colKey.trim().toLowerCase() !== filters.column.trim().toLowerCase()) {
+        return false;
+      }
 
       if (filters.org !== 'all' && getRepoOwner(t.github_repo) !== filters.org) return false;
       if (filters.repo !== 'all' && t.github_repo !== filters.repo) return false;
@@ -274,7 +461,7 @@ export async function renderTasksView(container, topbarRight, openModal) {
       if (filters.priority !== 'all' && (t.priority || 'medium') !== filters.priority) return false;
 
       if (q) {
-        const hay = `${t.task} ${t.github_repo || ''} #${t.github_issue_number || ''} ${t.category || ''} ${t.notes || ''} ${labels.join(' ')}`.toLowerCase();
+        const hay = `${t.task} ${t.github_repo || ''} #${t.github_issue_number || ''} ${t.category || ''} ${t.notes || ''} ${colKey} ${labels.join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -296,9 +483,11 @@ export async function renderTasksView(container, topbarRight, openModal) {
     return out;
   }
 
-  function renderTaskRowHtml(t) {
+  function renderTaskRowHtml(t, activeCols, activeProj) {
     const isDone = Boolean(t.is_completed);
-    const isInProg = !isDone && t.status === 'in_progress';
+    const colKey = resolveTodoColumnKey(t, activeCols, activeProj);
+    const colObj = activeCols.find((c) => c.key === colKey);
+    const isInProg = !isDone && isInProgressColName(colKey);
     const labels = Array.isArray(t.github_labels) ? t.github_labels : [];
 
     return `
@@ -314,38 +503,68 @@ export async function renderTasksView(container, topbarRight, openModal) {
                 ? `<span class="os-pill os-pill--purple">${icon('github', 11)} ${esc(t.github_repo)} #${t.github_issue_number}</span>`
                 : `<span class="os-pill">${esc(t.category || 'Local')}</span>`
             }
-            ${isInProg ? `<span class="os-pill os-pill--blue">En progreso</span>` : ''}
+            ${
+              colObj
+                ? `<span class="${colObj.badge}" style="display:inline-flex;align-items:center;gap:5px;"><span style="width:7px;height:7px;border-radius:99px;background:${colObj.dotColor};display:inline-block;"></span>${esc(colObj.label)}</span>`
+                : isInProg
+                  ? `<span class="os-pill os-pill--blue">En progreso</span>`
+                  : ''
+            }
             <span class="os-pill ${t.priority === 'high' ? 'os-pill--danger' : t.priority === 'low' ? 'os-pill--accent' : ''}">${t.priority === 'high' ? 'Alta' : t.priority === 'low' ? 'Baja' : 'Media'}</span>
             ${labels.map((lb) => `<span class="os-pill">${esc(lb)}</span>`).join('')}
             ${t.due_date ? `<span class="os-pill os-pill--blue">${icon('calendar', 11)} ${fmtDate(t.due_date)}</span>` : ''}
           </div>
         </div>
         <div class="gtask-row-actions">
-          ${
-            !isDone
-              ? `<button type="button" class="os-chip ${isInProg ? 'active' : ''}" data-move-todo="${t.id}" data-status="${isInProg ? 'todo' : 'in_progress'}" title="Marcar en progreso">${isInProg ? 'En curso' : 'Iniciar'}</button>`
-              : ''
-          }
+          <select class="gtask-filter-select" data-move-select="${t.id}" title="Cambiar columna" style="padding:4px 8px;font-size:11.5px;min-width:112px;">
+            ${activeCols
+              .map((c) => `<option value="${esc(c.key)}" ${c.key === colKey ? 'selected' : ''}>${esc(c.label)}</option>`)
+              .join('')}
+          </select>
           <button type="button" class="os-icon-action is-danger" data-del-todo="${t.id}" title="Eliminar del tablero">${icon('trash', 14)}</button>
         </div>
       </div>`;
   }
 
   function render() {
+    const activeProj = getSelectedProject();
+    const activeCols = getActiveColumns();
+
     // Dynamic filter options from actual loaded data
     const orgs = [...new Set(todosCache.map((t) => getRepoOwner(t.github_repo)).filter(Boolean))].sort();
     const reposInTodos = [...new Set(todosCache.map((t) => t.github_repo).filter(Boolean))].sort();
     const allLabels = [...new Set(todosCache.flatMap((t) => (Array.isArray(t.github_labels) ? t.github_labels : [])))].sort();
 
-    const filtered = applyFilters(todosCache);
+    const filtered = applyFilters(todosCache, activeCols, activeProj);
     const openCount = todosCache.filter((t) => !t.is_completed).length;
-    const inProgCount = todosCache.filter((t) => !t.is_completed && t.status === 'in_progress').length;
+    const inProgCount = todosCache.filter((t) => !t.is_completed && isInProgressColName(resolveTodoColumnKey(t, activeCols, activeProj))).length;
     const closedCount = todosCache.filter((t) => t.is_completed).length;
     const ghCount = todosCache.filter((t) => t.github_repo).length;
 
     const repoCreateOptions = reposCache
       .map((r) => `<option value="${esc(r.full_name)}">Issue en ${esc(r.full_name)}</option>`)
       .join('');
+
+    const projectTabsHtml = githubProjectsCache.length
+      ? `<div class="gh-project-tabs">
+           <button type="button" class="os-chip ${selectedProjectId === 'all' ? 'active' : ''}" data-gh-proj="all">
+             ${icon('grid', 12)} Todos los tableros (${activeCols.length} cols)
+           </button>
+           ${githubProjectsCache
+             .map(
+               (p) => `
+             <button type="button" class="os-chip ${selectedProjectId === p.id ? 'active' : ''}" data-gh-proj="${esc(p.id)}" title="${esc(p.owner)} · ${p.options.map((o) => o.name).join(' → ')}">
+               ${icon('github', 12)} ${esc(p.title)} <span style="opacity:.7;font-size:10.5px;">(${p.options.length})</span>
+             </button>`
+             )
+             .join('')}
+           ${
+             activeProj?.url
+               ? `<a href="${esc(activeProj.url)}" target="_blank" rel="noopener" class="os-btn os-btn-ghost os-btn-sm os-btn-pill" style="margin-left:auto;">${icon('external', 12)} Abrir en GitHub</a>`
+               : ''
+           }
+         </div>`
+      : '';
 
     let mainBodyHtml = '';
 
@@ -358,7 +577,7 @@ export async function renderTasksView(container, topbarRight, openModal) {
         <div class="gtask-list">
           ${
             activeItems.length
-              ? activeItems.map(renderTaskRowHtml).join('')
+              ? activeItems.map((t) => renderTaskRowHtml(t, activeCols, activeProj)).join('')
               : `<div style="padding:36px;text-align:center;color:var(--os-text-3);font-size:13.5px;">No hay tareas que coincidan con estos filtros.</div>`
           }
         </div>
@@ -368,34 +587,40 @@ export async function renderTasksView(container, topbarRight, openModal) {
                  <span>Completadas (${completedItems.length})</span>
                  <span>${showCompletedList ? '▲' : '▼'}</span>
                </button>
-               ${showCompletedList ? `<div class="gtask-list" style="margin-top:8px;">${completedItems.map(renderTaskRowHtml).join('')}</div>` : ''}`
+               ${showCompletedList ? `<div class="gtask-list" style="margin-top:8px;">${completedItems.map((t) => renderTaskRowHtml(t, activeCols, activeProj)).join('')}</div>` : ''}`
             : ''
         }
       `;
     } else {
-      // Kanban mode
-      const grouped = { todo: [], in_progress: [], done: [] };
+      // Dynamic GitHub-matched Kanban Board (exact columns, colors, descriptions & drag-and-drop)
+      const grouped = Object.fromEntries(activeCols.map((c) => [c.key, []]));
       for (const t of filtered) {
-        const st = t.is_completed ? 'done' : t.status === 'in_progress' ? 'in_progress' : 'todo';
-        grouped[st].push(t);
+        const colKey = resolveTodoColumnKey(t, activeCols, activeProj);
+        if (!grouped[colKey]) grouped[colKey] = [];
+        grouped[colKey].push(t);
       }
 
       mainBodyHtml = `
-        <div class="kanban-grid">
-          ${COLUMNS.map(
-            (col) => `
-            <div class="kanban-col">
-              <div class="kanban-col-head">
-                <span>${col.label}</span>
+        <div class="kanban-grid ${activeCols.length > 3 ? 'kanban-grid--multi' : ''}">
+          ${activeCols
+            .map(
+              (col) => `
+            <div class="kanban-col" data-kanban-col="${esc(col.key)}">
+              <div class="kanban-col-head" title="${esc(col.description || col.label)}">
+                <span style="display:inline-flex;align-items:center;gap:8px;min-width:0;">
+                  <span class="kanban-col-dot" style="background:${col.dotColor};"></span>
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(col.label)}</span>
+                </span>
                 <span class="${col.badge}">${grouped[col.key].length}</span>
               </div>
-              <div>
+              ${col.description ? `<div class="kanban-col-desc">${esc(col.description)}</div>` : ''}
+              <div class="kanban-col-body">
                 ${
                   grouped[col.key].length
                     ? grouped[col.key]
                         .map(
                           (t) => `
-                        <div class="task-card">
+                        <div class="task-card" draggable="true" data-drag-todo="${t.id}">
                           <div style="display:flex;align-items:flex-start;gap:9px;">
                             <button type="button" class="gtask-check ${t.is_completed ? 'checked' : ''}" data-toggle-done="${t.id}" data-next-done="${t.is_completed ? '0' : '1'}" style="width:18px;height:18px;">
                               ${t.is_completed ? '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>' : ''}
@@ -412,13 +637,13 @@ export async function renderTasksView(container, topbarRight, openModal) {
                                 ${(t.github_labels || []).slice(0, 2).map((lb) => `<span class="os-pill">${esc(lb)}</span>`).join('')}
                                 ${t.due_date ? `<span class="os-pill os-pill--blue">${icon('calendar', 10)} ${fmtDate(t.due_date)}</span>` : ''}
                               </div>
-                              <div style="display:flex;align-items:center;justify-content:space-between;margin-top:9px;">
-                                <div style="display:flex;gap:4px;">
-                                  ${col.key !== 'todo' ? `<button type="button" class="os-chip" data-move-todo="${t.id}" data-status="todo">Por hacer</button>` : ''}
-                                  ${col.key !== 'in_progress' ? `<button type="button" class="os-chip" data-move-todo="${t.id}" data-status="in_progress">En curso</button>` : ''}
-                                  ${col.key !== 'done' ? `<button type="button" class="os-chip" data-move-todo="${t.id}" data-status="done">Listo</button>` : ''}
-                                </div>
-                                <button type="button" class="os-icon-action is-danger" data-del-todo="${t.id}" style="width:24px;height:24px;">${icon('trash', 12)}</button>
+                              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:9px;">
+                                <select class="gtask-filter-select" data-move-select="${t.id}" title="Mover a columna" style="padding:3px 7px;font-size:11px;flex:1;min-width:0;">
+                                  ${activeCols
+                                    .map((c) => `<option value="${esc(c.key)}" ${c.key === col.key ? 'selected' : ''}>${esc(c.label)}</option>`)
+                                    .join('')}
+                                </select>
+                                <button type="button" class="os-icon-action is-danger" data-del-todo="${t.id}" style="width:24px;height:24px;flex-shrink:0;">${icon('trash', 12)}</button>
                               </div>
                             </div>
                           </div>
@@ -429,7 +654,8 @@ export async function renderTasksView(container, topbarRight, openModal) {
                 }
               </div>
             </div>`
-          ).join('')}
+            )
+            .join('')}
         </div>`;
     }
 
@@ -455,6 +681,8 @@ export async function renderTasksView(container, topbarRight, openModal) {
           : ''
       }
 
+      ${projectTabsHtml}
+
       <div class="gtask-bar">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
           <div class="gmail-search-wrap" style="flex:1;min-width:220px;max-width:420px;">
@@ -475,6 +703,11 @@ export async function renderTasksView(container, topbarRight, openModal) {
             <option value="all" ${filters.source === 'all' ? 'selected' : ''}>Origen: Todos</option>
             <option value="github" ${filters.source === 'github' ? 'selected' : ''}>Solo GitHub (${ghCount})</option>
             <option value="local" ${filters.source === 'local' ? 'selected' : ''}>Solo Locales (${todosCache.length - ghCount})</option>
+          </select>
+
+          <select class="gtask-filter-select" id="tf-column" title="Columna / Estado">
+            <option value="all" ${filters.column === 'all' ? 'selected' : ''}>Columna: Todas (${activeCols.length})</option>
+            ${activeCols.map((c) => `<option value="${esc(c.key)}" ${filters.column === c.key ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}
           </select>
 
           ${
@@ -532,6 +765,18 @@ export async function renderTasksView(container, topbarRight, openModal) {
       ${mainBodyHtml}
     `;
 
+    // Bind GitHub Project board switcher tabs
+    container.querySelectorAll('[data-gh-proj]').forEach((btn) => {
+      btn.onclick = () => {
+        selectedProjectId = btn.dataset.ghProj;
+        filters.column = 'all';
+        if (selectedProjectId !== 'all' && viewMode === 'kanban' && filters.state === 'open') {
+          filters.state = 'all';
+        }
+        render();
+      };
+    });
+
     // Bind new task form
     document.getElementById('quick-task-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -570,6 +815,7 @@ export async function renderTasksView(container, topbarRight, openModal) {
     });
 
     document.getElementById('tf-source').onchange = (e) => { filters.source = e.target.value; render(); };
+    document.getElementById('tf-column')?.addEventListener('change', (e) => { filters.column = e.target.value; render(); });
     document.getElementById('tf-org')?.addEventListener('change', (e) => { filters.org = e.target.value; filters.repo = 'all'; render(); });
     document.getElementById('tf-repo')?.addEventListener('change', (e) => { filters.repo = e.target.value; render(); });
     document.getElementById('tf-label')?.addEventListener('change', (e) => { filters.label = e.target.value; render(); });
@@ -587,33 +833,68 @@ export async function renderTasksView(container, topbarRight, openModal) {
       btn.onclick = () =>
         withLoading(btn, async () => {
           const nextDone = btn.dataset.nextDone === '1';
+          const doneCol = activeCols.find((c) => c.isDone)?.key || 'Done';
+          const openCol = activeCols.find((c) => !c.isDone)?.key || 'todo';
           try {
-            await api(`/api/todos/${btn.dataset.toggleDone}`, {
-              method: 'PUT',
-              body: { is_completed: nextDone, status: nextDone ? 'done' : 'todo' },
-            });
+            await moveTodoToColumn(btn.dataset.toggleDone, nextDone ? doneCol : openCol, nextDone);
             toast(nextDone ? 'Tarea completada' : 'Tarea reabierta');
-            await fetchTodos();
           } catch (err) {
             toast(err.message, 'err');
           }
         });
     });
 
-    container.querySelectorAll('[data-move-todo]').forEach((btn) => {
-      btn.onclick = () =>
-        withLoading(btn, async () => {
-          const status = btn.dataset.status;
-          try {
-            await api(`/api/todos/${btn.dataset.moveTodo}`, {
-              method: 'PUT',
-              body: { status, is_completed: status === 'done' },
-            });
-            await fetchTodos();
-          } catch (err) {
-            toast(err.message, 'err');
-          }
-        });
+    container.querySelectorAll('[data-move-select]').forEach((sel) => {
+      sel.onchange = async () => {
+        const todoId = sel.dataset.moveSelect;
+        const targetCol = sel.value;
+        sel.disabled = true;
+        try {
+          await moveTodoToColumn(todoId, targetCol);
+          toast(`Movido a "${targetCol}"`);
+        } catch (err) {
+          toast(err.message, 'err');
+          sel.disabled = false;
+        }
+      };
+    });
+
+    // Bind Kanban Drag & Drop between columns
+    let draggingTodoId = null;
+    container.querySelectorAll('[data-drag-todo]').forEach((card) => {
+      card.addEventListener('dragstart', (e) => {
+        draggingTodoId = card.dataset.dragTodo;
+        card.classList.add('is-dragging');
+        e.dataTransfer?.setData('text/plain', draggingTodoId);
+      });
+      card.addEventListener('dragend', () => {
+        draggingTodoId = null;
+        card.classList.remove('is-dragging');
+        container.querySelectorAll('.kanban-col.is-drag-over').forEach((c) => c.classList.remove('is-drag-over'));
+      });
+    });
+
+    container.querySelectorAll('[data-kanban-col]').forEach((colEl) => {
+      colEl.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        colEl.classList.add('is-drag-over');
+      });
+      colEl.addEventListener('dragleave', () => {
+        colEl.classList.remove('is-drag-over');
+      });
+      colEl.addEventListener('drop', async (e) => {
+        e.preventDefault();
+        colEl.classList.remove('is-drag-over');
+        const todoId = draggingTodoId || e.dataTransfer?.getData('text/plain');
+        const targetCol = colEl.dataset.kanbanCol;
+        if (!todoId || !targetCol) return;
+        try {
+          await moveTodoToColumn(todoId, targetCol);
+          toast(`Movido a "${targetCol}"`);
+        } catch (err) {
+          toast(err.message, 'err');
+        }
+      });
     });
 
     container.querySelectorAll('[data-open-detail]').forEach((el) => {
@@ -636,6 +917,8 @@ export async function renderTasksView(container, topbarRight, openModal) {
   function openTaskDetailModal(todo) {
     if (!todo.github_repo) {
       // Local task full detail & edit modal
+      const modalCols = getActiveColumns();
+      const currentCol = resolveTodoColumnKey(todo, modalCols, getSelectedProject());
       openModal({
         title: 'Detalle de tarea',
         body: `
@@ -645,11 +928,11 @@ export async function renderTasksView(container, topbarRight, openModal) {
           </div>
           <div class="os-grid-3">
             <div class="os-field">
-              <label>Estado</label>
+              <label>Columna / Estado</label>
               <select class="os-select" id="td-status">
-                <option value="todo" ${!todo.is_completed && todo.status !== 'in_progress' ? 'selected' : ''}>Por hacer</option>
-                <option value="in_progress" ${!todo.is_completed && todo.status === 'in_progress' ? 'selected' : ''}>En progreso</option>
-                <option value="done" ${todo.is_completed ? 'selected' : ''}>Completada</option>
+                ${modalCols
+                  .map((c) => `<option value="${esc(c.key)}" ${c.key === currentCol ? 'selected' : ''}>${esc(c.label)}</option>`)
+                  .join('')}
               </select>
             </div>
             <div class="os-field">
@@ -678,7 +961,7 @@ export async function renderTasksView(container, topbarRight, openModal) {
             body: {
               task: document.getElementById('td-title').value.trim() || todo.task,
               status,
-              is_completed: status === 'done',
+              is_completed: isDoneColName(status),
               priority: document.getElementById('td-prio').value,
               due_date: document.getElementById('td-due').value || null,
               notes: document.getElementById('td-notes').value,
@@ -1226,7 +1509,9 @@ export async function renderTasksView(container, topbarRight, openModal) {
         });
         lastAutoSyncAt = Date.now();
         invalidateApiCache('/api/todos');
-        toast(`Sincronizados: ${res.openCount ?? 0} abiertos, ${res.inProgressCount ?? 0} en curso, ${res.closedCount ?? 0} cerrados`);
+        invalidateApiCache('/api/github/projects');
+        await loadGithubProjects(true);
+        toast(`Sincronizados: ${res.openCount ?? 0} abiertos, ${res.inProgressCount ?? 0} en curso, ${res.closedCount ?? 0} cerrados${res.projectsCount ? ` · ${res.projectsCount} tableros` : ''}`);
         await fetchTodos();
       } catch (err) {
         toast(err.message, 'err');
@@ -1234,7 +1519,7 @@ export async function renderTasksView(container, topbarRight, openModal) {
     }, 'Sincronizando…');
   };
 
-  await loadRepos();
+  await Promise.all([loadRepos(), loadGithubProjects(false)]);
   await fetchTodos();
 
   // Background auto-sync with GitHub on open (throttled to every 90s) so open/in-progress/closed are always fresh
@@ -1250,6 +1535,8 @@ export async function renderTasksView(container, topbarRight, openModal) {
       });
       lastAutoSyncAt = Date.now();
       invalidateApiCache('/api/todos');
+      invalidateApiCache('/api/github/projects');
+      await loadGithubProjects(false);
       const fresh = await api('/api/todos', { silent: true, cache: false });
       if (Array.isArray(fresh)) {
         todosCache = fresh;

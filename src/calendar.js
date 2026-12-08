@@ -1,6 +1,14 @@
 // Unified Calendar API (D1 local events + Todos with due_date + Google Calendar sync)
 
-import { fetchAllGoogleCalendarEvents, createGoogleCalendarEvent, deleteGoogleCalendarEvent } from './google.js';
+import {
+  fetchAllGoogleCalendarEvents,
+  createGoogleCalendarEvent,
+  deleteGoogleCalendarEvent,
+  parseSyncedGoogleMap,
+  syncEventToAllGoogleCalendars,
+  updateSyncedGoogleCalendarEvents,
+  deleteSyncedGoogleCalendarEvents,
+} from './google.js';
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -18,12 +26,31 @@ async function readJson(request) {
   }
 }
 
+function getArgentinaTodayIso() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Argentina/Buenos_Aires',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const y = parts.find((p) => p.type === 'year')?.value || '2026';
+  const m = parts.find((p) => p.type === 'month')?.value || '01';
+  const d = parts.find((p) => p.type === 'day')?.value || '01';
+  return `${y}-${m}-${d}`;
+}
+
+function isEventPastDay(startAt, endAt, todayAr) {
+  const refDate = String(endAt || startAt || '').slice(0, 10);
+  return Boolean(refDate && refDate < todayAr);
+}
+
 export async function listCalendarEvents(url, env) {
   const start = url.searchParams.get('start') || new Date(Date.now() - 35 * 86400000).toISOString();
   const end = url.searchParams.get('end') || new Date(Date.now() + 60 * 86400000).toISOString();
   const includeGoogle = url.searchParams.get('include_google') !== 'false';
+  const todayAr = getArgentinaTodayIso();
 
-  const [localRes, todosRes] = await Promise.all([
+  const [localRes, todosRes, financeRemRes] = await Promise.all([
     env.DB.prepare(
       `SELECT * FROM calendar_events
        WHERE start_at >= ? AND start_at <= ?
@@ -36,13 +63,31 @@ export async function listCalendarEvents(url, env) {
        WHERE due_date IS NOT NULL AND due_date != ''
        ORDER BY due_date ASC`
     ).all(),
+    env.DB.prepare(
+      `SELECT * FROM finance_reminders
+       WHERE due_date IS NOT NULL AND due_date != ''
+       ORDER BY due_date ASC`
+    )
+      .all()
+      .catch(() => ({ results: [] })),
   ]);
 
-  const events = (localRes.results || []).map((e) => ({
-    ...e,
-    all_day: Boolean(e.all_day),
-    kind: 'event',
-  }));
+  const linkedGoogleIds = new Set();
+  const events = (localRes.results || []).map((e) => {
+    const gMap = parseSyncedGoogleMap(e);
+    for (const gId of Object.values(gMap)) {
+      if (gId) linkedGoogleIds.add(String(gId));
+    }
+    const pastClosed = isEventPastDay(e.start_at, e.end_at, todayAr);
+    return {
+      ...e,
+      all_day: Boolean(e.all_day),
+      is_completed: pastClosed,
+      kind: 'event',
+      source: e.source || 'local',
+      synced_google_count: Object.keys(gMap).length,
+    };
+  });
 
   // Map todos with due_date as calendar items
   for (const t of todosRes.results || []) {
@@ -50,22 +95,74 @@ export async function listCalendarEvents(url, env) {
       id: `todo-${t.id}`,
       todo_id: t.id,
       title: `${t.is_completed ? '✓ ' : '☐ '}${t.task}`,
+      raw_title: t.task,
       description: t.notes || '',
       start_at: t.due_date.length === 10 ? `${t.due_date}T09:00:00` : t.due_date,
       end_at: null,
-      all_day: true,
+      all_day: t.due_date.length === 10,
       color: t.is_completed ? '#52525b' : t.priority === 'high' ? '#ff5555' : '#38bdf8',
       source: 'todo',
       kind: 'todo',
+      status: t.status || 'todo',
+      category: t.category || 'Local',
+      github_repo: t.github_repo || null,
+      github_issue_number: t.github_issue_number || null,
+      github_issue_url: t.github_issue_url || null,
       is_completed: Boolean(t.is_completed),
       priority: t.priority || 'medium',
+    });
+  }
+
+  // Map finance payment / card / tax / subscription reminders as calendar items
+  for (const r of financeRemRes.results || []) {
+    const dueIso = String(r.due_date || '').slice(0, 10);
+    if (!dueIso) continue;
+    const isPaid = Boolean(r.is_paid);
+    const kindLabels = {
+      credit_card: 'Tarjeta',
+      tax: 'Impuesto',
+      subscription: 'Suscripción',
+      payment: 'Pago',
+    };
+    const kindLabel = kindLabels[r.kind] || 'Recordatorio';
+    events.push({
+      id: `frem-${r.id}`,
+      finance_reminder_id: r.id,
+      title: r.title,
+      description: r.notes || '',
+      start_at: r.due_date.length === 10 ? `${r.due_date}T09:00:00` : r.due_date,
+      end_at: null,
+      all_day: r.due_date.length === 10,
+      color: isPaid ? '#52525b' : '#f59e0b',
+      source: 'finance_reminder',
+      kind: 'reminder',
+      reminder_kind: r.kind || 'payment',
+      reminder_kind_label: kindLabel,
+      amount: Number(r.amount || 0),
+      currency: r.currency || 'ARS',
+      recurrence: r.recurrence || 'once',
+      account_name: r.account_name || '',
+      paid_at: r.paid_at || null,
+      is_paid: isPaid,
+      is_completed: isPaid,
     });
   }
 
   let googleErrors = [];
   if (includeGoogle) {
     const gResult = await fetchAllGoogleCalendarEvents(env, start, end);
-    events.push(...gResult.events);
+    const seenGoogleKeys = new Set();
+    for (const gev of gResult.events) {
+      if (gev.google_event_id && linkedGoogleIds.has(String(gev.google_event_id))) continue;
+      // Deduplicate shared events (same iCalUID or same google_event_id across both linked Google accounts)
+      const dedupKey = gev.ical_uid || gev.google_event_id || `${gev.title}|${String(gev.start_at || '').slice(0, 16)}`;
+      if (seenGoogleKeys.has(dedupKey)) continue;
+      seenGoogleKeys.add(dedupKey);
+      events.push({
+        ...gev,
+        is_completed: isEventPastDay(gev.start_at, gev.end_at, todayAr),
+      });
+    }
     googleErrors = gResult.errors;
   }
 
@@ -116,6 +213,16 @@ export async function createCalendarEvent(request, env) {
     .bind(id, title, description, startAt, endAt, allDay, color, location)
     .first();
 
+  // Also sync automatically to all connected Google Calendar accounts (e.g. agusstop84@gmail.com & agustinst.code@gmail.com)
+  await syncEventToAllGoogleCalendars(env, id, {
+    title,
+    description,
+    location,
+    start_at: startAt,
+    end_at: endAt,
+    all_day: Boolean(allDay),
+  }).catch(() => {});
+
   return json({ event: { ...row, all_day: Boolean(row.all_day), kind: 'event' } }, 201);
 }
 
@@ -125,23 +232,31 @@ export async function updateCalendarEvent(id, request, env) {
   if (!existing) return json({ error: 'Evento no encontrado' }, 404);
 
   const body = await readJson(request);
+  const nextTitle = body.title !== undefined ? String(body.title).trim() : existing.title;
+  const nextDesc = body.description !== undefined ? body.description : existing.description;
+  const nextStart = body.start_at !== undefined ? body.start_at : existing.start_at;
+  const nextEnd = body.end_at !== undefined ? body.end_at : existing.end_at;
+  const nextAllDay = body.all_day !== undefined ? (body.all_day ? 1 : 0) : existing.all_day;
+  const nextColor = body.color !== undefined ? body.color : existing.color;
+  const nextLoc = body.location !== undefined ? body.location : existing.location;
+
   const row = await env.DB.prepare(
     `UPDATE calendar_events
      SET title = ?, description = ?, start_at = ?, end_at = ?, all_day = ?, color = ?, location = ?, updated_at = datetime('now')
      WHERE id = ?
      RETURNING *`
   )
-    .bind(
-      body.title !== undefined ? String(body.title).trim() : existing.title,
-      body.description !== undefined ? body.description : existing.description,
-      body.start_at !== undefined ? body.start_at : existing.start_at,
-      body.end_at !== undefined ? body.end_at : existing.end_at,
-      body.all_day !== undefined ? (body.all_day ? 1 : 0) : existing.all_day,
-      body.color !== undefined ? body.color : existing.color,
-      body.location !== undefined ? body.location : existing.location,
-      id
-    )
+    .bind(nextTitle, nextDesc, nextStart, nextEnd, nextAllDay, nextColor, nextLoc, id)
     .first();
+
+  await updateSyncedGoogleCalendarEvents(env, existing, {
+    title: nextTitle,
+    description: nextDesc,
+    location: nextLoc,
+    start_at: nextStart,
+    end_at: nextEnd,
+    all_day: Boolean(nextAllDay),
+  }).catch(() => {});
 
   return json({ event: { ...row, all_day: Boolean(row.all_day), kind: 'event' } });
 }
@@ -160,6 +275,10 @@ export async function deleteCalendarEvent(id, url, env) {
     }
   }
 
+  const existing = await env.DB.prepare('SELECT * FROM calendar_events WHERE id = ?').bind(id).first();
+  if (existing) {
+    await deleteSyncedGoogleCalendarEvents(env, existing).catch(() => {});
+  }
   await env.DB.prepare('DELETE FROM calendar_events WHERE id = ?').bind(id).run();
   return json({ ok: true, id });
 }

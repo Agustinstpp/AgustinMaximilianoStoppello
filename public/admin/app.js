@@ -4,8 +4,10 @@ import { api, esc, toast, fmtDateTime, withLoading, renderSkeleton, invalidateAp
 import { icon, renderPageIcon } from './icons.js';
 import { renderWorkspacePageView } from './editor.js';
 import { renderCalendarView } from './calendar.js';
+import { getEventMeta, openEventDetailModal, openEventFormModal, openTaskQuickDetailModal, diffDaysFromToday } from './event-modal.js';
 import { renderMailView } from './mail.js';
 import { renderTasksView } from './tasks.js';
+import { renderFinanceView } from './finance.js';
 import { renderYvyChatView } from './chat.js';
 import { initContextMenus } from './context-menu.js';
 import {
@@ -176,7 +178,7 @@ async function triggerPwaInstall() {
 
 // ─── Modal Helper ─────────────────────────────────────────────────────────────
 
-function openModal({ title, body, confirmText = 'Guardar', confirmDanger = false, wide = false, onConfirm, onOpen }) {
+function openModal({ title, body, confirmText = 'Guardar', confirmDanger = false, wide = false, hideCancel = false, onConfirm, onOpen }) {
   const backdrop = document.getElementById('os-modal-backdrop');
   const modal = document.getElementById('os-modal-card');
   modal.className = `os-modal ${wide ? 'os-modal--wide' : ''}`;
@@ -187,7 +189,7 @@ function openModal({ title, body, confirmText = 'Guardar', confirmDanger = false
     </div>
     <div id="os-modal-body">${body}</div>
     <div class="os-modal-foot">
-      <button type="button" class="os-btn os-btn-ghost" id="os-modal-cancel">Cancelar</button>
+      ${hideCancel ? '' : '<button type="button" class="os-btn os-btn-ghost" id="os-modal-cancel">Cancelar</button>'}
       <button type="button" class="os-btn ${confirmDanger ? 'os-btn-danger' : 'os-btn-accent'}" id="os-modal-ok">${esc(confirmText)}</button>
     </div>
   `;
@@ -195,7 +197,7 @@ function openModal({ title, body, confirmText = 'Guardar', confirmDanger = false
 
   const close = () => backdrop.classList.remove('open');
   document.getElementById('os-modal-close').onclick = close;
-  document.getElementById('os-modal-cancel').onclick = close;
+  document.getElementById('os-modal-cancel')?.addEventListener('click', close);
   backdrop.onclick = (e) => { if (e.target === backdrop) close(); };
 
   document.getElementById('os-modal-ok').onclick = () => {
@@ -389,9 +391,16 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
 
   const arNow = getArgentinaNow();
   const todayStr = arNow.dateIso;
-  const upcomingEvents = (calData.events || [])
-    .filter((e) => String(e.start_at || '').slice(0, 10) >= todayStr)
-    .slice(0, 5);
+  const allCalEvents = calData.events || [];
+  const upcomingEvents = allCalEvents
+    .filter((e) => {
+      const key = getEventMeta(e).dateKey;
+      if (!key) return false;
+      if (key >= todayStr) return true;
+      // Also surface overdue unpaid payment reminders so they are never missed on Home
+      return !e.is_completed && e.source === 'finance_reminder';
+    })
+    .slice(0, 6);
 
   const visibleProjects = (projData.projects || []).filter((p) => p.is_visible !== false).length;
   const visiblePosts = (postData.posts || []).filter((p) => p.is_visible !== false).length;
@@ -483,7 +492,7 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
               ? topTasks
                   .map(
                     (t) => `
-                  <div class="dash-event-row">
+                  <div class="dash-event-row is-clickable" data-home-task="${t.id}" role="button" tabindex="0">
                     <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
                       <button type="button" class="gtask-check" data-home-done="${t.id}" title="Completar" style="width:18px;height:18px;margin-top:0;"></button>
                       <div style="min-width:0;flex:1;">
@@ -491,9 +500,11 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
                         <div style="display:flex;align-items:center;gap:5px;margin-top:3px;flex-wrap:wrap;">
                           ${t.github_repo ? `<span class="os-pill os-pill--purple" style="font-size:10px;">${esc(t.github_repo.split('/').pop())} #${t.github_issue_number}</span>` : `<span class="os-pill" style="font-size:10px;">${esc(t.category || 'Local')}</span>`}
                           ${t.priority === 'high' ? `<span class="os-pill os-pill--danger" style="font-size:10px;">Alta</span>` : ''}
+                          ${t.due_date ? `<span class="os-pill os-pill--blue" style="font-size:10px;">${icon('calendar', 10)} ${esc(String(t.due_date).slice(0, 10))}</span>` : ''}
                         </div>
                       </div>
                     </div>
+                    <span class="dash-row-chevron" aria-hidden="true">›</span>
                   </div>`
                   )
                   .join('')
@@ -502,25 +513,40 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
         </div>
 
         <div class="os-card">
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;">
-            <h3 style="margin:0;font-size:14.5px;display:inline-flex;align-items:center;gap:7px;">${icon('calendar', 15)} Agenda próxima</h3>
-            <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="home-go-cal">Calendario →</button>
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;gap:8px;">
+            <h3 style="margin:0;font-size:14.5px;display:inline-flex;align-items:center;gap:7px;">${icon('calendar', 15)} Agenda y recordatorios</h3>
+            <div style="display:flex;align-items:center;gap:4px;">
+              <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="home-add-event" title="Nuevo evento o recordatorio">+ Nuevo</button>
+              <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="home-go-cal">Calendario →</button>
+            </div>
           </div>
           ${
             upcomingEvents.length
               ? upcomingEvents
                   .map((ev) => {
+                    const meta = getEventMeta(ev);
                     const b = formatDateBadge(ev.start_at);
+                    const diff = diffDaysFromToday(meta.dateKey);
+                    const isOverdue = !ev.is_completed && diff !== null && diff < 0;
+                    const isToday = diff === 0;
                     return `
-                    <div class="dash-event-row">
+                    <div class="dash-event-row is-clickable ${ev.is_completed ? 'is-completed' : ''}" data-home-ev="${esc(ev.id)}" role="button" tabindex="0">
                       <div style="display:flex;align-items:center;gap:11px;min-width:0;flex:1;">
-                        <div class="dash-date-badge"><strong>${b.day}</strong><span>${esc(b.mon)}</span></div>
+                        <span class="dash-ev-bar" style="background:${esc(meta.accentColor)};"></span>
+                        <div class="dash-date-badge ${isToday ? 'is-today' : ''} ${isOverdue ? 'is-overdue' : ''}"><strong>${b.day}</strong><span>${esc(b.mon)}</span></div>
                         <div style="min-width:0;flex:1;">
-                          <div style="font-weight:600;color:var(--os-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(ev.title)}</div>
-                          <div style="font-size:11.5px;color:var(--os-text-3);">${fmtDateTime(ev.start_at)} · ${ev.source === 'google' ? `Google (${esc(ev.account_label || '')})` : ev.source === 'todo' ? 'Tarea' : 'Local'}</div>
+                          <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                            <div style="font-weight:600;color:var(--os-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(meta.cleanTitle)}</div>
+                            ${meta.amountLabel ? `<span class="cal-agenda-amount" style="flex-shrink:0;">${esc(meta.amountLabel)}</span>` : ''}
+                          </div>
+                          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:3px;font-size:11.5px;color:var(--os-text-3);">
+                            <span class="os-pill ${meta.pillClass}" style="font-size:10px;padding:1px 6px;">${icon(meta.iconName, 10)} ${esc(meta.sourceLabel)}</span>
+                            <span>${esc(meta.timeRange)}</span>
+                            ${meta.relativeDay ? `<span class="os-pill ${isOverdue ? 'os-pill--danger' : isToday ? 'os-pill--accent' : ''}" style="font-size:10px;padding:1px 6px;">${esc(isOverdue ? 'Vencido' : meta.relativeDay)}</span>` : ''}
+                          </div>
                         </div>
                       </div>
-                      <span style="width:8px;height:8px;border-radius:99px;background:${esc(ev.color || '#c8f31d')};flex-shrink:0;"></span>
+                      <span class="dash-row-chevron" aria-hidden="true">›</span>
                     </div>`;
                   })
                   .join('')
@@ -855,6 +881,13 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
   document.getElementById('home-open-mail').onclick = () => navigateTo('mail');
   document.getElementById('home-go-tasks').onclick = () => navigateTo('tasks');
   document.getElementById('home-go-cal').onclick = () => navigateTo('calendar');
+  document.getElementById('home-add-event')?.addEventListener('click', () => {
+    openEventFormModal({
+      openModal,
+      googleAccounts: googleAccountsCache,
+      onSaved: () => renderHomeView(container, topbarRight, { silent: true }),
+    });
+  });
   document.getElementById('home-go-stats').onclick = () => navigateTo('stats');
   document.getElementById('kpi-stats').onclick = () => navigateTo('stats');
   document.getElementById('kpi-tasks').onclick = () => navigateTo('tasks');
@@ -866,8 +899,47 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
   container.querySelectorAll('[data-home-page]').forEach((el) => {
     el.onclick = () => navigateTo('page', el.dataset.homePage);
   });
+  container.querySelectorAll('[data-home-ev]').forEach((el) => {
+    const openEv = () => {
+      const ev = upcomingEvents.find((x) => String(x.id) === String(el.dataset.homeEv));
+      if (!ev) return;
+      openEventDetailModal(ev, {
+        openModal,
+        googleAccounts: googleAccountsCache,
+        onNavigate: navigateTo,
+        onChanged: () => renderHomeView(container, topbarRight, { silent: true }),
+      });
+    };
+    el.onclick = openEv;
+    el.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openEv();
+      }
+    };
+  });
+  container.querySelectorAll('[data-home-task]').forEach((el) => {
+    const openTask = (e) => {
+      if (e.target.closest('[data-home-done]')) return;
+      const task = topTasks.find((t) => String(t.id) === String(el.dataset.homeTask));
+      if (!task) return;
+      openTaskQuickDetailModal(task, {
+        openModal,
+        onNavigate: navigateTo,
+        onChanged: () => renderHomeView(container, topbarRight, { silent: true }),
+      });
+    };
+    el.onclick = openTask;
+    el.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openTask(e);
+      }
+    };
+  });
   container.querySelectorAll('[data-home-done]').forEach((btn) => {
-    btn.onclick = () =>
+    btn.onclick = (e) => {
+      e.stopPropagation();
       withLoading(btn, async () => {
         await api(`/api/todos/${btn.dataset.homeDone}`, {
           method: 'PUT',
@@ -876,6 +948,7 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
         toast('Tarea completada');
         renderHomeView(container, topbarRight, { silent: true });
       });
+    };
   });
 
   if (!silent) {
@@ -1481,6 +1554,7 @@ const VIEW_LABELS = {
   calendar: `${icon('calendar', 14)} Calendario`,
   mail: `${icon('mail', 14)} Correo`,
   tasks: `${icon('checkSquare', 14)} Tareas`,
+  finance: `${icon('barChart', 14)} Finanzas & Contabilidad`,
   chat: `${icon('sparkles', 14)} Chat IA`,
   projects: `${icon('layers', 14)} Proyectos`,
   brands: `${icon('briefcase', 14)} Trabajos por Marca`,
@@ -1548,7 +1622,7 @@ async function navigateTo(view, pageId = null) {
   window.location.hash = view;
 
   if (view === 'home') return renderHomeView(container, topbarRight);
-  if (view === 'calendar') return renderCalendarView(container, topbarRight, openModal);
+  if (view === 'calendar') return renderCalendarView(container, topbarRight, openModal, navigateTo);
   if (view === 'mail') {
     return renderMailView(container, topbarRight, {
       openModal,
@@ -1559,6 +1633,7 @@ async function navigateTo(view, pageId = null) {
     });
   }
   if (view === 'tasks') return renderTasksView(container, topbarRight, openModal);
+  if (view === 'finance') return renderFinanceView(container, topbarRight, openModal);
   if (view === 'chat') {
     return renderYvyChatView(container, topbarRight, {
       onOpenPage: async (pid) => {
@@ -1846,6 +1921,10 @@ function openMoreSheet() {
       <button type="button" class="os-sheet-tile ${currentView === 'chat' ? 'active' : ''}" data-more-view="chat">
         ${icon('sparkles', 19)}
         <span>Chat IA</span>
+      </button>
+      <button type="button" class="os-sheet-tile ${currentView === 'finance' ? 'active' : ''}" data-more-view="finance">
+        <svg class="os-svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
+        <span>Finanzas</span>
       </button>
       <button type="button" class="os-sheet-tile ${currentView === 'posts' ? 'active' : ''}" data-more-view="posts">
         ${icon('penTool', 19)}

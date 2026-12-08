@@ -3,117 +3,1332 @@
 import { api, esc, toast, uploadImageR2, pickImage, fmtDate, fmtDateTime, withLoading, renderSkeleton, invalidateApiCache, registerViewCleanup } from './api.js';
 import { icon } from './icons.js';
 
+// ─── Shared Portfolio Helpers ─────────────────────────────────────────────────
+
+const CATEGORY_PRESETS = [
+  'Desarrollo Web',
+  'UX/UI · Producto',
+  'Branding · Diseño',
+  'App Mobile',
+  'E-commerce',
+  'IA · Automatización',
+  'Plataforma SaaS',
+];
+
+const TECH_SUGGESTIONS = [
+  'React',
+  'TypeScript',
+  'Next.js',
+  'Node.js',
+  'Cloudflare Workers',
+  'Cloudflare D1',
+  'Tailwind CSS',
+  'Figma',
+  'JavaScript',
+  'HTML/CSS',
+  'Python',
+  'PostgreSQL',
+  'Webflow',
+  'Framer',
+];
+
+const CASE_STUDY_TEMPLATE = `## Contexto y desafío
+Explicá brevemente el punto de partida, el objetivo del cliente y el problema principal que había que resolver.
+
+## Solución propuesta
+Describí la estrategia, la experiencia de usuario y las decisiones técnicas clave que llevaron al resultado final.
+
+## Proceso y arquitectura
+- **Investigación y diseño:** wireframes, prototipado y sistema visual.
+- **Desarrollo:** arquitectura, integraciones y optimización de rendimiento.
+- **Lanzamiento:** pruebas, despliegue y métricas iniciales.
+
+## Resultados e impacto
+> Destacá un logro medible, feedback del cliente o mejora concreta alcanzada con el proyecto.
+`;
+
+function renderMarkdownPreview(raw) {
+  const src = String(raw || '').trim();
+  if (!src) {
+    return `<p class="pf-md-empty">Empezá a escribir o usá <strong>Insertar plantilla</strong> para ver la vista previa de tu caso de estudio.</p>`;
+  }
+
+  const lines = src.replace(/\r\n/g, '\n').split('\n');
+  const html = [];
+  let inCode = false;
+  let codeLines = [];
+  let inList = false;
+
+  const closeList = () => {
+    if (inList) {
+      html.push('</ul>');
+      inList = false;
+    }
+  };
+
+  const inline = (text) => {
+    let s = esc(text);
+    // Images ![alt](url)
+    s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) => {
+      const safe = /^(https?:\/\/|\/)/i.test(url) ? url : '';
+      if (!safe) return '';
+      return `<img src="${safe}" alt="${alt}" class="pf-md-img" loading="lazy">`;
+    });
+    // Links [label](url)
+    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
+      const safe = /^(https?:\/\/|\/|mailto:)/i.test(url) ? url : '#';
+      return `<a href="${safe}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    });
+    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
+    return s;
+  };
+
+  for (const line of lines) {
+    if (line.trim().startsWith('```')) {
+      closeList();
+      if (!inCode) {
+        inCode = true;
+        codeLines = [];
+      } else {
+        html.push(`<pre><code>${esc(codeLines.join('\n'))}</code></pre>`);
+        inCode = false;
+      }
+      continue;
+    }
+    if (inCode) {
+      codeLines.push(line);
+      continue;
+    }
+
+    const trimmed = line.trim();
+    if (!trimmed) {
+      closeList();
+      continue;
+    }
+    if (/^---+$/.test(trimmed)) {
+      closeList();
+      html.push('<hr>');
+      continue;
+    }
+    const h3 = trimmed.match(/^###\s+(.+)/);
+    if (h3) {
+      closeList();
+      html.push(`<h4>${inline(h3[1])}</h4>`);
+      continue;
+    }
+    const h2 = trimmed.match(/^##\s+(.+)/);
+    if (h2) {
+      closeList();
+      html.push(`<h3>${inline(h2[1])}</h3>`);
+      continue;
+    }
+    const h1 = trimmed.match(/^#\s+(.+)/);
+    if (h1) {
+      closeList();
+      html.push(`<h2>${inline(h1[1])}</h2>`);
+      continue;
+    }
+    const bq = trimmed.match(/^>\s?(.*)/);
+    if (bq) {
+      closeList();
+      html.push(`<blockquote>${inline(bq[1])}</blockquote>`);
+      continue;
+    }
+    const li = trimmed.match(/^[-*]\s+(.+)/);
+    if (li) {
+      if (!inList) {
+        html.push('<ul>');
+        inList = true;
+      }
+      html.push(`<li>${inline(li[1])}</li>`);
+      continue;
+    }
+    closeList();
+    html.push(`<p>${inline(trimmed)}</p>`);
+  }
+  closeList();
+  if (inCode && codeLines.length) {
+    html.push(`<pre><code>${esc(codeLines.join('\n'))}</code></pre>`);
+  }
+  return html.join('');
+}
+
+function isValidOptionalUrl(val) {
+  if (!val) return true;
+  if (val.startsWith('/')) return true;
+  try {
+    const u = new URL(val);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function insertAtCursor(textarea, before, after = '', placeholder = '') {
+  if (!textarea) return;
+  const start = textarea.selectionStart ?? textarea.value.length;
+  const end = textarea.selectionEnd ?? textarea.value.length;
+  const selected = textarea.value.slice(start, end) || placeholder;
+  const next = textarea.value.slice(0, start) + before + selected + after + textarea.value.slice(end);
+  textarea.value = next;
+  textarea.focus();
+  const cursorStart = start + before.length;
+  textarea.setSelectionRange(cursorStart, cursorStart + selected.length);
+  textarea.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function wordAndReadStats(text) {
+  const words = String(text || '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean).length;
+  const mins = Math.max(1, Math.ceil(words / 200));
+  return { words, mins };
+}
+
+const CROP_RATIOS = [
+  { id: '16:9', label: '16:9 Banner', value: 16 / 9 },
+  { id: '16:10', label: '16:10 Tarjeta', value: 16 / 10 },
+  { id: '21:9', label: '21:9 Panorámico', value: 21 / 9 },
+  { id: '4:3', label: '4:3 Clásico', value: 4 / 3 },
+];
+
+function openBannerCropper({ src, file = null, onApply, onUseOriginal = null }) {
+  const overlay = document.createElement('div');
+  overlay.className = 'pf-crop-backdrop';
+  overlay.innerHTML = `
+    <div class="pf-crop-modal" role="dialog" aria-modal="true" aria-label="Recortar y mover portada">
+      <div class="pf-crop-head">
+        <div>
+          <h3>Recortar y encuadrar portada</h3>
+          <p>Arrastrá la imagen para moverla y ajustá el zoom para elegir el encuadre exacto.</p>
+        </div>
+        <button type="button" class="os-mini-icon-btn" id="pf-crop-close" style="font-size:18px;" aria-label="Cerrar">×</button>
+      </div>
+
+      <div class="pf-crop-ratios" id="pf-crop-ratios">
+        ${CROP_RATIOS.map(
+          (r, i) => `<button type="button" class="pf-ratio-btn ${i === 0 ? 'is-active' : ''}" data-ratio="${r.id}">${esc(r.label)}</button>`
+        ).join('')}
+      </div>
+
+      <div class="pf-crop-stage-wrap">
+        <div class="pf-crop-viewport" id="pf-crop-viewport">
+          <img id="pf-crop-img-el" alt="Recorte de portada" draggable="false">
+          <div class="pf-crop-grid" aria-hidden="true">
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+            <span></span><span></span><span></span>
+          </div>
+          <div class="pf-crop-loading" id="pf-crop-loading">
+            <span class="os-spinner"></span> Cargando imagen…
+          </div>
+        </div>
+      </div>
+
+      <div class="pf-crop-controls">
+        <div class="pf-crop-zoom-row">
+          <span class="pf-crop-ctrl-lbl">Zoom</span>
+          <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="pf-crop-zout" title="Alejar">−</button>
+          <input type="range" id="pf-crop-zoom" min="1" max="3" step="0.02" value="1">
+          <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="pf-crop-zin" title="Acercar">+</button>
+          <span class="pf-crop-zoom-val" id="pf-crop-zoom-val">100%</span>
+        </div>
+        <div class="pf-crop-quick-btns">
+          <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="pf-crop-reset">${icon('undo', 13)} Centrar</button>
+        </div>
+      </div>
+
+      <div class="pf-crop-foot">
+        <div class="pf-crop-foot-left">
+          ${file && onUseOriginal ? `<button type="button" class="os-btn os-btn-ghost os-btn-sm" id="pf-crop-orig">Subir original sin recortar</button>` : ''}
+        </div>
+        <div class="pf-crop-foot-right">
+          <button type="button" class="os-btn os-btn-ghost" id="pf-crop-cancel">Cancelar</button>
+          <button type="button" class="os-btn os-btn-accent" id="pf-crop-apply">${icon('check', 14)} Aplicar recorte y subir</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.body.appendChild(overlay);
+
+  const viewport = overlay.querySelector('#pf-crop-viewport');
+  const imgEl = overlay.querySelector('#pf-crop-img-el');
+  const loadingEl = overlay.querySelector('#pf-crop-loading');
+  const zoomSlider = overlay.querySelector('#pf-crop-zoom');
+  const zoomValEl = overlay.querySelector('#pf-crop-zoom-val');
+  const applyBtn = overlay.querySelector('#pf-crop-apply');
+
+  let ratio = CROP_RATIOS[0].value;
+  let zoom = 1;
+  let offsetX = 0;
+  let offsetY = 0;
+  let natW = 0;
+  let natH = 0;
+  let isReady = false;
+  let dragging = false;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let startOffX = 0;
+  let startOffY = 0;
+
+  let objectUrl = null;
+  const imgSrc = file ? (objectUrl = URL.createObjectURL(file)) : src;
+
+  const cleanup = () => {
+    window.removeEventListener('resize', applyTransform);
+    window.removeEventListener('keydown', onKeyDown);
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    overlay.remove();
+  };
+
+  const onKeyDown = (e) => {
+    if (e.key === 'Escape') cleanup();
+  };
+  window.addEventListener('keydown', onKeyDown);
+
+  function getMetrics() {
+    const rect = viewport.getBoundingClientRect();
+    const vw = rect.width || 600;
+    const vh = rect.height || Math.round(vw / ratio);
+    const baseScale = natW && natH ? Math.max(vw / natW, vh / natH) : 1;
+    const scale = baseScale * zoom;
+    const dispW = natW * scale;
+    const dispH = natH * scale;
+    const maxOffX = Math.max(0, (dispW - vw) / 2);
+    const maxOffY = Math.max(0, (dispH - vh) / 2);
+    return { vw, vh, scale, dispW, dispH, maxOffX, maxOffY };
+  }
+
+  function clamp(v, min, max) {
+    return Math.max(min, Math.min(max, v));
+  }
+
+  function applyTransform() {
+    if (!isReady) return;
+    const { vw, vh, dispW, dispH, maxOffX, maxOffY } = getMetrics();
+    offsetX = clamp(offsetX, -maxOffX, maxOffX);
+    offsetY = clamp(offsetY, -maxOffY, maxOffY);
+    const left = (vw - dispW) / 2 + offsetX;
+    const top = (vh - dispH) / 2 + offsetY;
+    imgEl.style.width = `${dispW}px`;
+    imgEl.style.height = `${dispH}px`;
+    imgEl.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+    zoomValEl.textContent = `${Math.round(zoom * 100)}%`;
+  }
+
+  function setZoom(nextZoom) {
+    const prev = zoom;
+    zoom = clamp(Number(nextZoom) || 1, 1, 3);
+    zoomSlider.value = String(zoom);
+    if (prev > 0) {
+      const factor = zoom / prev;
+      offsetX *= factor;
+      offsetY *= factor;
+    }
+    applyTransform();
+  }
+
+  function setRatio(ratioId) {
+    const found = CROP_RATIOS.find((r) => r.id === ratioId) || CROP_RATIOS[0];
+    ratio = found.value;
+    viewport.style.aspectRatio = String(found.value);
+    overlay.querySelectorAll('.pf-ratio-btn').forEach((b) => b.classList.toggle('is-active', b.dataset.ratio === found.id));
+    requestAnimationFrame(applyTransform);
+  }
+
+  // Load image
+  if (!file && /^https?:\/\//i.test(imgSrc) && !imgSrc.startsWith(window.location.origin)) {
+    imgEl.crossOrigin = 'anonymous';
+  }
+  imgEl.onload = () => {
+    natW = imgEl.naturalWidth || 1;
+    natH = imgEl.naturalHeight || 1;
+    isReady = true;
+    loadingEl.style.display = 'none';
+    setRatio(CROP_RATIOS[0].id);
+  };
+  imgEl.onerror = () => {
+    loadingEl.innerHTML = `<span style="color:#ff8a8a;">No se pudo cargar la imagen para recortar (posible bloqueo CORS del servidor externo).</span>`;
+    applyBtn.disabled = true;
+  };
+  imgEl.src = imgSrc;
+
+  window.addEventListener('resize', applyTransform);
+
+  // Pointer drag (mouse + touch)
+  viewport.addEventListener('pointerdown', (e) => {
+    if (!isReady) return;
+    dragging = true;
+    viewport.classList.add('is-dragging');
+    viewport.setPointerCapture(e.pointerId);
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    startOffX = offsetX;
+    startOffY = offsetY;
+  });
+
+  viewport.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    offsetX = startOffX + (e.clientX - dragStartX);
+    offsetY = startOffY + (e.clientY - dragStartY);
+    applyTransform();
+  });
+
+  const endDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    viewport.classList.remove('is-dragging');
+    try {
+      viewport.releasePointerCapture(e.pointerId);
+    } catch {}
+  };
+  viewport.addEventListener('pointerup', endDrag);
+  viewport.addEventListener('pointercancel', endDrag);
+
+  // Wheel zoom
+  viewport.addEventListener(
+    'wheel',
+    (e) => {
+      if (!isReady) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.1 : -0.1;
+      setZoom(zoom + delta);
+    },
+    { passive: false }
+  );
+
+  // Controls
+  zoomSlider.oninput = () => setZoom(zoomSlider.value);
+  overlay.querySelector('#pf-crop-zout').onclick = () => setZoom(zoom - 0.15);
+  overlay.querySelector('#pf-crop-zin').onclick = () => setZoom(zoom + 0.15);
+  overlay.querySelector('#pf-crop-reset').onclick = () => {
+    zoom = 1;
+    offsetX = 0;
+    offsetY = 0;
+    zoomSlider.value = '1';
+    applyTransform();
+  };
+  overlay.querySelectorAll('.pf-ratio-btn').forEach((b) => {
+    b.onclick = () => setRatio(b.dataset.ratio);
+  });
+
+  overlay.querySelector('#pf-crop-close').onclick = cleanup;
+  overlay.querySelector('#pf-crop-cancel').onclick = cleanup;
+  overlay.addEventListener('click', (e) => {
+    if (e.target === overlay) cleanup();
+  });
+
+  const origBtn = overlay.querySelector('#pf-crop-orig');
+  if (origBtn && onUseOriginal) {
+    origBtn.onclick = () =>
+      withLoading(
+        origBtn,
+        async () => {
+          await onUseOriginal(file);
+          cleanup();
+        },
+        'Subiendo…'
+      );
+  }
+
+  applyBtn.onclick = () =>
+    withLoading(
+      applyBtn,
+      async () => {
+        if (!isReady) return;
+        const { vw, vh, scale, dispW, dispH } = getMetrics();
+        const imgLeft = (vw - dispW) / 2 + offsetX;
+        const imgTop = (vh - dispH) / 2 + offsetY;
+
+        const sx = Math.max(0, -imgLeft / scale);
+        const sy = Math.max(0, -imgTop / scale);
+        const sw = Math.min(natW - sx, vw / scale);
+        const sh = Math.min(natH - sy, vh / scale);
+
+        const outW = Math.min(1600, Math.max(800, Math.round(sw)));
+        const outH = Math.round(outW / ratio);
+
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(imgEl, sx, sy, sw, sh, 0, 0, outW, outH);
+
+        let blob;
+        try {
+          blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', 0.9));
+          if (!blob) {
+            blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.9));
+          }
+        } catch {
+          toast('Esta imagen externa no permite recorte por política CORS. Subila desde tu equipo.', 'err');
+          return;
+        }
+        if (!blob) {
+          toast('No se pudo generar la imagen recortada', 'err');
+          return;
+        }
+
+        const ext = blob.type === 'image/webp' ? 'webp' : 'jpg';
+        const baseName = (file?.name || 'portada').replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '-') || 'portada';
+        const croppedFile = new File([blob], `${baseName}-banner.${ext}`, { type: blob.type });
+
+        await onApply(croppedFile);
+        cleanup();
+      },
+      'Recortando…'
+    );
+}
+
 // ─── Projects ─────────────────────────────────────────────────────────────────
 
 export async function renderProjectsView(container, topbarRight, openModal) {
   let cache = [];
+  let searchQuery = '';
+  let statusFilter = 'all'; // all | visible | featured | hidden
+  let categoryFilter = 'all';
+  let sortMode = 'recent'; // recent | featured | title
+  let viewMode = localStorage.getItem('admin_projects_view_mode') || 'grid';
 
-  topbarRight.innerHTML = `<button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-new-proj">+ Nuevo proyecto</button>`;
+  topbarRight.innerHTML = `
+    <a href="/proyect.html" target="_blank" rel="noopener noreferrer" class="os-btn os-btn-ghost os-btn-sm">${icon('external', 13)} Ver portfolio</a>
+    <button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-new-proj">${icon('plus', 14)} Nuevo trabajo</button>
+  `;
 
-  async function load() {
-    const { projects } = await api('/api/get-projects?include_hidden=true');
-    cache = projects || [];
+  function getFilteredProjects() {
+    const q = searchQuery.trim().toLowerCase();
+    let list = cache.filter((p) => {
+      if (statusFilter === 'visible' && p.is_visible === false) return false;
+      if (statusFilter === 'hidden' && p.is_visible !== false) return false;
+      if (statusFilter === 'featured' && !p.featured) return false;
+      if (categoryFilter !== 'all' && (p.category || '').trim() !== categoryFilter) return false;
+      if (q) {
+        const hay = [
+          p.title,
+          p.category,
+          p.description,
+          ...(p.technologies || []),
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (sortMode === 'featured') {
+      list = [...list].sort((a, b) => Number(Boolean(b.featured)) - Number(Boolean(a.featured)) || Number(b.id) - Number(a.id));
+    } else if (sortMode === 'title') {
+      list = [...list].sort((a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'es'));
+    }
+    return list;
+  }
+
+  function renderProjectCard(p) {
+    const isHidden = p.is_visible === false;
+    const techs = p.technologies || [];
+    const visibleTechs = techs.slice(0, 4);
+    const extraTechs = Math.max(0, techs.length - visibleTechs.length);
+    const hasCase = Boolean((p.content || '').trim());
+
+    return `
+      <article class="pf-card ${isHidden ? 'is-hidden' : ''}">
+        <div class="pf-card-media">
+          ${
+            p.image_url
+              ? `<img src="${esc(p.image_url)}" alt="${esc(p.title)}" loading="lazy">`
+              : `<div class="pf-card-placeholder">${icon('image', 24)}<span>Sin portada</span></div>`
+          }
+          <div class="pf-card-badges">
+            ${p.featured ? `<span class="os-pill os-pill--accent">${icon('starFilled', 11)} Destacado</span>` : ''}
+            ${isHidden ? `<span class="os-pill os-pill--warn">Oculto</span>` : `<span class="pf-status-dot" title="Visible en el sitio"></span>`}
+          </div>
+          <button type="button" class="pf-star-btn ${p.featured ? 'is-active' : ''}" data-proj-feat="${p.id}" title="${p.featured ? 'Quitar de destacados' : 'Marcar como destacado'}">
+            ${icon(p.featured ? 'starFilled' : 'star', 14)}
+          </button>
+        </div>
+
+        <div class="pf-card-body">
+          <div class="pf-card-meta">
+            ${p.category ? `<span class="pf-cat-label">${esc(p.category)}</span>` : `<span class="pf-cat-label is-empty">Sin categoría</span>`}
+            <span class="pf-date-label">${fmtDate(p.updated_at || p.created_at)}</span>
+          </div>
+          <h3 class="pf-card-title">${esc(p.title)}</h3>
+          <p class="pf-card-desc">${esc(p.description || '')}</p>
+
+          ${
+            visibleTechs.length
+              ? `<div class="pf-tech-row">
+                  ${visibleTechs.map((t) => `<span class="pf-tech-chip">${esc(t)}</span>`).join('')}
+                  ${extraTechs ? `<span class="pf-tech-chip is-more">+${extraTechs}</span>` : ''}
+                </div>`
+              : ''
+          }
+
+          <div class="pf-indicators">
+            ${hasCase ? `<span class="pf-ind-pill" title="Incluye caso de estudio">${icon('fileText', 11)} Caso</span>` : ''}
+            ${p.demo_url ? `<a class="pf-ind-pill is-link" href="${esc(p.demo_url)}" target="_blank" rel="noopener noreferrer">${icon('play', 10)} Demo</a>` : ''}
+            ${p.project_url ? `<a class="pf-ind-pill is-link" href="${esc(p.project_url)}" target="_blank" rel="noopener noreferrer">${icon('globe', 11)} Sitio</a>` : ''}
+            ${p.github_url ? `<a class="pf-ind-pill is-link" href="${esc(p.github_url)}" target="_blank" rel="noopener noreferrer">${icon('github', 11)} Repo</a>` : ''}
+          </div>
+        </div>
+
+        <div class="pf-card-foot">
+          <a href="/proyecto.html?id=${p.id}" target="_blank" rel="noopener noreferrer" class="os-btn os-btn-ghost os-btn-sm" title="Ver página pública">${icon('eye', 13)}</a>
+          <button type="button" class="os-btn os-btn-sm" data-proj-vis="${p.id}" data-next="${isHidden ? '1' : '0'}">${isHidden ? 'Publicar' : 'Ocultar'}</button>
+          <button type="button" class="os-btn os-btn-sm" data-proj-dup="${p.id}" title="Duplicar como borrador">Duplicar</button>
+          <button type="button" class="os-btn os-btn-accent os-btn-sm" data-proj-edit="${p.id}">Editar</button>
+          <button type="button" class="os-btn os-btn-danger os-btn-sm" data-proj-del="${p.id}" title="Eliminar">${icon('trash', 13)}</button>
+        </div>
+      </article>
+    `;
+  }
+
+  function renderProjectRow(p) {
+    const isHidden = p.is_visible === false;
+    const techs = (p.technologies || []).slice(0, 3);
+    return `
+      <div class="os-list-row pf-list-row ${isHidden ? 'is-hidden' : ''}">
+        <div style="display:flex;align-items:center;gap:14px;min-width:0;flex:1;">
+          ${
+            p.image_url
+              ? `<img src="${esc(p.image_url)}" alt="${esc(p.title)}" class="pf-row-thumb" loading="lazy">`
+              : `<div class="pf-row-thumb pf-row-thumb--empty">${icon('image', 16)}</div>`
+          }
+          <div style="min-width:0;flex:1;">
+            <div style="font-weight:700;font-size:14px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span>${esc(p.title)}</span>
+              ${p.category ? `<span class="os-pill">${esc(p.category)}</span>` : ''}
+              ${p.featured ? `<span class="os-pill os-pill--accent">${icon('starFilled', 10)} Destacado</span>` : ''}
+              ${isHidden ? `<span class="os-pill os-pill--warn">Oculto</span>` : ''}
+            </div>
+            <div style="font-size:12.5px;color:var(--os-text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:540px;margin-top:2px;">${esc(p.description)}</div>
+            ${
+              techs.length
+                ? `<div class="pf-tech-row" style="margin-top:6px;">${techs.map((t) => `<span class="pf-tech-chip">${esc(t)}</span>`).join('')}</div>`
+                : ''
+            }
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <button type="button" class="os-btn os-btn-ghost os-btn-sm" data-proj-feat="${p.id}" title="${p.featured ? 'Quitar destacado' : 'Destacar'}">${icon(p.featured ? 'starFilled' : 'star', 13)}</button>
+          <a href="/proyecto.html?id=${p.id}" target="_blank" rel="noopener noreferrer" class="os-btn os-btn-ghost os-btn-sm" title="Ver en el sitio">${icon('eye', 13)}</a>
+          <button type="button" class="os-btn os-btn-sm" data-proj-vis="${p.id}" data-next="${isHidden ? '1' : '0'}">${isHidden ? 'Publicar' : 'Ocultar'}</button>
+          <button type="button" class="os-btn os-btn-sm" data-proj-dup="${p.id}">Duplicar</button>
+          <button type="button" class="os-btn os-btn-accent os-btn-sm" data-proj-edit="${p.id}">Editar</button>
+          <button type="button" class="os-btn os-btn-danger os-btn-sm" data-proj-del="${p.id}">${icon('trash', 13)}</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function render() {
+    const total = cache.length;
+    const visibleCount = cache.filter((p) => p.is_visible !== false).length;
+    const featuredCount = cache.filter((p) => p.featured).length;
+    const hiddenCount = cache.filter((p) => p.is_visible === false).length;
+    const categories = Array.from(new Set(cache.map((p) => (p.category || '').trim()).filter(Boolean))).sort();
+    const filtered = getFilteredProjects();
+
     container.innerHTML = `
-      <h2 style="margin:0 0 16px;font-size:19px;">Proyectos (${cache.length})</h2>
-      ${
-        cache.length
-          ? cache
-              .map(
-                (p) => `
-              <div class="os-list-row ${p.is_visible === false ? 'is-hidden' : ''}">
-                <div style="display:flex;align-items:center;gap:14px;min-width:0;flex:1;">
-                  ${p.image_url ? `<img src="${esc(p.image_url)}" style="width:58px;height:42px;object-fit:cover;border-radius:7px;border:1px solid var(--os-border);">` : ''}
-                  <div style="min-width:0;">
-                    <div style="font-weight:700;font-size:14px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                      ${esc(p.title)}
-                      ${p.featured ? `<span class="os-pill os-pill--accent">Destacado</span>` : ''}
-                      ${p.is_visible === false ? `<span class="os-pill os-pill--warn">Oculto</span>` : ''}
-                    </div>
-                    <div style="font-size:12.5px;color:var(--os-text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:520px;">${esc(p.description)}</div>
-                  </div>
-                </div>
-                <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button type="button" class="os-btn os-btn-sm" data-proj-vis="${p.id}" data-next="${p.is_visible === false ? '1' : '0'}">${p.is_visible === false ? 'Mostrar' : 'Ocultar'}</button>
-                  <button type="button" class="os-btn os-btn-sm" data-proj-edit="${p.id}">Editar</button>
-                  <button type="button" class="os-btn os-btn-danger os-btn-sm" data-proj-del="${p.id}">Borrar</button>
+      <div class="pf-shell">
+        <div class="pf-header">
+          <div>
+            <h2 class="pf-title">Trabajos y Proyectos</h2>
+            <p class="pf-subtitle">Gestioná los proyectos publicados en <strong>Trabajos seleccionados</strong> y sus casos de estudio completos.</p>
+          </div>
+        </div>
+
+        <div class="pf-stats-row">
+          <button type="button" class="pf-stat-card ${statusFilter === 'all' ? 'is-active' : ''}" data-pf-status="all">
+            <span class="pf-stat-val">${total}</span>
+            <span class="pf-stat-lbl">Total cargados</span>
+          </button>
+          <button type="button" class="pf-stat-card ${statusFilter === 'visible' ? 'is-active' : ''}" data-pf-status="visible">
+            <span class="pf-stat-val is-accent">${visibleCount}</span>
+            <span class="pf-stat-lbl">Publicados</span>
+          </button>
+          <button type="button" class="pf-stat-card ${statusFilter === 'featured' ? 'is-active' : ''}" data-pf-status="featured">
+            <span class="pf-stat-val is-blue">${featuredCount}</span>
+            <span class="pf-stat-lbl">Destacados</span>
+          </button>
+          <button type="button" class="pf-stat-card ${statusFilter === 'hidden' ? 'is-active' : ''}" data-pf-status="hidden">
+            <span class="pf-stat-val is-warn">${hiddenCount}</span>
+            <span class="pf-stat-lbl">Borradores / Ocultos</span>
+          </button>
+        </div>
+
+        <div class="pf-toolbar">
+          <div class="pf-search-wrap">
+            ${icon('search', 14)}
+            <input type="search" class="os-input pf-search-input" id="pf-search" value="${esc(searchQuery)}" placeholder="Buscar por título, categoría o tecnología…">
+          </div>
+          <div class="pf-toolbar-controls">
+            <select class="os-input pf-select" id="pf-cat-filter" aria-label="Filtrar por categoría">
+              <option value="all">Todas las categorías</option>
+              ${categories.map((c) => `<option value="${esc(c)}" ${categoryFilter === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+            </select>
+            <select class="os-input pf-select" id="pf-sort" aria-label="Ordenar proyectos">
+              <option value="recent" ${sortMode === 'recent' ? 'selected' : ''}>Más recientes</option>
+              <option value="featured" ${sortMode === 'featured' ? 'selected' : ''}>Destacados primero</option>
+              <option value="title" ${sortMode === 'title' ? 'selected' : ''}>Alfabético (A-Z)</option>
+            </select>
+            <div class="pf-view-toggle" role="group" aria-label="Modo de vista">
+              <button type="button" class="pf-vt-btn ${viewMode === 'grid' ? 'is-active' : ''}" data-pf-view="grid" title="Vista tarjetas">${icon('grid', 14)}</button>
+              <button type="button" class="pf-vt-btn ${viewMode === 'list' ? 'is-active' : ''}" data-pf-view="list" title="Vista lista">${icon('list', 14)}</button>
+            </div>
+          </div>
+        </div>
+
+        ${
+          filtered.length
+            ? viewMode === 'grid'
+              ? `<div class="pf-grid">${filtered.map(renderProjectCard).join('')}</div>`
+              : `<div class="pf-list">${filtered.map(renderProjectRow).join('')}</div>`
+            : `<div class="pf-empty">
+                <div class="pf-empty-ico">${icon('layers', 26)}</div>
+                <h3>${cache.length ? 'No hay trabajos que coincidan con el filtro' : 'Todavía no cargaste trabajos'}</h3>
+                <p>${cache.length ? 'Probá limpiando la búsqueda o cambiando de categoría.' : 'Subí tu primer proyecto con portada, stack tecnológico y caso de estudio.'}</p>
+                <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
+                  ${
+                    cache.length
+                      ? `<button type="button" class="os-btn os-btn-sm" id="pf-clear-filters">Limpiar filtros</button>`
+                      : ''
+                  }
+                  <button type="button" class="os-btn os-btn-accent os-btn-sm" id="pf-empty-new">${icon('plus', 14)} Subir nuevo trabajo</button>
                 </div>
               </div>`
-              )
-              .join('')
-          : `<p style="color:var(--os-text-3);">No hay proyectos cargados.</p>`
-      }
+        }
+      </div>
     `;
 
-    container.querySelectorAll('[data-proj-vis]').forEach((b) => {
-      b.onclick = async () => {
-        await api('/api/toggle-project-visibility', {
-          method: 'PATCH',
-          body: { id: Number(b.dataset.projVis), is_visible: b.dataset.next === '1' },
-        });
-        toast('Visibilidad actualizada');
-        load();
+    // Wire filters & controls
+    container.querySelectorAll('[data-pf-status]').forEach((b) => {
+      b.onclick = () => {
+        statusFilter = b.dataset.pfStatus;
+        render();
       };
     });
+    const searchInput = document.getElementById('pf-search');
+    if (searchInput) {
+      searchInput.oninput = (e) => {
+        searchQuery = e.target.value;
+        const pos = e.target.selectionStart;
+        render();
+        const nextInput = document.getElementById('pf-search');
+        if (nextInput) {
+          nextInput.focus();
+          nextInput.setSelectionRange(pos, pos);
+        }
+      };
+    }
+    document.getElementById('pf-cat-filter')?.addEventListener('change', (e) => {
+      categoryFilter = e.target.value;
+      render();
+    });
+    document.getElementById('pf-sort')?.addEventListener('change', (e) => {
+      sortMode = e.target.value;
+      render();
+    });
+    container.querySelectorAll('[data-pf-view]').forEach((b) => {
+      b.onclick = () => {
+        viewMode = b.dataset.pfView;
+        localStorage.setItem('admin_projects_view_mode', viewMode);
+        render();
+      };
+    });
+    document.getElementById('pf-clear-filters')?.addEventListener('click', () => {
+      searchQuery = '';
+      statusFilter = 'all';
+      categoryFilter = 'all';
+      render();
+    });
+    document.getElementById('pf-empty-new')?.addEventListener('click', () => openProjectForm());
+
+    // Wire item actions
+    container.querySelectorAll('[data-proj-feat]').forEach((b) => {
+      b.onclick = () => {
+        const proj = cache.find((x) => x.id === Number(b.dataset.projFeat));
+        if (!proj) return;
+        withLoading(b, async () => {
+          await api('/api/update-project', {
+            method: 'PUT',
+            body: {
+              id: proj.id,
+              title: proj.title,
+              category: proj.category || '',
+              description: proj.description,
+              technologies: proj.technologies || [],
+              image_url: proj.image_url || '',
+              demo_url: proj.demo_url || '',
+              project_url: proj.project_url || '',
+              github_url: proj.github_url || '',
+              content: proj.content || '',
+              featured: !proj.featured,
+              is_visible: proj.is_visible !== false,
+            },
+          });
+          toast(!proj.featured ? 'Marcado como destacado' : 'Quitado de destacados');
+          await load();
+        });
+      };
+    });
+
+    container.querySelectorAll('[data-proj-vis]').forEach((b) => {
+      b.onclick = () =>
+        withLoading(b, async () => {
+          const nextVis = b.dataset.next === '1';
+          await api('/api/toggle-project-visibility', {
+            method: 'PATCH',
+            body: { id: Number(b.dataset.projVis), is_visible: nextVis },
+          });
+          toast(nextVis ? 'Proyecto publicado en el sitio' : 'Proyecto ocultado');
+          await load();
+        });
+    });
+
+    container.querySelectorAll('[data-proj-dup]').forEach((b) => {
+      b.onclick = () => {
+        const proj = cache.find((x) => x.id === Number(b.dataset.projDup));
+        if (!proj) return;
+        withLoading(b, async () => {
+          await api('/api/create-project', {
+            method: 'POST',
+            body: {
+              title: `${proj.title} (copia)`,
+              category: proj.category || '',
+              description: proj.description,
+              technologies: proj.technologies || [],
+              image_url: proj.image_url || '',
+              demo_url: proj.demo_url || '',
+              project_url: proj.project_url || '',
+              github_url: proj.github_url || '',
+              content: proj.content || '',
+              featured: false,
+              is_visible: false,
+            },
+          });
+          toast('Copia creada como borrador oculto');
+          await load();
+        });
+      };
+    });
+
     container.querySelectorAll('[data-proj-edit]').forEach((b) => {
       b.onclick = () => openProjectForm(cache.find((x) => x.id === Number(b.dataset.projEdit)));
     });
+
     container.querySelectorAll('[data-proj-del]').forEach((b) => {
-      b.onclick = async () => {
-        if (!confirm('¿Eliminar este proyecto?')) return;
-        await api('/api/delete-project', { method: 'DELETE', body: { id: Number(b.dataset.projDel) } });
-        toast('Proyecto eliminado');
-        load();
+      b.onclick = () => {
+        const proj = cache.find((x) => x.id === Number(b.dataset.projDel));
+        if (!confirm(`¿Eliminar permanentemente "${proj?.title || 'este proyecto'}"?`)) return;
+        withLoading(b, async () => {
+          await api('/api/delete-project', { method: 'DELETE', body: { id: Number(b.dataset.projDel) } });
+          toast('Proyecto eliminado');
+          await load();
+        });
       };
     });
   }
 
+  async function load() {
+    if (!cache.length) container.innerHTML = renderSkeleton('list');
+    const { projects } = await api('/api/get-projects?include_hidden=true');
+    cache = projects || [];
+    render();
+  }
+
   function openProjectForm(p = null) {
+    let techList = Array.isArray(p?.technologies) ? [...p.technologies] : [];
+    let editorMode = 'write'; // write | split | preview
+    const existingCats = Array.from(
+      new Set([...CATEGORY_PRESETS, ...cache.map((x) => (x.category || '').trim()).filter(Boolean)])
+    );
+
     openModal({
-      title: p ? 'Editar proyecto' : 'Nuevo proyecto',
+      title: p ? `Editar trabajo · ${p.title}` : 'Subir nuevo trabajo realizado',
       wide: true,
       body: `
-        <div class="os-grid-2">
-          <div class="os-field"><label>Título *</label><input class="os-input" id="pf-title" value="${esc(p?.title || '')}"></div>
-          <div class="os-field"><label>Categoría</label><input class="os-input" id="pf-cat" value="${esc(p?.category || '')}" placeholder="UX/UI · Branding"></div>
-        </div>
-        <div class="os-field"><label>Resumen corto *</label><textarea class="os-textarea" id="pf-desc" rows="2">${esc(p?.description || '')}</textarea></div>
-        <div class="os-grid-2">
-          <div class="os-field"><label>Tecnologías (coma)</label><input class="os-input" id="pf-tech" value="${esc((p?.technologies || []).join(', '))}"></div>
-          <div class="os-field">
-            <label>Portada (URL o subir imagen)</label>
-            <div style="display:flex;gap:6px;">
-              <input class="os-input" id="pf-img" value="${esc(p?.image_url || '')}">
-              <button type="button" class="os-btn os-btn-sm" id="pf-upload">${icon('upload', 13)} Subir</button>
+        <div class="pf-studio" id="pf-studio-root">
+          <!-- Cover Dropzone + Live Card Preview -->
+          <div class="pf-studio-top">
+            <div class="pf-dropzone-wrap">
+              <div class="pf-section-lbl">Portada del proyecto</div>
+              <div class="pf-dropzone ${p?.image_url ? 'has-img' : ''}" id="pf-dropzone" tabindex="0">
+                <img id="pf-cover-preview" src="${esc(p?.image_url || '')}" alt="Vista previa de portada" style="${p?.image_url ? '' : 'display:none;'}">
+                <div class="pf-dropzone-empty" id="pf-dropzone-empty" style="${p?.image_url ? 'display:none;' : ''}">
+                  ${icon('upload', 22)}
+                  <strong>Arrastrá una imagen, hacé clic o pegá (Ctrl+V)</strong>
+                  <span>PNG, JPG, WebP o GIF · Se sube directo a R2</span>
+                </div>
+                <div class="pf-dropzone-overlay">
+                  <button type="button" class="os-btn os-btn-sm" id="pf-crop-img" style="${p?.image_url ? '' : 'display:none;'}">${icon('grid', 13)} Recortar</button>
+                  <button type="button" class="os-btn os-btn-sm" id="pf-upload">${icon('upload', 13)} ${p?.image_url ? 'Cambiar' : 'Elegir archivo'}</button>
+                  <button type="button" class="os-btn os-btn-danger os-btn-sm" id="pf-clear-img" style="${p?.image_url ? '' : 'display:none;'}">Quitar</button>
+                </div>
+                <div class="pf-upload-progress" id="pf-upload-progress" style="display:none;">
+                  <span class="os-spinner"></span> Subiendo a R2…
+                </div>
+              </div>
+              <input class="os-input pf-url-subinput" id="pf-img" value="${esc(p?.image_url || '')}" placeholder="O pegá una URL de imagen (https://… o /imag/…)">
+            </div>
+
+            <div class="pf-live-preview-wrap">
+              <div class="pf-section-lbl">Vista previa en el portfolio</div>
+              <div class="pf-mini-card" id="pf-live-card">
+                <div class="pf-mini-thumb" id="pf-live-thumb"></div>
+                <div class="pf-mini-cat" id="pf-live-cat"></div>
+                <div class="pf-mini-title" id="pf-live-title"></div>
+                <div class="pf-mini-desc" id="pf-live-desc"></div>
+                <div class="pf-mini-techs" id="pf-live-techs"></div>
+              </div>
             </div>
           </div>
-        </div>
-        <div class="os-grid-3">
-          <div class="os-field"><label>Demo URL</label><input class="os-input" id="pf-demo" value="${esc(p?.demo_url || '')}"></div>
-          <div class="os-field"><label>Sitio URL</label><input class="os-input" id="pf-url" value="${esc(p?.project_url || '')}"></div>
-          <div class="os-field"><label>GitHub URL</label><input class="os-input" id="pf-gh" value="${esc(p?.github_url || '')}"></div>
-        </div>
-        <div class="os-field"><label>Caso de estudio (Markdown)</label><textarea class="os-textarea" id="pf-content" rows="7">${esc(p?.content || '')}</textarea></div>
-        <div style="display:flex;gap:18px;">
-          <label style="display:flex;align-items:center;gap:6px;font-size:13px;"><input type="checkbox" id="pf-feat" ${p?.featured ? 'checked' : ''}> Destacado</label>
-          <label style="display:flex;align-items:center;gap:6px;font-size:13px;"><input type="checkbox" id="pf-vis" ${p ? (p.is_visible !== false ? 'checked' : '') : 'checked'}> Visible en el sitio</label>
+
+          <!-- Core info -->
+          <div class="os-grid-2">
+            <div class="os-field">
+              <label>Título del trabajo *</label>
+              <input class="os-input" id="pf-title" value="${esc(p?.title || '')}" placeholder="Ej: LlegaRápido — App de logística urbana">
+            </div>
+            <div class="os-field">
+              <label>Categoría</label>
+              <input class="os-input" id="pf-cat" value="${esc(p?.category || '')}" placeholder="Ej: UX/UI · Desarrollo Web">
+              <div class="pf-chip-suggestions" id="pf-cat-presets">
+                ${existingCats.slice(0, 7).map((c) => `<button type="button" class="pf-sugg-chip" data-cat-pick="${esc(c)}">${esc(c)}</button>`).join('')}
+              </div>
+            </div>
+          </div>
+
+          <div class="os-field">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <label style="margin:0;">Resumen corto *</label>
+              <span class="pf-char-counter" id="pf-desc-counter">0 caracteres</span>
+            </div>
+            <textarea class="os-textarea" id="pf-desc" rows="2" placeholder="Una o dos líneas claras contando qué hiciste y qué problema resuelve…">${esc(p?.description || '')}</textarea>
+          </div>
+
+          <!-- Interactive Tech Chips -->
+          <div class="os-field">
+            <label>Tecnologías y herramientas</label>
+            <div class="pf-tags-box" id="pf-tags-box">
+              <div class="pf-tags-list" id="pf-tags-list"></div>
+              <input type="text" class="pf-tags-input" id="pf-tech-input" placeholder="Escribí una tecnología y presioná Enter…">
+            </div>
+            <div class="pf-chip-suggestions" id="pf-tech-suggestions"></div>
+          </div>
+
+          <!-- Links -->
+          <div class="os-grid-3">
+            <div class="os-field">
+              <label>${icon('play', 12)} Demo en vivo</label>
+              <div class="pf-link-field">
+                <input class="os-input" id="pf-demo" value="${esc(p?.demo_url || '')}" placeholder="https://demo.ejemplo.com">
+                <button type="button" class="os-btn os-btn-ghost os-btn-sm pf-test-url" data-test-input="pf-demo" title="Abrir enlace">${icon('external', 12)}</button>
+              </div>
+            </div>
+            <div class="os-field">
+              <label>${icon('globe', 12)} Sitio web</label>
+              <div class="pf-link-field">
+                <input class="os-input" id="pf-url" value="${esc(p?.project_url || '')}" placeholder="https://proyecto.com">
+                <button type="button" class="os-btn os-btn-ghost os-btn-sm pf-test-url" data-test-input="pf-url" title="Abrir enlace">${icon('external', 12)}</button>
+              </div>
+            </div>
+            <div class="os-field">
+              <label>${icon('github', 12)} Repositorio GitHub</label>
+              <div class="pf-link-field">
+                <input class="os-input" id="pf-gh" value="${esc(p?.github_url || '')}" placeholder="https://github.com/…">
+                <button type="button" class="os-btn os-btn-ghost os-btn-sm pf-test-url" data-test-input="pf-gh" title="Abrir enlace">${icon('external', 12)}</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Markdown Case Study Studio -->
+          <div class="os-field">
+            <div class="pf-md-head">
+              <label style="margin:0;">Caso de estudio (Markdown)</label>
+              <div class="pf-md-modes">
+                <button type="button" class="pf-mode-btn is-active" data-md-mode="write">Escribir</button>
+                <button type="button" class="pf-mode-btn" data-md-mode="split">Dividido</button>
+                <button type="button" class="pf-mode-btn" data-md-mode="preview">Vista previa</button>
+              </div>
+            </div>
+            <div class="pf-md-toolbar">
+              <button type="button" class="pf-tb-btn" data-md-act="h2" title="Título H2">H2</button>
+              <button type="button" class="pf-tb-btn" data-md-act="h3" title="Subtítulo H3">H3</button>
+              <button type="button" class="pf-tb-btn" data-md-act="bold" title="Negrita"><strong>B</strong></button>
+              <button type="button" class="pf-tb-btn" data-md-act="italic" title="Cursiva"><em>I</em></button>
+              <button type="button" class="pf-tb-btn" data-md-act="list" title="Lista">${icon('list', 13)}</button>
+              <button type="button" class="pf-tb-btn" data-md-act="quote" title="Cita destacada">${icon('quote', 13)}</button>
+              <button type="button" class="pf-tb-btn" data-md-act="code" title="Código">${icon('code', 13)}</button>
+              <button type="button" class="pf-tb-btn" data-md-act="link" title="Insertar enlace">${icon('external', 13)}</button>
+              <span class="pf-tb-sep"></span>
+              <button type="button" class="pf-tb-btn is-accent" id="pf-md-upload-img" title="Subir imagen a R2 e insertar">${icon('image', 13)} Insertar imagen</button>
+              <button type="button" class="pf-tb-btn" id="pf-md-template" title="Insertar estructura recomendada">${icon('sparkles', 13)} Plantilla</button>
+            </div>
+            <div class="pf-md-workspace mode-write" id="pf-md-workspace">
+              <textarea class="os-textarea pf-md-textarea" id="pf-content" rows="9" placeholder="Contá el contexto, el proceso, capturas y resultados del proyecto usando Markdown…">${esc(p?.content || '')}</textarea>
+              <div class="pf-md-preview" id="pf-md-preview"></div>
+            </div>
+            <div class="pf-md-foot">
+              <span id="pf-md-stats">0 palabras · 1 min de lectura</span>
+              <span>Podés subir múltiples capturas dentro del caso de estudio</span>
+            </div>
+          </div>
+
+          <!-- Publish options -->
+          <div class="pf-publish-bar">
+            <label class="pf-switch-card">
+              <input type="checkbox" id="pf-feat" ${p?.featured ? 'checked' : ''}>
+              <span>
+                <strong>Destacado en inicio</strong>
+                <small>Aparece con prioridad e insignia en la página principal</small>
+              </span>
+            </label>
+            <label class="pf-switch-card">
+              <input type="checkbox" id="pf-vis" ${p ? (p.is_visible !== false ? 'checked' : '') : 'checked'}>
+              <span>
+                <strong>Visible en el sitio público</strong>
+                <small>Desactivalo si querés guardarlo como borrador privado</small>
+              </span>
+            </label>
+          </div>
         </div>
       `,
-      confirmText: p ? 'Guardar cambios' : 'Crear proyecto',
+      confirmText: p ? 'Guardar cambios' : 'Publicar trabajo',
       onOpen: () => {
-        document.getElementById('pf-upload').onclick = () =>
-          pickImage(async (file) => {
-            toast('Subiendo imagen…');
-            const url = await uploadImageR2(file);
-            document.getElementById('pf-img').value = url;
-            toast('Imagen subida');
+        const titleEl = document.getElementById('pf-title');
+        const catEl = document.getElementById('pf-cat');
+        const descEl = document.getElementById('pf-desc');
+        const imgEl = document.getElementById('pf-img');
+        const contentEl = document.getElementById('pf-content');
+        const dropzone = document.getElementById('pf-dropzone');
+        const coverPreview = document.getElementById('pf-cover-preview');
+        const dropEmpty = document.getElementById('pf-dropzone-empty');
+        const cropImgBtn = document.getElementById('pf-crop-img');
+        const clearImgBtn = document.getElementById('pf-clear-img');
+        const uploadProg = document.getElementById('pf-upload-progress');
+        const tagsListEl = document.getElementById('pf-tags-list');
+        const techInput = document.getElementById('pf-tech-input');
+        const techSuggEl = document.getElementById('pf-tech-suggestions');
+        const mdPreview = document.getElementById('pf-md-preview');
+        const mdStats = document.getElementById('pf-md-stats');
+        const mdWorkspace = document.getElementById('pf-md-workspace');
+
+        function syncCover(url) {
+          const clean = (url || '').trim();
+          if (clean) {
+            coverPreview.src = clean;
+            coverPreview.style.display = '';
+            dropEmpty.style.display = 'none';
+            cropImgBtn.style.display = '';
+            clearImgBtn.style.display = '';
+            dropzone.classList.add('has-img');
+          } else {
+            coverPreview.removeAttribute('src');
+            coverPreview.style.display = 'none';
+            dropEmpty.style.display = '';
+            cropImgBtn.style.display = 'none';
+            clearImgBtn.style.display = 'none';
+            dropzone.classList.remove('has-img');
+          }
+          syncLiveCard();
+        }
+
+        function syncLiveCard() {
+          const titleVal = titleEl.value.trim() || 'Título del proyecto';
+          const catVal = catEl.value.trim() || 'CATEGORÍA';
+          const descVal = descEl.value.trim() || 'Acá se verá el resumen corto de tu trabajo en la grilla pública.';
+          const imgVal = imgEl.value.trim();
+
+          const thumbEl = document.getElementById('pf-live-thumb');
+          thumbEl.innerHTML = imgVal
+            ? `<img src="${esc(imgVal)}" alt="">`
+            : `<span>Sin portada</span>`;
+          document.getElementById('pf-live-cat').textContent = catVal;
+          document.getElementById('pf-live-title').textContent = titleVal;
+          document.getElementById('pf-live-desc').textContent = descVal;
+          document.getElementById('pf-live-techs').innerHTML = techList
+            .slice(0, 4)
+            .map((t) => `<span class="pf-tech-chip">${esc(t)}</span>`)
+            .join('');
+
+          const len = descEl.value.trim().length;
+          const counter = document.getElementById('pf-desc-counter');
+          counter.textContent = `${len} caracteres${len > 180 ? ' (ideal ≤ 180)' : ''}`;
+          counter.classList.toggle('is-warn', len > 180);
+        }
+
+        function renderTechChips() {
+          tagsListEl.innerHTML = techList
+            .map(
+              (t, idx) =>
+                `<span class="pf-tag-pill">${esc(t)}<button type="button" data-rm-tech="${idx}" aria-label="Quitar ${esc(t)}">×</button></span>`
+            )
+            .join('');
+          tagsListEl.querySelectorAll('[data-rm-tech]').forEach((btn) => {
+            btn.onclick = () => {
+              techList.splice(Number(btn.dataset.rmTech), 1);
+              renderTechChips();
+              syncLiveCard();
+            };
           });
+
+          const lowerSet = new Set(techList.map((t) => t.toLowerCase()));
+          const remaining = TECH_SUGGESTIONS.filter((s) => !lowerSet.has(s.toLowerCase())).slice(0, 10);
+          techSuggEl.innerHTML = remaining
+            .map((s) => `<button type="button" class="pf-sugg-chip" data-add-tech="${esc(s)}">+ ${esc(s)}</button>`)
+            .join('');
+          techSuggEl.querySelectorAll('[data-add-tech]').forEach((btn) => {
+            btn.onclick = () => addTech(btn.dataset.addTech);
+          });
+        }
+
+        function addTech(raw) {
+          const items = String(raw || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          let changed = false;
+          for (const item of items) {
+            if (!techList.some((x) => x.toLowerCase() === item.toLowerCase())) {
+              techList.push(item);
+              changed = true;
+            }
+          }
+          if (changed) {
+            renderTechChips();
+            syncLiveCard();
+          }
+        }
+
+        async function uploadCoverToR2(file) {
+          uploadProg.style.display = 'flex';
+          try {
+            const url = await uploadImageR2(file);
+            imgEl.value = url;
+            syncCover(url);
+            toast('Portada subida a R2');
+          } catch (err) {
+            toast(err.message || 'Error al subir imagen', 'err');
+            throw err;
+          } finally {
+            uploadProg.style.display = 'none';
+          }
+        }
+
+        function handleCoverFile(file) {
+          if (!file || !file.type.startsWith('image/')) {
+            toast('Seleccioná un archivo de imagen válido', 'err');
+            return;
+          }
+          openBannerCropper({
+            file,
+            onApply: uploadCoverToR2,
+            onUseOriginal: uploadCoverToR2,
+          });
+        }
+
+        // Upload, Crop & Drag/Drop & Paste
+        cropImgBtn.onclick = (e) => {
+          e.stopPropagation();
+          const currentUrl = imgEl.value.trim();
+          if (!currentUrl) return;
+          openBannerCropper({
+            src: currentUrl,
+            onApply: uploadCoverToR2,
+          });
+        };
+        document.getElementById('pf-upload').onclick = (e) => {
+          e.stopPropagation();
+          pickImage(handleCoverFile);
+        };
+        dropzone.onclick = (e) => {
+          if (e.target.closest('button')) return;
+          pickImage(handleCoverFile);
+        };
+        clearImgBtn.onclick = (e) => {
+          e.stopPropagation();
+          imgEl.value = '';
+          syncCover('');
+        };
+        ['dragenter', 'dragover'].forEach((ev) => {
+          dropzone.addEventListener(ev, (e) => {
+            e.preventDefault();
+            dropzone.classList.add('is-dragover');
+          });
+        });
+        ['dragleave', 'drop'].forEach((ev) => {
+          dropzone.addEventListener(ev, (e) => {
+            e.preventDefault();
+            dropzone.classList.remove('is-dragover');
+          });
+        });
+        dropzone.addEventListener('drop', (e) => {
+          const file = e.dataTransfer?.files?.[0];
+          if (file) handleCoverFile(file);
+        });
+        document.getElementById('pf-studio-root').addEventListener('paste', (e) => {
+          const items = e.clipboardData?.items || [];
+          for (const item of items) {
+            if (item.type && item.type.startsWith('image/')) {
+              const file = item.getAsFile();
+              if (!file) continue;
+              e.preventDefault();
+              if (document.activeElement === contentEl) {
+                (async () => {
+                  toast('Subiendo imagen pegada…');
+                  try {
+                    const url = await uploadImageR2(file);
+                    insertAtCursor(contentEl, `\n![Captura del proyecto](${url})\n`);
+                    toast('Imagen insertada en el caso de estudio');
+                  } catch (err) {
+                    toast(err.message || 'No se pudo subir la imagen', 'err');
+                  }
+                })();
+              } else {
+                handleCoverFile(file);
+              }
+              break;
+            }
+          }
+        });
+
+        // Tech input
+        techInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ',') {
+            e.preventDefault();
+            addTech(techInput.value);
+            techInput.value = '';
+          } else if (e.key === 'Backspace' && !techInput.value && techList.length) {
+            techList.pop();
+            renderTechChips();
+            syncLiveCard();
+          }
+        });
+        techInput.addEventListener('blur', () => {
+          if (techInput.value.trim()) {
+            addTech(techInput.value);
+            techInput.value = '';
+          }
+        });
+        document.getElementById('pf-tags-box').onclick = () => techInput.focus();
+
+        // Category presets
+        document.querySelectorAll('[data-cat-pick]').forEach((btn) => {
+          btn.onclick = () => {
+            catEl.value = btn.dataset.catPick;
+            syncLiveCard();
+          };
+        });
+
+        // Test URL buttons
+        document.querySelectorAll('.pf-test-url').forEach((btn) => {
+          btn.onclick = () => {
+            const val = document.getElementById(btn.dataset.testInput)?.value.trim();
+            if (!val) {
+              toast('Ingresá una URL primero', 'err');
+              return;
+            }
+            if (!isValidOptionalUrl(val)) {
+              toast('La URL debe empezar con https://, http:// o /', 'err');
+              return;
+            }
+            window.open(val, '_blank', 'noopener,noreferrer');
+          };
+        });
+
+        // Markdown editor toolbar & live preview
+        function syncMarkdown() {
+          const text = contentEl.value;
+          const { words, mins } = wordAndReadStats(text);
+          mdStats.textContent = `${words} palabras · ${mins} min de lectura`;
+          if (editorMode !== 'write') {
+            mdPreview.innerHTML = renderMarkdownPreview(text);
+          }
+        }
+
+        document.querySelectorAll('[data-md-mode]').forEach((btn) => {
+          btn.onclick = () => {
+            editorMode = btn.dataset.mdMode;
+            document.querySelectorAll('[data-md-mode]').forEach((x) => x.classList.toggle('is-active', x === btn));
+            mdWorkspace.className = `pf-md-workspace mode-${editorMode}`;
+            syncMarkdown();
+          };
+        });
+
+        document.querySelectorAll('[data-md-act]').forEach((btn) => {
+          btn.onclick = () => {
+            const act = btn.dataset.mdAct;
+            if (act === 'h2') insertAtCursor(contentEl, '\n## ', '\n', 'Sección');
+            else if (act === 'h3') insertAtCursor(contentEl, '\n### ', '\n', 'Subtítulo');
+            else if (act === 'bold') insertAtCursor(contentEl, '**', '**', 'texto destacado');
+            else if (act === 'italic') insertAtCursor(contentEl, '*', '*', 'texto en cursiva');
+            else if (act === 'list') insertAtCursor(contentEl, '\n- ', '', 'Punto clave');
+            else if (act === 'quote') insertAtCursor(contentEl, '\n> ', '\n', 'Cita o resultado destacado');
+            else if (act === 'code') insertAtCursor(contentEl, '`', '`', 'código');
+            else if (act === 'link') insertAtCursor(contentEl, '[', '](https://)', 'texto del enlace');
+          };
+        });
+
+        document.getElementById('pf-md-upload-img').onclick = () =>
+          pickImage(async (file) => {
+            const btn = document.getElementById('pf-md-upload-img');
+            await withLoading(
+              btn,
+              async () => {
+                const url = await uploadImageR2(file);
+                const alt = file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ');
+                insertAtCursor(contentEl, `\n![${alt}](${url})\n`);
+                toast('Imagen insertada en el caso de estudio');
+              },
+              'Subiendo…'
+            );
+          });
+
+        document.getElementById('pf-md-template').onclick = () => {
+          if (contentEl.value.trim() && !confirm('¿Agregar la plantilla al final del texto actual?')) return;
+          contentEl.value = contentEl.value.trim()
+            ? `${contentEl.value.trim()}\n\n${CASE_STUDY_TEMPLATE}`
+            : CASE_STUDY_TEMPLATE;
+          contentEl.dispatchEvent(new Event('input', { bubbles: true }));
+          toast('Plantilla de caso de estudio insertada');
+        };
+
+        // Live sync bindings
+        titleEl.oninput = syncLiveCard;
+        catEl.oninput = syncLiveCard;
+        descEl.oninput = syncLiveCard;
+        imgEl.oninput = () => syncCover(imgEl.value);
+        contentEl.oninput = syncMarkdown;
+
+        renderTechChips();
+        syncCover(imgEl.value);
+        syncMarkdown();
       },
       onConfirm: async () => {
+        const techInput = document.getElementById('pf-tech-input');
+        if (techInput && techInput.value.trim()) {
+          techInput.value
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .forEach((item) => {
+              if (!techList.some((x) => x.toLowerCase() === item.toLowerCase())) techList.push(item);
+            });
+        }
+
         const payload = {
           title: document.getElementById('pf-title').value.trim(),
           category: document.getElementById('pf-cat').value.trim(),
           description: document.getElementById('pf-desc').value.trim(),
-          technologies: document.getElementById('pf-tech').value,
+          technologies: techList,
           image_url: document.getElementById('pf-img').value.trim(),
           demo_url: document.getElementById('pf-demo').value.trim(),
           project_url: document.getElementById('pf-url').value.trim(),
@@ -122,14 +1337,27 @@ export async function renderProjectsView(container, topbarRight, openModal) {
           featured: document.getElementById('pf-feat').checked,
           is_visible: document.getElementById('pf-vis').checked,
         };
+
         if (!payload.title || !payload.description) {
-          toast('Título y resumen son obligatorios', 'err');
+          toast('Título y resumen corto son obligatorios', 'err');
           return false;
         }
+        for (const [label, val] of [
+          ['Portada', payload.image_url],
+          ['Demo URL', payload.demo_url],
+          ['Sitio URL', payload.project_url],
+          ['GitHub URL', payload.github_url],
+        ]) {
+          if (!isValidOptionalUrl(val)) {
+            toast(`${label} no es una URL válida (usá https://… o /…)`, 'err');
+            return false;
+          }
+        }
+
         if (p) payload.id = p.id;
         await api(p ? '/api/update-project' : '/api/create-project', { method: p ? 'PUT' : 'POST', body: payload });
-        toast(p ? 'Proyecto actualizado' : 'Proyecto creado');
-        load();
+        toast(p ? 'Trabajo actualizado' : 'Trabajo creado');
+        await load();
         return true;
       },
     });
@@ -143,58 +1371,212 @@ export async function renderProjectsView(container, topbarRight, openModal) {
 
 const KNOWN_BRANDS = ['Club Don Bosco', 'TCL', 'Wampa', 'ZenFit', 'Puma', 'Patagonia'];
 
+const BRAND_LOGOS = {
+  'Club Don Bosco': '/imag/brands/club-don-bosco.png',
+  TCL: '/imag/brands/tcl.svg',
+  Wampa: '/imag/brands/wampa.png',
+  ZenFit: '/imag/brands/zenfit.png',
+  Puma: '/imag/brands/puma.svg',
+  Patagonia: '/imag/brands/patagonia.png',
+};
+
+const BRAND_TAG_PRESETS = [
+  'DISEÑO · DESARROLLO',
+  'PLATAFORMA WEB · DISEÑO',
+  'PRODUCTO · UX/UI',
+  'DISEÑO · CONTENIDO',
+  'CONTENIDO · MARCA',
+  'DISEÑO · MARCA',
+];
+
+function isBrandWorkDraft(b) {
+  const txt = `${b?.title || ''} ${b?.description || ''}`;
+  return /\[(?:COMPLETAR|TÍTULO)/i.test(txt);
+}
+
 export async function renderBrandsView(container, topbarRight, openModal) {
   let cache = [];
-  topbarRight.innerHTML = `<button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-new-brand">+ Nuevo trabajo</button>`;
+  let activeBrand = 'all';
+  let searchQuery = '';
 
-  async function load() {
-    const res = await api('/api/get-brand-works');
-    cache = res.works || res.brand_works || [];
-    container.innerHTML = `
-      <h2 style="margin:0 0 6px;font-size:19px;">Trabajos por Marca (${cache.length})</h2>
-      <p style="margin:0 0 16px;font-size:12.5px;color:var(--os-text-3);">Estos trabajos aparecen al hacer clic en cada logo de <strong>Marcas con las que trabajé</strong> en la página inicial.</p>
-      ${
-        cache.length
-          ? cache
-              .map(
-                (b) => `
-              <div class="os-list-row">
-                <div style="min-width:0;flex:1;">
-                  <div style="font-weight:700;font-size:14px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                    <span class="os-pill os-pill--accent">${esc(b.brand)}</span>
-                    <span>${esc(b.title)}</span>
-                    ${b.tag ? `<span class="os-pill">${esc(b.tag)}</span>` : ''}
-                  </div>
-                  <div style="font-size:12.5px;color:var(--os-text-2);margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:600px;">${esc(b.description || '')}</div>
-                  ${b.url ? `<div style="font-size:11.5px;color:var(--os-text-3);margin-top:2px;">${esc(b.url)}</div>` : ''}
-                </div>
-                <div style="display:flex;gap:6px;flex-shrink:0;">
-                  <button type="button" class="os-btn os-btn-sm" data-b-edit="${b.id}">Editar</button>
-                  <button type="button" class="os-btn os-btn-danger os-btn-sm" data-b-del="${b.id}">Borrar</button>
-                </div>
-              </div>`
-              )
-              .join('')
-          : `<p style="color:var(--os-text-3);">No hay trabajos de marca cargados.</p>`
+  topbarRight.innerHTML = `<button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-new-brand">${icon('plus', 14)} Nuevo trabajo</button>`;
+
+  function render() {
+    const allBrands = Array.from(new Set([...KNOWN_BRANDS, ...cache.map((b) => b.brand).filter(Boolean)]));
+    const countsByBrand = new Map();
+    for (const b of cache) {
+      countsByBrand.set(b.brand, (countsByBrand.get(b.brand) || 0) + 1);
+    }
+    const draftsCount = cache.filter(isBrandWorkDraft).length;
+
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = cache.filter((b) => {
+      if (activeBrand !== 'all' && b.brand !== activeBrand) return false;
+      if (q) {
+        const hay = `${b.brand} ${b.title} ${b.tag || ''} ${b.description || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
       }
+      return true;
+    });
+
+    container.innerHTML = `
+      <div class="pf-shell">
+        <div class="pf-header">
+          <div>
+            <h2 class="pf-title">Trabajos por Marca (${cache.length})</h2>
+            <p class="pf-subtitle">Se muestran al hacer clic en cada logo de <strong>Marcas con las que trabajé</strong> en la página inicial.${draftsCount ? ` <span class="os-pill os-pill--warn" style="margin-left:6px;">${draftsCount} por completar</span>` : ''}</p>
+          </div>
+        </div>
+
+        <div class="bw-brand-pills">
+          <button type="button" class="bw-brand-pill ${activeBrand === 'all' ? 'is-active' : ''}" data-bw-filter="all">
+            <span>Todas</span>
+            <span class="bw-pill-count">${cache.length}</span>
+          </button>
+          ${allBrands
+            .map((name) => {
+              const logo = BRAND_LOGOS[name];
+              const count = countsByBrand.get(name) || 0;
+              return `
+                <button type="button" class="bw-brand-pill ${activeBrand === name ? 'is-active' : ''}" data-bw-filter="${esc(name)}">
+                  ${logo ? `<img src="${esc(logo)}" alt="" class="bw-pill-logo">` : ''}
+                  <span>${esc(name)}</span>
+                  <span class="bw-pill-count">${count}</span>
+                </button>`;
+            })
+            .join('')}
+        </div>
+
+        <div class="pf-toolbar" style="margin-bottom:14px;">
+          <div class="pf-search-wrap">
+            ${icon('search', 14)}
+            <input type="search" class="os-input pf-search-input" id="bw-search" value="${esc(searchQuery)}" placeholder="Buscar trabajo por marca, título o rol…">
+          </div>
+          ${
+            activeBrand !== 'all'
+              ? `<button type="button" class="os-btn os-btn-accent os-btn-sm" id="bw-add-for-brand">${icon('plus', 13)} Agregar a ${esc(activeBrand)}</button>`
+              : ''
+          }
+        </div>
+
+        ${
+          filtered.length
+            ? `<div class="bw-grid">
+                ${filtered
+                  .map((b) => {
+                    const logo = BRAND_LOGOS[b.brand];
+                    const draft = isBrandWorkDraft(b);
+                    return `
+                      <article class="bw-card ${draft ? 'is-draft' : ''}">
+                        <div class="bw-card-head">
+                          <div class="bw-card-brand">
+                            ${logo ? `<img src="${esc(logo)}" alt="${esc(b.brand)}" class="bw-card-logo">` : ''}
+                            <span class="os-pill os-pill--accent">${esc(b.brand)}</span>
+                            ${draft ? `<span class="os-pill os-pill--warn">Por completar</span>` : ''}
+                          </div>
+                          ${b.tag ? `<span class="bw-card-tag">${esc(b.tag)}</span>` : ''}
+                        </div>
+                        <h3 class="bw-card-title">${esc(b.title)}</h3>
+                        <p class="bw-card-desc">${esc(b.description || '')}</p>
+                        ${
+                          b.url
+                            ? `<a href="${esc(b.url)}" target="_blank" rel="noopener noreferrer" class="bw-card-link">${icon('external', 12)} ${esc(b.url)}</a>`
+                            : ''
+                        }
+                        <div class="bw-card-foot">
+                          <button type="button" class="os-btn os-btn-sm" data-b-dup="${b.id}">Duplicar</button>
+                          <button type="button" class="os-btn os-btn-accent os-btn-sm" data-b-edit="${b.id}">Editar</button>
+                          <button type="button" class="os-btn os-btn-danger os-btn-sm" data-b-del="${b.id}" title="Eliminar">${icon('trash', 13)}</button>
+                        </div>
+                      </article>`;
+                  })
+                  .join('')}
+              </div>`
+            : `<div class="pf-empty">
+                <div class="pf-empty-ico">${icon('briefcase', 24)}</div>
+                <h3>Sin trabajos en esta selección</h3>
+                <p>Agregá un nuevo trabajo realizado para esta marca y aparecerá al instante en la home.</p>
+                <button type="button" class="os-btn os-btn-accent os-btn-sm" id="bw-empty-new">${icon('plus', 14)} Crear trabajo</button>
+              </div>`
+        }
+      </div>
     `;
+
+    container.querySelectorAll('[data-bw-filter]').forEach((btn) => {
+      btn.onclick = () => {
+        activeBrand = btn.dataset.bwFilter;
+        render();
+      };
+    });
+
+    const bwSearch = document.getElementById('bw-search');
+    if (bwSearch) {
+      bwSearch.oninput = (e) => {
+        searchQuery = e.target.value;
+        const pos = e.target.selectionStart;
+        render();
+        const nextInput = document.getElementById('bw-search');
+        if (nextInput) {
+          nextInput.focus();
+          nextInput.setSelectionRange(pos, pos);
+        }
+      };
+    }
+
+    document.getElementById('bw-add-for-brand')?.addEventListener('click', () => openBrandForm(null, activeBrand));
+    document.getElementById('bw-empty-new')?.addEventListener('click', () => openBrandForm(null, activeBrand !== 'all' ? activeBrand : null));
 
     container.querySelectorAll('[data-b-edit]').forEach((btn) => {
       btn.onclick = () => openBrandForm(cache.find((x) => x.id === Number(btn.dataset.bEdit)));
     });
+
+    container.querySelectorAll('[data-b-dup]').forEach((btn) => {
+      btn.onclick = () => {
+        const item = cache.find((x) => x.id === Number(btn.dataset.bDup));
+        if (!item) return;
+        withLoading(btn, async () => {
+          await api('/api/create-brand-work', {
+            method: 'POST',
+            body: {
+              brand: item.brand,
+              tag: item.tag || 'DISEÑO · DESARROLLO',
+              title: `${item.title} (copia)`,
+              description: item.description,
+              url: item.url || null,
+            },
+          });
+          invalidateApiCache('/api/get-brand-works');
+          toast('Trabajo duplicado');
+          await load();
+        });
+      };
+    });
+
     container.querySelectorAll('[data-b-del]').forEach((btn) => {
-      btn.onclick = async () => {
-        if (!confirm('¿Eliminar este trabajo de marca?')) return;
-        await api('/api/delete-brand-work', { method: 'DELETE', body: { id: Number(btn.dataset.bDel) } });
-        invalidateApiCache('/api/get-brand-works');
-        toast('Trabajo eliminado');
-        load();
+      btn.onclick = () => {
+        const item = cache.find((x) => x.id === Number(btn.dataset.bDel));
+        if (!confirm(`¿Eliminar "${item?.title || 'este trabajo de marca'}"?`)) return;
+        withLoading(btn, async () => {
+          await api('/api/delete-brand-work', { method: 'DELETE', body: { id: Number(btn.dataset.bDel) } });
+          invalidateApiCache('/api/get-brand-works');
+          toast('Trabajo eliminado');
+          await load();
+        });
       };
     });
   }
 
-  function openBrandForm(b = null) {
-    const brandOptions = Array.from(new Set([...KNOWN_BRANDS, ...(b?.brand ? [b.brand] : [])]));
+  async function load() {
+    if (!cache.length) container.innerHTML = renderSkeleton('list');
+    const res = await api('/api/get-brand-works');
+    cache = res.works || res.brand_works || [];
+    render();
+  }
+
+  function openBrandForm(b = null, presetBrand = null) {
+    const initialBrand = b?.brand || presetBrand || KNOWN_BRANDS[0];
+    const brandOptions = Array.from(new Set([...KNOWN_BRANDS, ...cache.map((x) => x.brand).filter(Boolean), ...(initialBrand ? [initialBrand] : [])]));
+
     openModal({
       title: b ? 'Editar trabajo de marca' : 'Nuevo trabajo de marca',
       body: `
@@ -202,23 +1584,78 @@ export async function renderBrandsView(container, topbarRight, openModal) {
           <div class="os-field">
             <label>Marca *</label>
             <select class="os-input" id="bf-brand">
-              ${brandOptions.map((name) => `<option value="${esc(name)}" ${b?.brand === name ? 'selected' : ''}>${esc(name)}</option>`).join('')}
+              ${brandOptions.map((name) => `<option value="${esc(name)}" ${initialBrand === name ? 'selected' : ''}>${esc(name)}</option>`).join('')}
+              <option value="__custom__">+ Otra marca personalizada…</option>
             </select>
+            <input class="os-input" id="bf-brand-custom" style="display:none;margin-top:6px;" placeholder="Nombre de la marca">
           </div>
-          <div class="os-field"><label>Etiqueta / Rol</label><input class="os-input" id="bf-tag" value="${esc(b?.tag || 'DISEÑO · DESARROLLO')}" placeholder="Ej: DISEÑO · CONTENIDO"></div>
+          <div class="os-field">
+            <label>Etiqueta / Rol</label>
+            <input class="os-input" id="bf-tag" value="${esc(b?.tag || 'DISEÑO · DESARROLLO')}" placeholder="Ej: DISEÑO · CONTENIDO">
+          </div>
+        </div>
+        <div class="pf-chip-suggestions" style="margin:-6px 0 12px;">
+          ${BRAND_TAG_PRESETS.map((t) => `<button type="button" class="pf-sugg-chip" data-bw-tag="${esc(t)}">${esc(t)}</button>`).join('')}
         </div>
         <div class="os-field"><label>Título *</label><input class="os-input" id="bf-title" value="${esc(b?.title || '')}" placeholder="Ej: Plataforma web institucional"></div>
         <div class="os-field"><label>Descripción *</label><textarea class="os-textarea" id="bf-desc" rows="3" placeholder="Describí el trabajo realizado y el resultado…">${esc(b?.description || '')}</textarea></div>
         <div class="os-field"><label>Link externo (opcional)</label><input class="os-input" id="bf-link" value="${esc(b?.url || '')}" placeholder="https://…"></div>
+
+        <div class="bw-preview-box">
+          <div class="pf-section-lbl" style="margin-bottom:6px;">Vista previa en la página inicial</div>
+          <div class="bw-preview-card">
+            <div class="bw-preview-tag" id="bf-prev-tag"></div>
+            <div class="bw-preview-title" id="bf-prev-title"></div>
+            <div class="bw-preview-desc" id="bf-prev-desc"></div>
+          </div>
+        </div>
       `,
       confirmText: b ? 'Guardar cambios' : 'Crear trabajo',
+      onOpen: () => {
+        const sel = document.getElementById('bf-brand');
+        const customIn = document.getElementById('bf-brand-custom');
+        const tagIn = document.getElementById('bf-tag');
+        const titleIn = document.getElementById('bf-title');
+        const descIn = document.getElementById('bf-desc');
+
+        const syncPrev = () => {
+          document.getElementById('bf-prev-tag').textContent = tagIn.value.trim() || 'DISEÑO · DESARROLLO';
+          document.getElementById('bf-prev-title').textContent = titleIn.value.trim() || 'Título del trabajo';
+          document.getElementById('bf-prev-desc').textContent = descIn.value.trim() || 'Descripción del trabajo realizado para la marca.';
+        };
+
+        sel.onchange = () => {
+          const isCustom = sel.value === '__custom__';
+          customIn.style.display = isCustom ? '' : 'none';
+          if (isCustom) customIn.focus();
+        };
+
+        document.querySelectorAll('[data-bw-tag]').forEach((btn) => {
+          btn.onclick = () => {
+            tagIn.value = btn.dataset.bwTag;
+            syncPrev();
+          };
+        });
+
+        tagIn.oninput = syncPrev;
+        titleIn.oninput = syncPrev;
+        descIn.oninput = syncPrev;
+        syncPrev();
+      },
       onConfirm: async () => {
+        const selVal = document.getElementById('bf-brand').value;
+        const brandVal = selVal === '__custom__' ? document.getElementById('bf-brand-custom').value.trim() : selVal.trim();
+        const urlVal = document.getElementById('bf-link').value.trim();
+        if (!isValidOptionalUrl(urlVal)) {
+          toast('El link externo debe empezar con https://, http:// o /', 'err');
+          return false;
+        }
         const payload = {
-          brand: document.getElementById('bf-brand').value.trim(),
+          brand: brandVal,
           tag: document.getElementById('bf-tag').value.trim() || 'DISEÑO · DESARROLLO',
           title: document.getElementById('bf-title').value.trim(),
           description: document.getElementById('bf-desc').value.trim(),
-          url: document.getElementById('bf-link').value.trim() || null,
+          url: urlVal || null,
         };
         if (!payload.brand || !payload.title || !payload.description) {
           toast('Marca, título y descripción son obligatorios', 'err');
@@ -228,13 +1665,13 @@ export async function renderBrandsView(container, topbarRight, openModal) {
         await api(b ? '/api/update-brand-work' : '/api/create-brand-work', { method: b ? 'PUT' : 'POST', body: payload });
         invalidateApiCache('/api/get-brand-works');
         toast(b ? 'Trabajo actualizado' : 'Trabajo creado');
-        load();
+        await load();
         return true;
       },
     });
   }
 
-  document.getElementById('btn-new-brand').onclick = () => openBrandForm();
+  document.getElementById('btn-new-brand').onclick = () => openBrandForm(null, activeBrand !== 'all' ? activeBrand : null);
   await load();
 }
 

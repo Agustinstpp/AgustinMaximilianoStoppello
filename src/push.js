@@ -2,6 +2,8 @@
 // Works 24/7 on Android Chrome/Edge and iOS 16.4+ Safari PWAs (Added to Home Screen)
 
 import { getMailLiveStatus, fetchAllGoogleCalendarEvents } from './google.js';
+import { sendTelegramAlert } from './telegram.js';
+import { buildGithubIssueTelegramDigest } from './github.js';
 
 const DEFAULT_NOTIF_PREFS = {
   comments: true,
@@ -32,7 +34,10 @@ export async function getNotifPrefs(env) {
   }
 }
 
-export async function recordAndPushNotification(env, { category = 'system', title, body = '', url = '/admin.html', tag }) {
+export async function recordAndPushNotification(
+  env,
+  { category = 'system', title, body = '', telegramBody = '', url = '/admin.html', tag }
+) {
   const prefs = await getNotifPrefs(env);
   const catPrefMap = {
     comment: 'comments',
@@ -60,7 +65,13 @@ export async function recordAndPushNotification(env, { category = 'system', titl
     console.error('Failed to store notification:', err);
   }
 
-  return sendPushToAllAdminDevices(env, { title, body, url, tag });
+  const [pushRes] = await Promise.all([
+    sendPushToAllAdminDevices(env, { title, body, url, tag }),
+    sendTelegramAlert(env, { category, title, body: telegramBody || body }).catch((err) => {
+      console.error('Telegram alert forward error:', err);
+    }),
+  ]);
+  return pushRes;
 }
 
 function parseDeviceLabel(ua) {
@@ -411,18 +422,36 @@ export async function checkGithubUpdatesForPush(env) {
   const updatedIssues = await fetchRecentGithubIssuesAcrossRepos(env, sinceIso);
   if (updatedIssues.length === 1) {
     const i = updatedIssues[0];
+    const richDigest = await buildGithubIssueTelegramDigest(env, i.repo, i.number, { sinceIso }).catch(() => '');
     await recordAndPushNotification(env, {
       category: 'github',
       title: `Issue actualizado · ${i.repoShort} #${i.number}`,
       body: i.title,
+      telegramBody: richDigest || i.title,
       url: '/admin.html#tasks',
       tag: `gh-issue-${i.id}`,
     });
   } else if (updatedIssues.length > 1) {
+    const detailedTop = await Promise.all(
+      updatedIssues.slice(0, 2).map((i) =>
+        buildGithubIssueTelegramDigest(env, i.repo, i.number, { sinceIso })
+          .then((d) => d || `**${i.repoShort} #${i.number}** — ${i.title}`)
+          .catch(() => `**${i.repoShort} #${i.number}** — ${i.title}`)
+      )
+    );
+    const remaining = updatedIssues
+      .slice(2, 8)
+      .map((i) => `- **${i.repoShort} #${i.number}:** ${i.title}`);
+    const telegramBody = [
+      ...detailedTop,
+      ...(remaining.length ? [`**Otros issues actualizados (${updatedIssues.length - 2}):**\n${remaining.join('\n')}`] : []),
+    ].join('\n\n──────────\n\n');
+
     await recordAndPushNotification(env, {
       category: 'github',
       title: `${updatedIssues.length} issues actualizados en GitHub`,
       body: updatedIssues.slice(0, 2).map((i) => `${i.repoShort} #${i.number} ${i.title}`).join(' · '),
+      telegramBody,
       url: '/admin.html#tasks',
       tag: 'gh-issues-batch',
     });
