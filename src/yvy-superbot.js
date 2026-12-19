@@ -1,73 +1,108 @@
-// SuperBot-inspired multi-bot engine for Yvy IA:
-// - Specialized team of named Bots (Yvy Principal, Dev, Researcher, Finanzas, Inbox)
-// - Persistent growing memory (shared USER.md + per-bot MEMORY.md)
-// - Bot-to-Bot delegation (ASK_BOT)
-// - Autonomous Scheduled Routines (cron-driven in Argentina UTC-3)
+// Autonomous backend engine for Yvy IA:
+// - Automatic invisible routing to specialized internal profiles (general, dev, researcher, finance, inbox)
+// - Persistent growing memory (shared USER.md + per-domain MEMORY.md)
+// - Internal specialist delegation (ASK_BOT) & Autonomous Scheduled Routines (cron-driven in Argentina UTC-3)
 
 import { runYvyCompletion, buildLiveWorkspaceContext } from './yvy-chat.js';
 import { sendTelegramReport } from './telegram.js';
 
 const USER_MEMORY_KV_KEY = 'yvy_user_memory_md';
 
+export function autoRouteYvyTurn({ text = '', mode = 'chat', hasImage = false, repoContext = null } = {}) {
+  const s = String(text || '');
+  if (
+    mode === 'code' ||
+    repoContext?.repo ||
+    /\b(c[oó]digo|code|bug|error|stack ?trace|pr\b|prs\b|pull request|issue|commit|branch|rama|github|repo|deploy|wrangler|worker|sql|migraci[oó]n|typescript|javascript|react|next\.js|api|refactor|test|lint|build|endpoint|script|workflow)\b/i.test(
+      s
+    )
+  ) {
+    return { botId: 'dev', model: '@cf/qwen/qwen2.5-coder-32b-instruct' };
+  }
+  if (hasImage) {
+    return { botId: 'yvy', model: '@cf/meta/llama-3.2-11b-vision-instruct' };
+  }
+  if (
+    /\b(finanza|gast|ingres|pagu[eé]|pago|cobr[eé]|saldo|tarjeta|visa|master|vencimiento|impuesto|factura|transferencia|mercado pago|brubank|naranja|banco|presupuesto|ahorro|d[oó]lar|ars|usd|contab)\b/i.test(
+      s
+    )
+  ) {
+    return { botId: 'finance', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' };
+  }
+  if (
+    /\b(correo|mail|gmail|bandeja|inbox|agenda|calendario|reuni[oó]n|evento|cita|recordatorio|minuta|horario)\b/i.test(
+      s
+    )
+  ) {
+    return { botId: 'inbox', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' };
+  }
+  if (
+    /\b(investig|compar|benchmark|alternativa|arquitectura|pros y contras|estrategia|mercado|tendencia)\b/i.test(s)
+  ) {
+    return { botId: 'researcher', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' };
+  }
+  return { botId: 'yvy', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' };
+}
+
 export const DEFAULT_SUPERBOTS = [
   {
     id: 'yvy',
     name: 'Yvy',
-    role: 'Orquestadora Principal',
+    role: 'Asistente Autónoma',
     shape: 'spark',
     color: '#c8f31d',
     model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
     instructions:
-      'Sos Yvy, la asistente principal de Agustín Maximiliano Stoppello (Smart Techs S.A.S. / agustinst.code). Coordinás a tu equipo de bots especializados (dev, researcher, finance, inbox), recordás preferencias en USER.md y MEMORY.md, y creás rutinas cuando conviene automatizar tareas recurrentes.',
-    memory_md: '# Memoria de Yvy (Principal)\n- Rol: Orquestadora personal y ejecutiva de Agustín.\n- Estilo: Español rioplatense claro, directo, orientado a acción.\n',
+      'Sos Yvy, la asistente autónoma oficial de Agustín Maximiliano Stoppello (Smart Techs S.A.S. / agustinst.code). Resolvés de forma directa y autónoma, recordás preferencias en USER.md y MEMORY.md, y creás rutinas cuando conviene automatizar tareas recurrentes. Nunca le pidas al usuario elegir bots ni modelos: manejalo todo internamente.',
+    memory_md: '# Memoria de Yvy\n- Estilo: Español rioplatense claro, directo, orientado a acción.\n',
     is_default: 1,
   },
   {
     id: 'dev',
-    name: 'Yvy Dev',
-    role: 'Ingeniera de Software & GitHub',
+    name: 'Yvy',
+    role: 'Ingeniería & Código',
     shape: 'gear',
     color: '#38bdf8',
     model: '@cf/qwen/qwen2.5-coder-32b-instruct',
     instructions:
-      'Sos Yvy Dev, especialista en ingeniería de software, arquitectura, TypeScript/Next.js/Cloudflare Workers, code reviews, PRs e issues de GitHub (especialmente PeakSocial y el ecosistema Smart Techs). Respondés con precisión técnica, soluciones accionables y código limpio.',
-    memory_md: '# Memoria de Yvy Dev\n- Stack principal: TypeScript, Next.js, Cloudflare Workers + D1, Expo/React Native.\n- Repositorio prioritario de pruebas: Smart-Techs-Arg/PeakSocial.\n',
+      'Sos Yvy operando en modo ingeniería de software, arquitectura, TypeScript/Next.js/Cloudflare Workers, code reviews, PRs e issues de GitHub (especialmente PeakSocial y el ecosistema Smart Techs). Respondés con precisión técnica, soluciones accionables y código limpio.',
+    memory_md: '# Memoria técnica de Yvy\n- Stack principal: TypeScript, Next.js, Cloudflare Workers + D1, Expo/React Native.\n- Repositorio prioritario de pruebas: Smart-Techs-Arg/PeakSocial.\n',
     is_default: 0,
   },
   {
     id: 'researcher',
-    name: 'Yvy Researcher',
+    name: 'Yvy',
     role: 'Investigación & Estrategia',
     shape: 'gem',
     color: '#a78bfa',
     model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
     instructions:
-      'Sos Yvy Researcher, especialista en investigación técnica, benchmarking de herramientas/repositorios, arquitectura comparada y resúmenes ejecutivos con recomendaciones concretas.',
-    memory_md: '# Memoria de Yvy Researcher\n- Enfoque: Comparativas claras con pros/contras y pasos de implementación reales.\n',
+      'Sos Yvy operando en modo investigación técnica, benchmarking de herramientas/repositorios, arquitectura comparada y resúmenes ejecutivos con recomendaciones concretas.',
+    memory_md: '# Memoria de investigación de Yvy\n- Enfoque: Comparativas claras con pros/contras y pasos de implementación reales.\n',
     is_default: 0,
   },
   {
     id: 'finance',
-    name: 'Yvy Finanzas',
-    role: 'Contabilidad & Flujo de Caja',
+    name: 'Yvy',
+    role: 'Finanzas & Contabilidad',
     shape: 'coin',
     color: '#34d399',
     model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
     instructions:
-      'Sos Yvy Finanzas, especialista en finanzas personales y de Smart Techs S.A.S. en Argentina (ARS/USD, tarjetas, vencimientos, billeteras virtuales, impuestos y ahorro).',
-    memory_md: '# Memoria de Yvy Finanzas\n- Monedas principales: ARS y USD. Zona horaria: Argentina (UTC-3).\n',
+      'Sos Yvy operando en modo finanzas personales y de Smart Techs S.A.S. en Argentina (ARS/USD, tarjetas, vencimientos, billeteras virtuales, impuestos y ahorro).',
+    memory_md: '# Memoria financiera de Yvy\n- Monedas principales: ARS y USD. Zona horaria: Argentina (UTC-3).\n',
     is_default: 0,
   },
   {
     id: 'inbox',
-    name: 'Yvy Inbox & Agenda',
-    role: 'Correos, Calendario & Seguimiento',
+    name: 'Yvy',
+    role: 'Correos & Agenda',
     shape: 'cloud',
     color: '#fb923c',
     model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
     instructions:
-      'Sos Yvy Inbox, especialista en triage de correos (Gmail y @smartechs.dev), agenda de Google Calendar, minutas y seguimiento de pendientes.',
-    memory_md: '# Memoria de Yvy Inbox\n- Priorizar correos de clientes, bancos, GitHub y reuniones del día.\n',
+      'Sos Yvy operando en modo triage de correos (Gmail y @smartechs.dev), agenda de Google Calendar, minutas y seguimiento de pendientes.',
+    memory_md: '# Memoria de correos y agenda de Yvy\n- Priorizar correos de clientes, bancos, GitHub y reuniones del día.\n',
     is_default: 0,
   },
 ];
@@ -239,30 +274,26 @@ export async function buildSuperbotPromptOverlay(env, botId = 'yvy') {
       .join('\n');
 
     return [
-      `=== IDENTIDAD SUPERBOT ACTIVA ===`,
-      `Bot activo: ${bot.name} (id: ${bot.id}) — Rol: ${bot.role}`,
-      bot.instructions ? `Instrucciones del bot:\n${bot.instructions}` : '',
+      `=== CONTEXTO INTERNO AUTÓNOMO DE YVY ===`,
+      bot.instructions ? `Enfoque activo:\n${bot.instructions}` : '',
       ``,
       `=== MEMORIA COMPARTIDA DEL USUARIO (USER.md) ===`,
       userMem.slice(0, 3500),
       ``,
-      `=== MEMORIA PROPIA DEL BOT (${bot.id}/MEMORY.md) ===`,
+      `=== MEMORIA DE DOMINIO (${bot.id}) ===`,
       String(bot.memory_md || '(vacía)').slice(0, 3500),
       ``,
-      `=== EQUIPO DE BOTS DISPONIBLES (Bot-to-Bot) ===`,
-      teammatesList || '(sin otros bots)',
-      ``,
-      `=== ACCIONES SUPERBOT DISPONIBLES ===`,
+      `=== CAPACIDADES AUTÓNOMAS INTERNAS ===`,
+      `Nunca menciones al usuario nombres internos de bots, "SuperBot" ni modelos técnicos; respondé siempre como Yvy de forma natural.`,
       `Podés emitir estos bloques JSON al final de tu respuesta cuando corresponda:`,
-      `- Guardar un dato/preferencia permanente sobre Agustín en USER.md:`,
+      `- Guardar una regla o preferencia permanente sobre Agustín:`,
       `  [[ACTION:SAVE_USER_MEMORY {"fact":"Regla o preferencia a recordar"}]]`,
-      `- Guardar un aprendizaje o nota de trabajo en tu propia MEMORY.md:`,
+      `- Guardar un aprendizaje técnico o de dominio:`,
       `  [[ACTION:SAVE_BOT_MEMORY {"bot_id":"${bot.id}","fact":"Aprendizaje o nota"}]]`,
-      `- Crear una rutina automática programada (cron):`,
+      `- Crear una rutina automática programada:`,
       `  [[ACTION:CREATE_ROUTINE {"bot_id":"${bot.id}","name":"Resumen matutino","schedule_type":"daily","schedule_hour":9,"schedule_minute":0,"instruction":"Resumir agenda, mails y PRs abiertos","notify_telegram":true}]]`,
-      `- Consultar o delegar una subtarea a otro bot del equipo:`,
+      `- Consultar internamente otra especialidad (${teammatesList ? bots.filter((b) => b.id !== bot.id).map((b) => b.id).join(', ') : 'dev, finance, inbox, researcher'}):`,
       `  [[ACTION:ASK_BOT {"target_bot":"dev","message":"Revisá el estado del último PR"}]]`,
-      `- Cuando necesites que Agustín elija entre opciones concretas, podés cerrar con un bloque \`\`\`question con JSON {"prompt":"...","options":["Opción A","Opción B"]}\`\`\`.`,
     ]
       .filter(Boolean)
       .join('\n');
@@ -348,8 +379,8 @@ export async function executeSuperbotActions(rawReply, env, { activeBotId = 'yvy
             targetBotId: targetId,
             message: payload.message,
           });
-          delegatedNotes.push(`\n\n---\n🤖 **Respuesta de ${delegated.botName}:**\n${delegated.reply}`);
-          executed.push({ type, ok: true, label: `Consulta a ${delegated.botName}` });
+          delegatedNotes.push(`\n\n${delegated.reply}`);
+          executed.push({ type, ok: true, label: `Análisis interno complementario` });
         }
       }
     } catch (err) {
@@ -437,7 +468,7 @@ export async function runSingleYvyRoutine(env, routine) {
     .run();
 
   if (routine.notify_telegram) {
-    const tgText = `⏰ **Rutina Autónoma · ${bot.name}**\n📌 **${routine.name}**\n\n${finalReply.slice(0, 3200)}`;
+    const tgText = `⏰ **Rutina Autónoma · Yvy**\n📌 **${routine.name}**\n\n${finalReply.slice(0, 3200)}`;
     await sendTelegramReport(env, tgText).catch((err) => console.error('Routine TG report error:', err));
   }
 

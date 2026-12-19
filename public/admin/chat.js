@@ -17,18 +17,13 @@ import {
   renderMeetWorkspaceHtml,
   wireMeetWorkspaceEvents,
 } from './meet-notes.js';
-import { openSuperbotModal } from './superbot-panel.js';
 
+const DEFAULT_YVY_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
 const MODELS = [
-  { id: '@cf/meta/llama-3.1-8b-instruct-fast', label: 'Yvy Flash', group: 'Yvy · Smart Techs' },
-  { id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', label: 'Yvy Pro', group: 'Yvy · Smart Techs' },
-  { id: '@cf/qwen/qwen2.5-coder-32b-instruct', label: 'Yvy Code', group: 'Yvy · Smart Techs' },
-  { id: '@cf/meta/llama-3.2-11b-vision-instruct', label: 'Yvy Vision', group: 'Yvy · Smart Techs' },
-  { id: 'gemini:gemini-2.5-flash', label: 'Gemini 2.5 Flash', group: 'Google Gemini' },
-  { id: 'gemini:gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (Gratis)', group: 'Google Gemini' },
-  { id: 'gemini:gemini-2.5-pro', label: 'Gemini 2.5 Pro', group: 'Google Gemini' },
-  { id: 'gemini:gemini-3-flash-preview', label: 'Gemini 3 Flash', group: 'Google Gemini' },
-  { id: 'gemini:gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro', group: 'Google Gemini' },
+  { id: '@cf/meta/llama-3.1-8b-instruct-fast', label: 'Yvy IA' },
+  { id: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', label: 'Yvy IA' },
+  { id: '@cf/qwen/qwen2.5-coder-32b-instruct', label: 'Yvy IA' },
+  { id: '@cf/meta/llama-3.2-11b-vision-instruct', label: 'Yvy IA' },
 ];
 
 const SUGGESTIONS = [
@@ -230,7 +225,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
   let chats = [];
   let activeChatId = null;
   let messages = [];
-  let selectedModel = MODELS[0].id;
+  let selectedModel = DEFAULT_YVY_MODEL;
   let pendingAttachment = null; // { name, type, data }
   let isSending = false;
   let isListening = false;
@@ -269,8 +264,6 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
   let chatSearchQuery = '';
   let usageData = null;
   let chatMode = 'chat'; // 'chat' | 'code' | 'meet'
-  let selectedBotId = localStorage.getItem('yvy_active_bot') || 'yvy';
-  let superBots = [];
   let mobileCodePane = 'chat'; // 'chat' | 'studio'
   const studio = createCodeStudioState();
   const meetState = createMeetState();
@@ -296,9 +289,9 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     return String(v);
   };
 
-  const getModelLabel = (id) => MODELS.find((m) => m.id === id)?.label || String(id || '').replace(/^gemini:/, '');
+  const getModelLabel = () => 'Yvy · Smart Techs';
 
-  const getActiveProviderKey = () => (selectedModel.startsWith('gemini:') ? 'gemini' : 'yvy');
+  const getActiveProviderKey = () => 'yvy';
 
   const getBarTone = (pctAvailable) => {
     if (pctAvailable <= 10) return 'danger';
@@ -307,10 +300,9 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
   };
 
   function renderUsageStripHtml() {
-    const provKey = getActiveProviderKey();
-    const provLabel = provKey === 'gemini' ? 'Google Gemini' : 'Yvy · Smart Techs';
-    const st = usageData?.[provKey];
-    const limit = st?.limit || (provKey === 'gemini' ? 1000000 : 250000);
+    const provLabel = 'Yvy · Smart Techs';
+    const st = usageData?.yvy;
+    const limit = st?.limit || 250000;
     const remaining = st ? st.remainingToday : limit;
     const used = st ? st.usedToday : 0;
     const pctAvail = st ? st.pctAvailable : 100;
@@ -330,7 +322,6 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
 
   function renderSidebarUsageHtml() {
     const yvy = usageData?.yvy || { remainingToday: 250000, limit: 250000, usedToday: 0, pctAvailable: 100 };
-    const gem = usageData?.gemini || { remainingToday: 1000000, limit: 1000000, usedToday: 0, pctAvailable: 100 };
     return `
       <div class="yvy-side-usage" id="yvy-side-usage" role="button" tabindex="0" title="Abrir Vista de uso detallada">
         <div class="yvy-side-usage-head">
@@ -341,10 +332,6 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
           <div class="yvy-side-usage-meta"><span>Yvy</span><span>${esc(fmtTokens(yvy.remainingToday))} disp.</span></div>
           <div class="yvy-usage-track"><div class="yvy-usage-fill is-${getBarTone(yvy.pctAvailable)}" style="width:${Math.max(2, Math.min(100, yvy.pctAvailable))}%;"></div></div>
         </div>
-        <div class="yvy-side-usage-row">
-          <div class="yvy-side-usage-meta"><span>Gemini</span><span>${esc(fmtTokens(gem.remainingToday))} disp.</span></div>
-          <div class="yvy-usage-track"><div class="yvy-usage-fill is-${getBarTone(gem.pctAvailable)}" style="width:${Math.max(2, Math.min(100, gem.pctAvailable))}%;"></div></div>
-        </div>
       </div>
     `;
   }
@@ -352,8 +339,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
   function openUsageModal() {
     document.getElementById('yvy-usage-modal')?.remove();
     const yvy = usageData?.yvy || { limit: 250000, usedToday: 0, remainingToday: 250000, pctUsed: 0, pctAvailable: 100, requestsToday: 0, used30d: 0 };
-    const gem = usageData?.gemini || { limit: 1000000, usedToday: 0, remainingToday: 1000000, pctUsed: 0, pctAvailable: 100, requestsToday: 0, used30d: 0 };
-    const byModel = usageData?.byModel || [];
+    const byModel = (usageData?.byModel || []).filter((r) => !String(r.model || '').startsWith('gemini:'));
 
     const renderProvCard = (title, badge, st) => `
       <div class="yvy-usage-card">
@@ -386,9 +372,8 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
           <button type="button" class="os-icon-action" id="yvy-usage-close">×</button>
         </div>
         <div class="os-modal-body" style="display:flex;flex-direction:column;gap:14px;">
-          <div class="yvy-usage-cards-grid">
-            ${renderProvCard('Yvy · Smart Techs', 'Worker yvyspace', yvy)}
-            ${renderProvCard('Google Gemini', 'API Google AI Studio', gem)}
+          <div class="yvy-usage-cards-grid" style="grid-template-columns:1fr;">
+            ${renderProvCard('Yvy · Smart Techs', 'Workers AI', yvy)}
           </div>
 
           <div class="yvy-usage-card">
@@ -420,10 +405,6 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
                 <span style="display:block;font-size:11.5px;color:var(--os-text-2);margin-bottom:4px;">Yvy · Smart Techs (tokens/día)</span>
                 <input type="number" class="os-input" id="yvy-budget-yvy" min="10000" step="10000" value="${esc(yvy.limit)}">
               </label>
-              <label style="flex:1;">
-                <span style="display:block;font-size:11.5px;color:var(--os-text-2);margin-bottom:4px;">Google Gemini (tokens/día)</span>
-                <input type="number" class="os-input" id="yvy-budget-gemini" min="10000" step="50000" value="${esc(gem.limit)}">
-              </label>
             </div>
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap;">
               <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="yvy-usage-reset-today">Reiniciar contador de hoy</button>
@@ -441,11 +422,10 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
 
     document.getElementById('yvy-usage-save-budgets').onclick = async () => {
       const yvyDailyTokens = Number(document.getElementById('yvy-budget-yvy').value);
-      const geminiDailyTokens = Number(document.getElementById('yvy-budget-gemini').value);
       try {
         const res = await api('/api/yvy/usage/budgets', {
           method: 'PUT',
-          body: { yvyDailyTokens, geminiDailyTokens },
+          body: { yvyDailyTokens },
         });
         usageData = res;
         toast('Límites de tokens actualizados');
@@ -480,80 +460,8 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
       <button type="button" class="yvy-mode-btn" data-yvy-mode="code" title="Modo Código (Preview, Files, Review y GitHub)">${icon('code', 13)} <span>Código</span></button>
       <button type="button" class="yvy-mode-btn" data-yvy-mode="meet" title="Notas de reunión presencial con IA">${icon('mic', 13)} <span>Reunión</span></button>
     </div>
-    <select class="gtask-filter-select" id="yvy-bot-select" title="Bot activo (SuperBot)">
-      <option value="yvy">🤖 Yvy (Principal)</option>
-      <option value="dev">⚙️ Yvy Dev</option>
-      <option value="researcher">🔎 Yvy Researcher</option>
-      <option value="finance">💳 Yvy Finanzas</option>
-      <option value="inbox">📥 Yvy Inbox</option>
-    </select>
-    <button type="button" class="os-btn os-btn-sm os-btn-pill" id="yvy-open-superbot" title="Equipo de Bots, Memoria USER.md, Rutinas y GitHub @Yvy">${icon('sparkles', 13)} SuperBot</button>
-    <select class="gtask-filter-select" id="yvy-model-select" title="Motor de IA">
-      <optgroup label="Yvy · Smart Techs">
-        ${MODELS.filter((m) => m.group === 'Yvy · Smart Techs')
-          .map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`)
-          .join('')}
-      </optgroup>
-      <optgroup label="Google Gemini">
-        ${MODELS.filter((m) => m.group === 'Google Gemini')
-          .map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`)
-          .join('')}
-      </optgroup>
-    </select>
     <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="yvy-new-chat-top">${icon('plus', 14)} Nuevo chat</button>
   `;
-
-  function syncBotSelectUi(botsList = superBots) {
-    const sel = document.getElementById('yvy-bot-select');
-    if (!sel) return;
-    if (Array.isArray(botsList) && botsList.length) {
-      superBots = botsList;
-      sel.innerHTML = botsList
-        .map((b) => `<option value="${esc(b.id)}">${esc(b.name)} · ${esc(b.role)}</option>`)
-        .join('');
-    }
-    if ([...sel.options].some((o) => o.value === selectedBotId)) {
-      sel.value = selectedBotId;
-    } else {
-      selectedBotId = sel.options[0]?.value || 'yvy';
-      sel.value = selectedBotId;
-    }
-  }
-
-  document.getElementById('yvy-bot-select')?.addEventListener('change', (e) => {
-    selectedBotId = e.target.value || 'yvy';
-    localStorage.setItem('yvy_active_bot', selectedBotId);
-    const botObj = superBots.find((b) => b.id === selectedBotId);
-    if (botObj?.model && MODELS.some((m) => m.id === botObj.model)) {
-      selectedModel = botObj.model;
-      const mSel = document.getElementById('yvy-model-select');
-      if (mSel) mSel.value = selectedModel;
-    }
-    toast(`Bot activo: ${botObj?.name || selectedBotId}`);
-  });
-
-  document.getElementById('yvy-open-superbot')?.addEventListener('click', () => {
-    openSuperbotModal({
-      activeBotId: selectedBotId,
-      onSelectBot: (bid, botObj) => {
-        selectedBotId = bid;
-        localStorage.setItem('yvy_active_bot', bid);
-        syncBotSelectUi();
-        if (botObj?.model && MODELS.some((m) => m.id === botObj.model)) {
-          selectedModel = botObj.model;
-          const mSel = document.getElementById('yvy-model-select');
-          if (mSel) mSel.value = selectedModel;
-        }
-      },
-      onBotsChanged: (list) => syncBotSelectUi(list),
-    });
-  });
-
-  api('/api/yvy/bots', { silent: true })
-    .then((r) => {
-      if (r?.bots?.length) syncBotSelectUi(r.bots);
-    })
-    .catch(() => {});
 
   function stopCurrentAudio() {
     if (currentTtsAudio) {
@@ -670,11 +578,6 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     try {
       const res = await api(`/api/yvy/chats/${encodeURIComponent(id)}`, { cache: false });
       messages = res.messages || [];
-      if (res.chat?.model) {
-        selectedModel = res.chat.model;
-        const sel = document.getElementById('yvy-model-select');
-        if (sel) sel.value = selectedModel;
-      }
       render();
       scrollToBottom();
     } catch (err) {
@@ -743,8 +646,6 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
         timeoutMs: 60000,
         body: {
           content: text,
-          model: selectedModel,
-          botId: selectedBotId,
           mode: chatMode,
           voiceMode,
           plugins: studio.plugins,
@@ -1560,9 +1461,8 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
       return;
     }
 
-    const isGemini = getActiveProviderKey() === 'gemini';
-    const activeBrandName = isGemini ? 'Gemini' : 'Yvy';
-    const activeBrandBadge = isGemini ? 'Google Gemini' : 'Smart Techs IA';
+    const activeBrandName = 'Yvy';
+    const activeBrandBadge = 'Smart Techs IA';
 
     const renderedMsgs = messages.map((m, idx) => {
       if (m.role === 'user') {
@@ -1669,7 +1569,6 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
               ? `<div class="yvy-thread-topbar">
                    <div style="display:flex;align-items:center;gap:8px;min-width:0;">
                      <span class="yvy-thread-title">${esc(activeChatObj?.title || 'Conversación actual')}</span>
-                     <span class="os-pill" style="font-size:10px;">${esc(getModelLabel(selectedModel))}</span>
                    </div>
                    <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="yvy-export-chat" title="Exportar conversación en Markdown">${icon('download', 13)} .md</button>
                  </div>`
@@ -1693,13 +1592,11 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
                    </div>`
                 : `<div class="yvy-welcome">
                      <div class="yvy-welcome-orb">${icon(chatMode === 'code' ? 'code' : 'sparkles', 28)}</div>
-                     <h1 class="yvy-welcome-title">${isGemini ? 'Hola <span>Agustín</span>' : 'Hola, <span>Agustín</span>'}</h1>
+                     <h1 class="yvy-welcome-title">Hola, <span>Agustín</span></h1>
                      <p class="yvy-welcome-sub">${
                        chatMode === 'code'
                          ? 'Modo <strong>Code Studio</strong> activo: generá interfaces con Preview en vivo, editá archivos reales de GitHub, revisá cambios en Review/Diff y abrí ramas alternativas.'
-                         : isGemini
-                           ? '¿En qué te puedo ayudar hoy? Preguntame lo que necesites, adjuntá archivos o hablame con el micrófono.'
-                           : 'Soy <strong>Yvy</strong>, la IA oficial de Smart Techs. Preguntame lo que necesites, adjuntá archivos o hablame con el micrófono.'
+                         : 'Soy <strong>Yvy</strong>, la IA oficial de Smart Techs. Preguntame lo que necesites, adjuntá archivos o hablame con el micrófono.'
                      }</p>
                      <div class="yvy-suggestions">
                        ${activeSuggestions.map(
@@ -1731,9 +1628,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
               <textarea id="yvy-input" class="yvy-textarea" rows="1" placeholder="${
                 chatMode === 'code'
                   ? 'Pedí código, una interfaz con preview o cambios sobre un archivo… (Enter para enviar)'
-                  : isGemini
-                    ? 'Escribí o dictá tu consulta… (Enter para enviar · Alt+V para dictar)'
-                    : 'Preguntale o hablale a Yvy… (Enter para enviar · Alt+V para dictar)'
+                  : 'Preguntale o hablale a Yvy… (Enter para enviar · Alt+V para dictar)'
               }"></textarea>
               <div class="yvy-composer-bar">
                 <div style="display:flex;align-items:center;gap:6px;">
@@ -2019,10 +1914,6 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
   topbarRight.querySelectorAll('[data-yvy-mode]').forEach((btn) => {
     btn.onclick = () => switchYvyMode(btn.dataset.yvyMode);
   });
-  document.getElementById('yvy-model-select').onchange = (e) => {
-    selectedModel = e.target.value;
-    render();
-  };
 
   const onVoiceHotkey = (e) => {
     if (!isViewActive(viewToken)) return;

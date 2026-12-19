@@ -34,13 +34,12 @@ import {
 import { readMailNotificationContext } from './google.js';
 
 const DEFAULT_PR_REVIEW_REPO = 'Smart-Techs-Arg/PeakSocial';
-const TG_COMMANDS_VERSION = '2026-12-19-v5-superbot';
+const TG_COMMANDS_VERSION = '2026-12-19-v6-autonomous';
 const TG_BOT_COMMANDS = [
   { command: 'start', description: 'Panel completo de inicio (Dashboard)' },
   { command: 'hoy', description: 'Resumen de agenda, tareas y novedades' },
   { command: 'finanzas', description: 'Balance del mes, saldos y vencimientos' },
-  { command: 'bots', description: 'Ver o cambiar de bot especializado (SuperBot)' },
-  { command: 'memoria', description: 'Ver o agregar reglas a tu USER.md compartida' },
+  { command: 'memoria', description: 'Ver o guardar preferencias que Yvy recuerda' },
   { command: 'rutinas', description: 'Ver rutinas autónomas programadas' },
   { command: 'prs', description: 'Revisar, aprobar y mergear todos los PRs abiertos' },
   { command: 'issues', description: 'Ver issues abiertos reales de GitHub' },
@@ -1048,54 +1047,19 @@ async function processTelegramUpdate(update, env) {
     return;
   }
 
-  if (rawText === '/bots' || rawText.startsWith('/bots ')) {
-    const { listBotsArray, getYvyBot } = await import('./yvy-superbot.js');
-    const arg = rawText.slice(5).trim().toLowerCase();
-    const bots = await listBotsArray(env);
-    if (arg) {
-      const target = bots.find((b) => b.id.toLowerCase() === arg || b.name.toLowerCase() === arg);
-      if (!target) {
-        await tgSendMessage(
-          token,
-          chatId,
-          `No encontré el bot \`${arg}\`. Disponibles:\n${bots.map((b) => `- \`${b.id}\` — **${b.name}** (${b.role})`).join('\n')}`
-        );
-        return;
-      }
-      await setKv(env, TG_ACTIVE_BOT_KV_KEY, target.id);
-      await tgSendMessage(
-        token,
-        chatId,
-        `🤖 **Bot activo cambiado a ${target.name}** (\`${target.id}\` · ${target.role}).\nMotor Workers AI: \`${target.model}\``
-      );
-      return;
-    }
-    const curBotId = (await getKv(env, TG_ACTIVE_BOT_KV_KEY)) || 'yvy';
-    const curBot = await getYvyBot(env, curBotId);
-    const listText = bots
-      .map((b) => `${b.id === curBot.id ? '✅ ' : '• '}\`${b.id}\` — **${b.name}** (${b.role})`)
-      .join('\n');
-    await tgSendMessage(
-      token,
-      chatId,
-      `🤖 **Equipo SuperBot de Yvy**\nBot activo: **${curBot.name}** (\`${curBot.id}\`)\n\n${listText}\n\nUsá \`/bots dev\`, \`/bots finance\`, \`/bots researcher\`, \`/bots inbox\` o \`/bots yvy\` para cambiar.`
-    );
-    return;
-  }
-
   if (rawText === '/memoria' || rawText.startsWith('/memoria ')) {
     const { getUserMemory, appendUserMemory } = await import('./yvy-superbot.js');
     const fact = rawText.slice(8).trim();
     if (fact) {
       await appendUserMemory(env, fact);
-      await tgSendMessage(token, chatId, `🧠 **Guardado en USER.md:**\n- ${fact}`);
+      await tgSendMessage(token, chatId, `🧠 **Listo, ya lo guardé en mi memoria:**\n- ${fact}`);
       return;
     }
     const mem = await getUserMemory(env);
     await tgSendMessage(
       token,
       chatId,
-      `🧠 **Memoria compartida (USER.md):**\n\n${mem.slice(0, 3200)}\n\nPara agregar algo nuevo: \`/memoria Prefiero deploys los viernes a la mañana\``
+      `🧠 **Lo que recuerdo de vos:**\n\n${mem.slice(0, 3200)}\n\nPara agregar algo nuevo: \`/memoria Prefiero deploys los viernes a la mañana\``
     );
     return;
   }
@@ -1108,13 +1072,13 @@ async function processTelegramUpdate(update, env) {
       await tgSendMessage(
         token,
         chatId,
-        '⏰ Todavía no tenés rutinas programadas. Podés crearlas desde **Admin OS → Chat IA → SuperBot → Rutinas** o pedirmelo por acá (ej: *"Creame una rutina diaria a las 9hs para resumir PRs y agenda"*).'
+        '⏰ Todavía no tenés rutinas programadas. Pedime directamente por acá lo que quieras automatizar (ej: *"Creame una rutina diaria a las 9hs para resumir PRs y agenda"*).'
       );
       return;
     }
     const lines = results.map(
       (r) =>
-        `${r.enabled ? '🟢' : '⏸️'} **${r.name}** (\`@${r.bot_id}\`) — ${
+        `${r.enabled ? '🟢' : '⏸️'} **${r.name}** — ${
           r.schedule_type === 'interval'
             ? `cada ${r.interval_minutes} min`
             : `${r.schedule_type} ${String(r.schedule_hour).padStart(2, '0')}:${String(r.schedule_minute).padStart(2, '0')} ART`
@@ -1401,8 +1365,16 @@ async function processTelegramUpdate(update, env) {
         ? 'NOTA DE VISIÓN: Se adjuntó una imagen pero no se pudo leer su texto/números con claridad. NO inventes ni cargues movimientos; avisale brevemente a Agustín y pedile que te confirme los montos/cuentas o mande una captura más nítida.'
         : '';
 
-    const storedBotId = (await getKv(env, TG_ACTIVE_BOT_KV_KEY)) || 'yvy';
-    const activeBotId = isCodeMode ? 'dev' : storedBotId;
+    const routed = await import('./yvy-superbot.js')
+      .then((m) =>
+        m.autoRouteYvyTurn({
+          text: combinedLookupText,
+          mode: isCodeMode ? 'code' : 'chat',
+          hasImage: Boolean(attachment && attachment.type === 'image'),
+        })
+      )
+      .catch(() => ({ botId: isCodeMode ? 'dev' : 'yvy', model: isCodeMode ? CODE_TG_MODEL : DEFAULT_TG_MODEL }));
+    const activeBotId = routed.botId;
     const superbotOverlay = await import('./yvy-superbot.js')
       .then((m) => m.buildSuperbotPromptOverlay(env, activeBotId))
       .catch(() => '');
@@ -1424,8 +1396,8 @@ async function processTelegramUpdate(update, env) {
       tgRef.hasReference
     );
 
-    // Always use Cloudflare Workers AI engines (no GEMINI_API_KEY dependency)
-    const activeModel = isCodeMode || activeBotId === 'dev' ? CODE_TG_MODEL : DEFAULT_TG_MODEL;
+    // Automatic Cloudflare Workers AI engine selection
+    const activeModel = routed.model || (isCodeMode ? CODE_TG_MODEL : DEFAULT_TG_MODEL);
 
     const completion = await runYvyCompletion(env, {
       model: activeModel,

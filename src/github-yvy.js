@@ -303,7 +303,7 @@ export async function handleGithubYvyMention(request, env, ctx) {
     const { cleanReply } = await executeSuperbotActions(completion?.reply || '', env, { activeBotId: bot.id });
     const coreReply = cleanReply || 'Recibí tu mención, pero no pude generar una respuesta completa en este momento.';
 
-    const formattedGithubReply = `${coreReply}\n\n---\n<sub>🤖 Respondido automáticamente por **${bot.name}** (Smart Techs · SuperBot Engine)</sub>\n${YVY_REPLY_MARKER}`;
+    const formattedGithubReply = `${coreReply}\n\n---\n<sub>🤖 Respondido automáticamente por **Yvy** (Smart Techs)</sub>\n${YVY_REPLY_MARKER}`;
 
     let commentUrl = mentionCtx.htmlUrl;
     let posted = false;
@@ -323,7 +323,7 @@ export async function handleGithubYvyMention(request, env, ctx) {
       `👤 **Mencionó:** @${mentionCtx.author}`,
       `💬 **Pedido:** ${promptSnippet}`,
       ``,
-      `✅ **Respuesta autónoma de ${bot.name}:**`,
+      `✅ **Respuesta automática de Yvy:**`,
       replySnippet,
       commentUrl ? `\n🔗 ${commentUrl}` : '',
     ]

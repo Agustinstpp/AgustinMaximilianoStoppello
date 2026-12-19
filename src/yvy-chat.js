@@ -2198,7 +2198,6 @@ export async function sendYvyChatMessage(chatId, request, env) {
   const content = String(body.content || '').trim().slice(0, 12000);
   const attachment = body.attachment && typeof body.attachment === 'object' ? body.attachment : null;
   const mode = body.mode === 'code' ? 'code' : 'chat';
-  const activeBotId = String(body.botId || (mode === 'code' ? 'dev' : 'yvy')).trim().toLowerCase() || 'yvy';
   const isVoiceMode = Boolean(body.voiceMode);
   const plugins = body.plugins && typeof body.plugins === 'object' ? body.plugins : {};
   const useWorkspacePlugin = plugins.workspace !== false;
@@ -2214,8 +2213,19 @@ export async function sendYvyChatMessage(chatId, request, env) {
   let chat = await env.DB.prepare('SELECT * FROM yvy_chats WHERE id = ?').bind(chatId).first();
   if (!chat) return json({ error: 'Chat no encontrado' }, 404);
 
-  const model = ALLOWED_MODELS.includes(body.model) ? body.model : chat.model || ALLOWED_MODELS[0];
   const userText = content || (attachment?.type === 'image' ? 'Analizá esta imagen.' : `Analizá el archivo adjunto: ${attachment?.name || 'archivo'}`);
+  const hasImageAtt = Boolean(
+    attachment &&
+      (attachment.type === 'image' ||
+        (typeof attachment.data === 'string' && attachment.data.startsWith('data:image/')))
+  );
+
+  // Automatic backend routing: chooses internal specialist profile + optimal Workers AI engine invisibly
+  const routed = await import('./yvy-superbot.js')
+    .then((m) => m.autoRouteYvyTurn({ text: userText, mode, hasImage: hasImageAtt, repoContext }))
+    .catch(() => ({ botId: mode === 'code' ? 'dev' : 'yvy', model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast' }));
+  const activeBotId = routed.botId;
+  const model = routed.model;
   const attachmentUrl = await saveChatAttachmentToR2(attachment, env);
   const attachmentType = attachment ? String(attachment.type || 'file').slice(0, 60) : null;
 
