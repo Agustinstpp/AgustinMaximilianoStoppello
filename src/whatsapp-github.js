@@ -439,11 +439,23 @@ async function runWhatsAppPrReviewFlow(env, ghEnv, { prNumberFilter = null, onPr
     const BATCH_SIZE = 4;
 
     async function publishReviewEntry(entry) {
-      const { ctx, skipped, decision, summary, commentBodyBase } = entry;
-      const { pr, ciStatus, pendingChecks } = ctx;
+      const { ctx, skipped, waitingChecks, decision, summary, commentBodyBase } = entry;
+      const { pr, ciStatus, pendingChecks, hasConflicts, mergeableUnknown, isBehind } = ctx;
 
       if (skipped) {
         skippedList.push(`• *#${pr.number}* — ${pr.title} (@${pr.author}): ya revisado en el último commit, sin cambios nuevos.`);
+        return;
+      }
+
+      if (waitingChecks) {
+        const waitReason = pendingChecks.length
+          ? `checks en curso: ${pendingChecks.join(', ')}`
+          : mergeableUnknown
+            ? 'calculando conflictos de merge'
+            : 'esperando que inicien y terminen los checks de CI (lint, typecheck, tests, build y preview)';
+        pendingCiList.push(
+          `• *#${pr.number}* — ${pr.title} (@${pr.author}): sin revisar ni comentar todavía (${waitReason}).\n  ${pr.htmlUrl}`
+        );
         return;
       }
 
@@ -451,21 +463,13 @@ async function runWhatsAppPrReviewFlow(env, ghEnv, { prNumberFilter = null, onPr
         const marker = pr.headSha ? `\n\n<!-- yvy-pr-review:${pr.headSha} -->` : '';
         const finalComment = `${commentBodyBase}${marker}`;
 
-        if (ciStatus === 'pending' && decision === 'APPROVE') {
-          const pendingBody = `${commentBodyBase}\n\n---\n⏳ **Estado del merge:** En espera porque los checks de CI todavía están corriendo (${pendingChecks.join(', ')}). Se mergeará y borrará la rama en cuanto finalicen en verde.${marker}`;
-          await postPullRequestComment(ghEnv, repo, pr.number, pendingBody).catch(() => {});
-          pendingCiList.push(
-            `• *#${pr.number}* — ${pr.title} (@${pr.author}): análisis documentado, esperando CI (${pendingChecks.join(', ')}).\n  ${pr.htmlUrl}`
-          );
-          return;
-        }
-
-        if (decision === 'APPROVE') {
+        if (decision === 'APPROVE' && ciStatus === 'pass' && !hasConflicts && !mergeableUnknown && !isBehind) {
           await submitPullRequestReview(ghEnv, repo, pr.number, { event: 'APPROVE', body: finalComment });
           try {
             await mergePullRequest(ghEnv, repo, pr.number, {
               commitTitle: `${pr.title} (#${pr.number})`,
               mergeMethod: 'squash',
+              sha: pr.headSha,
             });
             let branchNote = '';
             const isSameRepo = !pr.headRepoFullName || pr.headRepoFullName.toLowerCase() === repo.toLowerCase();
@@ -522,12 +526,20 @@ async function runWhatsAppPrReviewFlow(env, ghEnv, { prNumberFilter = null, onPr
             pendingChecks,
             ignoredChecks,
             hasConflicts,
+            mergeableUnknown,
+            isBehind,
+            awaitingChecks,
             alreadyReviewedSha,
             policyIssues,
           } = ctx;
 
           if (alreadyReviewedSha) {
             return { item, ctx, skipped: true };
+          }
+
+          // Strict gate: wait until ALL checks complete and mergeability is known before commenting/reviewing.
+          if (awaitingChecks) {
+            return { item, ctx, waitingChecks: true };
           }
 
           let diffBudget = 10000;
@@ -542,7 +554,15 @@ async function runWhatsAppPrReviewFlow(env, ghEnv, { prNumberFilter = null, onPr
 
           const hardBlockers = [];
           if (hasConflicts) hardBlockers.push('El PR tiene conflictos de merge con la rama base.');
-          if (ciStatus === 'fail') hardBlockers.push(`Checks obligatorios de CI fallidos: ${failedChecks.join(', ')}.`);
+          if (isBehind) hardBlockers.push(`La rama está desactualizada respecto de \`${pr.baseRef}\` (estado: behind).`);
+          if (ciStatus !== 'pass') {
+            hardBlockers.push(
+              failedChecks.length
+                ? `Checks obligatorios fallidos: ${failedChecks.join(', ')}.`
+                : `Los checks de CI/deploy no finalizaron en verde (estado: ${ciStatus}).`
+            );
+          }
+          if (mergeableUnknown) hardBlockers.push('GitHub todavía no confirmó el estado de mergeabilidad del PR.');
           for (const issue of policyIssues) hardBlockers.push(issue);
 
           const ciDetailsBlock = failedCheckDetails?.length

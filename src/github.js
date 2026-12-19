@@ -1897,26 +1897,39 @@ export async function getPullRequestReviewContext(env, repo, prNumber) {
     patch: String(f.patch || ''),
   }));
 
-  const checkRuns = Array.isArray(checkRunsRaw?.check_runs) ? checkRunsRaw.check_runs : [];
+  const rawCheckRuns = Array.isArray(checkRunsRaw?.check_runs) ? checkRunsRaw.check_runs : [];
   const failedChecks = [];
   const failedCheckDetails = [];
   const pendingChecks = [];
   const passedChecks = [];
   const ignoredChecks = [];
 
-  // Optional external preview checks (e.g. Cloudflare Workers Builds preview) should not block merge
-  const isNonBlockingPreviewCheck = (name = '') => /^workers builds:/i.test(String(name).trim());
+  // Exclude Yvy's own workflows so she never blocks on herself; ALL real CI + Workers Builds checks are enforced.
+  const isSelfYvyCheck = (name = '') =>
+    /^(yvy pr gatekeeper|yvy autonomous reply)/i.test(String(name).trim());
+
+  // Deduplicate retried check runs by name, keeping the latest execution for each check.
+  const latestChecksByName = new Map();
+  for (const cr of rawCheckRuns) {
+    const name = String(cr?.name || 'check').trim();
+    if (isSelfYvyCheck(name)) continue;
+    const prev = latestChecksByName.get(name);
+    if (!prev) {
+      latestChecksByName.set(name, cr);
+      continue;
+    }
+    const prevTs = Date.parse(prev.completed_at || prev.started_at || '') || 0;
+    const currTs = Date.parse(cr.completed_at || cr.started_at || '') || 0;
+    if (currTs > prevTs || (currTs === prevTs && Number(cr.id || 0) > Number(prev.id || 0))) {
+      latestChecksByName.set(name, cr);
+    }
+  }
+  const checkRuns = Array.from(latestChecksByName.values());
 
   for (const cr of checkRuns) {
     const name = cr.name || 'check';
-    if (isNonBlockingPreviewCheck(name)) {
-      if (cr.status === 'completed' && !['success', 'neutral', 'skipped'].includes(cr.conclusion)) {
-        ignoredChecks.push(`${name} (${cr.conclusion || 'failure'}, preview no bloqueante)`);
-      }
-      continue;
-    }
     if (cr.status !== 'completed') {
-      pendingChecks.push(`${name} (${cr.status})`);
+      pendingChecks.push(`${name} (${cr.status || 'pending'})`);
     } else if (['success', 'neutral', 'skipped'].includes(cr.conclusion)) {
       passedChecks.push(name);
     } else {
@@ -1924,6 +1937,7 @@ export async function getPullRequestReviewContext(env, repo, prNumber) {
       const detailParts = [`Check "${name}" (${cr.conclusion || 'failure'})`];
       if (cr.output?.title) detailParts.push(`Título: ${cr.output.title}`);
       if (cr.output?.summary) detailParts.push(`Resumen: ${String(cr.output.summary).slice(0, 800)}`);
+      if (cr.details_url || cr.html_url) detailParts.push(`Logs: ${cr.details_url || cr.html_url}`);
       if (cr.id) {
         const anns = await ghFetchAny(
           env,
@@ -1943,11 +1957,13 @@ export async function getPullRequestReviewContext(env, repo, prNumber) {
     }
   }
 
-  // Fallback to legacy commit statuses if no check_runs exist
-  if (!checkRuns.length && statusRaw?.statuses?.length) {
+  // Also include legacy commit statuses (deduplicated by context)
+  if (statusRaw?.statuses?.length) {
+    const seenContexts = new Set(checkRuns.map((c) => String(c.name || '').toLowerCase()));
     for (const st of statusRaw.statuses) {
-      const name = st.context || 'status';
-      if (isNonBlockingPreviewCheck(name)) continue;
+      const name = String(st.context || 'status').trim();
+      if (isSelfYvyCheck(name) || seenContexts.has(name.toLowerCase())) continue;
+      seenContexts.add(name.toLowerCase());
       if (st.state === 'success') passedChecks.push(name);
       else if (st.state === 'pending') pendingChecks.push(`${name} (pending)`);
       else {
@@ -1958,8 +1974,8 @@ export async function getPullRequestReviewContext(env, repo, prNumber) {
   }
 
   let ciStatus = 'none';
-  if (failedChecks.length) ciStatus = 'fail';
-  else if (pendingChecks.length) ciStatus = 'pending';
+  if (pendingChecks.length) ciStatus = 'pending';
+  else if (failedChecks.length) ciStatus = 'fail';
   else if (passedChecks.length) ciStatus = 'pass';
 
   const marker = headSha ? `<!-- yvy-pr-review:${headSha} -->` : '';
@@ -1986,6 +2002,10 @@ export async function getPullRequestReviewContext(env, repo, prNumber) {
   }
 
   const hasConflicts = pr?.mergeable === false || pr?.mergeable_state === 'dirty';
+  const mergeableUnknown = pr?.mergeable === null || pr?.mergeable_state === 'unknown';
+  const isBehind = pr?.mergeable_state === 'behind';
+  // Never review, comment, approve, or merge while any check is still running/pending or mergeability is unknown.
+  const awaitingChecks = ciStatus === 'pending' || ciStatus === 'none' || mergeableUnknown;
 
   return {
     pr: {
@@ -2013,6 +2033,9 @@ export async function getPullRequestReviewContext(env, repo, prNumber) {
     pendingChecks,
     ignoredChecks,
     hasConflicts,
+    mergeableUnknown,
+    isBehind,
+    awaitingChecks,
     alreadyReviewedSha,
     policyIssues,
   };
@@ -2038,10 +2061,16 @@ export async function submitPullRequestReview(env, repo, prNumber, { event, body
   }
 }
 
-export async function mergePullRequest(env, repo, prNumber, { commitTitle = '', mergeMethod = 'squash' } = {}) {
+export async function mergePullRequest(
+  env,
+  repo,
+  prNumber,
+  { commitTitle = '', mergeMethod = 'squash', sha = '' } = {}
+) {
   const payload = {
     merge_method: mergeMethod,
     ...(commitTitle ? { commit_title: commitTitle } : {}),
+    ...(sha ? { sha } : {}),
   };
   try {
     return await ghFetchAny(env, `/repos/${repo}/pulls/${encodeURIComponent(prNumber)}/merge`, {

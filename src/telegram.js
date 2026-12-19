@@ -1778,12 +1778,21 @@ async function runTelegramPrReviewFlow(env, token, chatId, { repoHint = '', sess
             pendingChecks,
             ignoredChecks,
             hasConflicts,
+            mergeableUnknown,
+            isBehind,
+            awaitingChecks,
             alreadyReviewedSha,
             policyIssues,
           } = ctx;
 
           if (alreadyReviewedSha) {
             return { item, ctx, skipped: true };
+          }
+
+          // Strict gate: wait until ALL checks (lint, typecheck, tests, build, Workers Builds) complete
+          // and GitHub finishes computing mergeability. Do NOT comment, approve, or stamp headSha early.
+          if (awaitingChecks) {
+            return { item, ctx, waitingChecks: true };
           }
 
           let diffBudget = 12000;
@@ -1798,7 +1807,15 @@ async function runTelegramPrReviewFlow(env, token, chatId, { repoHint = '', sess
 
           const hardBlockers = [];
           if (hasConflicts) hardBlockers.push('El PR tiene conflictos de merge con la rama base.');
-          if (ciStatus === 'fail') hardBlockers.push(`Checks obligatorios de CI fallidos: ${failedChecks.join(', ')}.`);
+          if (isBehind) hardBlockers.push(`La rama está desactualizada respecto de \`${pr.baseRef}\` (estado: behind).`);
+          if (ciStatus !== 'pass') {
+            hardBlockers.push(
+              failedChecks.length
+                ? `Checks obligatorios fallidos: ${failedChecks.join(', ')}.`
+                : `Los checks de CI/deploy no finalizaron en verde (estado: ${ciStatus}).`
+            );
+          }
+          if (mergeableUnknown) hardBlockers.push('GitHub todavía no confirmó el estado de mergeabilidad del PR.');
           for (const issue of policyIssues) hardBlockers.push(issue);
 
           const ciDetailsBlock = failedCheckDetails?.length
@@ -1882,11 +1899,23 @@ ${fileSnippets.join('\n\n') || '(sin archivos)'}`;
 
     // Fase 2: aplicar reviews y merges en orden de PR con aislamiento de errores por PR
     for (const entry of analyzedItems) {
-      const { ctx, skipped, decision, summary, commentBodyBase } = entry;
-      const { pr, ciStatus, pendingChecks } = ctx;
+      const { ctx, skipped, waitingChecks, decision, summary, commentBodyBase } = entry;
+      const { pr, ciStatus, pendingChecks, hasConflicts, mergeableUnknown, isBehind } = ctx;
 
       if (skipped) {
         skippedList.push(`- **#${pr.number}** — ${pr.title} (@${pr.author}): ya revisado en el último commit, sin cambios nuevos.`);
+        continue;
+      }
+
+      if (waitingChecks) {
+        const waitReason = pendingChecks.length
+          ? `checks en curso: ${pendingChecks.join(', ')}`
+          : mergeableUnknown
+            ? 'calculando conflictos de merge'
+            : 'esperando que inicien y terminen los checks de CI (lint, typecheck, tests, build y preview)';
+        pendingCiList.push(
+          `- **#${pr.number}** — ${pr.title} (@${pr.author}): sin revisar ni comentar todavía (${waitReason}).\n  ${pr.htmlUrl}`
+        );
         continue;
       }
 
@@ -1894,21 +1923,13 @@ ${fileSnippets.join('\n\n') || '(sin archivos)'}`;
         const marker = pr.headSha ? `\n\n<!-- yvy-pr-review:${pr.headSha} -->` : '';
         const finalComment = `${commentBodyBase}${marker}`;
 
-        if (ciStatus === 'pending' && decision === 'APPROVE') {
-          const pendingBody = `${commentBodyBase}\n\n---\n⏳ **Estado del merge:** En espera porque los checks de CI todavía están corriendo (${pendingChecks.join(', ')}). Se mergeará y borrará la rama en cuanto finalicen en verde.${marker}`;
-          await postPullRequestComment(env, repo, pr.number, pendingBody).catch(() => {});
-          pendingCiList.push(
-            `- **#${pr.number}** — ${pr.title} (@${pr.author}): análisis documentado, esperando CI (${pendingChecks.join(', ')}).\n  ${pr.htmlUrl}`
-          );
-          continue;
-        }
-
-        if (decision === 'APPROVE') {
+        if (decision === 'APPROVE' && ciStatus === 'pass' && !hasConflicts && !mergeableUnknown && !isBehind) {
           await submitPullRequestReview(env, repo, pr.number, { event: 'APPROVE', body: finalComment });
           try {
             await mergePullRequest(env, repo, pr.number, {
               commitTitle: `${pr.title} (#${pr.number})`,
               mergeMethod: 'squash',
+              sha: pr.headSha,
             });
             let branchNote = '';
             const isSameRepo = !pr.headRepoFullName || pr.headRepoFullName.toLowerCase() === repo.toLowerCase();
