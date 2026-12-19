@@ -17,6 +17,7 @@ import {
   upsertFinanceAccountRecord,
   listFinanceAccounts,
   resolveExistingAccountFromList,
+  getAutoCreatableAccountSpec,
   parseTransferMeta,
 } from './finance.js';
 import { publishGithubBranchPr } from './github.js';
@@ -49,8 +50,22 @@ export const ALLOWED_MODELS = [
   'gemini:gemini-3.1-pro-preview',
 ];
 
-async function callSingleGeminiModel(geminiModel, systemPrompt, contents, apiKey, maxOutputTokens) {
+async function callSingleGeminiModel(
+  geminiModel,
+  systemPrompt,
+  contents,
+  apiKey,
+  maxOutputTokens,
+  { temperature = 0.7, responseMimeType = null } = {}
+) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel)}:generateContent`;
+  const generationConfig = {
+    temperature: typeof temperature === 'number' ? Math.max(0, Math.min(2, temperature)) : 0.7,
+    maxOutputTokens: Math.max(1024, Math.min(32768, Number(maxOutputTokens) || 4096)),
+  };
+  if (responseMimeType) {
+    generationConfig.responseMimeType = responseMimeType;
+  }
   const res = await fetch(url, {
     method: 'POST',
     headers: {
@@ -60,10 +75,7 @@ async function callSingleGeminiModel(geminiModel, systemPrompt, contents, apiKey
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: systemPrompt }] },
       contents,
-      generationConfig: {
-        temperature: 0.7,
-        maxOutputTokens: Math.max(1024, Math.min(32768, Number(maxOutputTokens) || 4096)),
-      },
+      generationConfig,
     }),
   });
 
@@ -99,7 +111,15 @@ async function callSingleGeminiModel(geminiModel, systemPrompt, contents, apiKey
   };
 }
 
-async function callGeminiApi(geminiModel, systemPrompt, messages, attachment, env, maxOutputTokens = 4096) {
+async function callGeminiApi(
+  geminiModel,
+  systemPrompt,
+  messages,
+  attachment,
+  env,
+  maxOutputTokens = 4096,
+  genOptions = {}
+) {
   const apiKey = String(env?.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
     return { ok: false, error: 'GEMINI_API_KEY no está configurada en el servidor.' };
@@ -140,7 +160,7 @@ async function callGeminiApi(geminiModel, systemPrompt, messages, attachment, en
 
   let lastFail = null;
   for (const candidateModel of candidates) {
-    const res = await callSingleGeminiModel(candidateModel, systemPrompt, contents, apiKey, maxOutputTokens);
+    const res = await callSingleGeminiModel(candidateModel, systemPrompt, contents, apiKey, maxOutputTokens, genOptions);
     if (res.ok) return res;
     lastFail = res;
     // Only retry fallback models on quota (429), tier/billing (402), or model-not-found/unavailable (404/503)
@@ -533,6 +553,34 @@ export async function buildLiveWorkspaceContext(env) {
       // ignore if tables not migrated yet
     }
 
+    // Also load recent Yvy Meet in-person meetings (non-fatal if table not migrated yet)
+    let meetingsSection = '';
+    try {
+      const mtRes = await env.DB.prepare(
+        `SELECT id, title, status, duration_sec, notes_json, updated_at
+         FROM yvy_meetings
+         ORDER BY updated_at DESC LIMIT 6`
+      ).all();
+      const mtRows = mtRes?.results || [];
+      if (mtRows.length) {
+        meetingsSection = `REUNIONES PRESENCIALES RECIENTES (Yvy Meet, ${mtRows.length}):\n${mtRows
+          .map((m) => {
+            let sum = '';
+            try {
+              const nj = m.notes_json ? JSON.parse(m.notes_json) : null;
+              sum = nj?.summary ? String(nj.summary).replace(/\s+/g, ' ').slice(0, 180) : '';
+            } catch {
+              // ignore
+            }
+            const mins = Math.max(1, Math.round(Number(m.duration_sec || 0) / 60));
+            return `- [ID:${m.id}] (${m.status}, ${mins} min) "${m.title}"${sum ? ` — Resumen: ${sum}` : ''}`;
+          })
+          .join('\n')}`;
+      }
+    } catch {
+      // ignore if yvy_meetings not migrated yet
+    }
+
     return [
       `FECHA Y HORA ACTUAL (Argentina): ${nowAr} (Hoy ISO: ${todayAr})`,
       `TRÁFICO DEL SITIO (últimos 7 días): ${st.pv || 0} visitas, ${st.ses || 0} sesiones únicas.`,
@@ -557,6 +605,7 @@ export async function buildLiveWorkspaceContext(env) {
               .join('\n')
           : '- Sin eventos registrados.'
       }`,
+      ...(meetingsSection ? [meetingsSection] : []),
       ...(financeSection ? [financeSection] : []),
       ...(notifSection ? [notifSection] : []),
       `ARTÍCULOS DEL BLOG (${posts.length}):\n${
@@ -1024,6 +1073,35 @@ export async function executeYvyActions(rawReply, env, options = {}) {
     accounts = await listFinanceAccounts(env).catch(() => []);
     const simAccounts = accounts.map((a) => ({ ...a }));
     const simBalances = Object.fromEntries(simAccounts.map((a) => [a.id, Number(a.balance || 0)]));
+    const autoCreatedAccountActions = [];
+
+    const ensureSimAccount = (rawAccName, currencyHint = 'ARS') => {
+      const existing = resolveExistingAccountFromList(simAccounts, rawAccName);
+      if (existing) return existing;
+      const spec = getAutoCreatableAccountSpec(rawAccName, currencyHint);
+      if (!spec) return null;
+      // Check again by canonical name (e.g. "cash" -> "Efectivo")
+      const byCanonical = resolveExistingAccountFromList(simAccounts, spec.name);
+      if (byCanonical) return byCanonical;
+      const fakeId = `sim-auto-${simAccounts.length + 1}`;
+      const newAcc = {
+        id: fakeId,
+        name: spec.name,
+        kind: spec.kind,
+        currency: spec.currency,
+        balance: 0,
+      };
+      simAccounts.push(newAcc);
+      simBalances[fakeId] = 0;
+      autoCreatedAccountActions.push({
+        type: 'upsert_finance_account',
+        name: spec.name,
+        kind: spec.kind,
+        currency: spec.currency,
+        balance: 0,
+      });
+      return newAcc;
+    };
 
     // Incorporate any upsert_finance_account actions into simAccounts/simBalances first
     for (const act of financeActions) {
@@ -1120,13 +1198,14 @@ export async function executeYvyActions(rawReply, env, options = {}) {
             validationIssues.push(`Falta indicar en qué cuenta o billetera impacta "${act.title}".`);
             continue;
           }
-          resolvedAcc = resolveExistingAccountFromList(simAccounts, accInput);
+          resolvedAcc = ensureSimAccount(accInput, act.currency || 'ARS');
           if (!resolvedAcc) {
             validationIssues.push(
-              `No reconocí la cuenta o billetera "${accInput}" para "${act.title}". Confirmame cuál de tus cuentas reales es.`
+              `No reconocí la cuenta o billetera "${accInput}" para "${act.title}". Confirmame cuál de tus cuentas reales es o si querés crearla.`
             );
             continue;
           }
+          act.account_name = resolvedAcc.name;
         }
 
         if (checkDuplicates && act.force_duplicate !== true) {
@@ -1157,8 +1236,8 @@ export async function executeYvyActions(rawReply, env, options = {}) {
         }
         const fromInput = String(act.from_account || act.from_account_name || act.account_name || '').trim();
         const toInput = String(act.to_account || act.to_account_name || '').trim();
-        const fromAcc = resolveExistingAccountFromList(simAccounts, fromInput);
-        const toAcc = resolveExistingAccountFromList(simAccounts, toInput);
+        const fromAcc = ensureSimAccount(fromInput, act.currency || 'ARS');
+        const toAcc = ensureSimAccount(toInput, act.currency || 'ARS');
 
         if (!fromAcc) {
           validationIssues.push(
@@ -1172,6 +1251,8 @@ export async function executeYvyActions(rawReply, env, options = {}) {
           );
           continue;
         }
+        act.from_account = fromAcc.name;
+        act.to_account = toAcc.name;
         if (fromAcc.id === toAcc.id) {
           validationIssues.push(
             `La cuenta de origen y destino de la transferencia no pueden ser la misma (${fromAcc.name}).`
@@ -1336,6 +1417,7 @@ export async function executeYvyActions(rawReply, env, options = {}) {
       const orderedFinanceActions = [
         ...financeActions.filter((a) => a.type === 'delete_finance_tx'),
         ...financeActions.filter((a) => a.type === 'update_finance_tx'),
+        ...autoCreatedAccountActions,
         ...financeActions.filter((a) => a.type === 'upsert_finance_account'),
         ...financeActions.filter((a) => a.type === 'create_finance_tx' && a.kind === 'income'),
         ...financeActions.filter((a) => a.type === 'transfer_finance_funds'),
@@ -1430,7 +1512,22 @@ export async function executeYvyActions(rawReply, env, options = {}) {
     }
   }
 
-  return { cleanReply, executed, blockedDuplicates, validationIssues, balanceWarnings, accounts };
+  // Also execute SuperBot actions (SAVE_USER_MEMORY, SAVE_BOT_MEMORY, CREATE_ROUTINE, ASK_BOT)
+  let finalCleanReply = cleanReply;
+  try {
+    const { executeSuperbotActions } = await import('./yvy-superbot.js');
+    const sbRes = await executeSuperbotActions(finalCleanReply, env, {
+      activeBotId: options?.botId || 'yvy',
+    });
+    finalCleanReply = sbRes.cleanReply;
+    for (const item of sbRes.executed || []) {
+      executed.push({ type: item.type, label: item.label, view: 'chat' });
+    }
+  } catch (err) {
+    console.error('executeSuperbotActions hook error:', err);
+  }
+
+  return { cleanReply: finalCleanReply, executed, blockedDuplicates, validationIssues, balanceWarnings, accounts };
 }
 
 const FINANCE_WRITE_TYPES = new Set([
@@ -1466,6 +1563,82 @@ export async function buildPostFinanceWriteSummary(env, executed = []) {
   return lines.join('\n');
 }
 
+const PHANTOM_WRITE_CLAIM_RE =
+  /\b(actualic[eé]|registr[eé]|cargu[eé]|guard[eé]|modifiqu[eé]|elimin[eé]|borr[eé]|correg[ií]|transfer[ií]|agend[eé]|acredit[eé]|cre[eé]|se\s+(?:registr[oó]|registraron|carg[oó]|cargaron|actualiz[oó]|actualizaron|acredit[oó]|acreditaron|transfiri[oó]|transfirieron|guard[oó]|guardaron|modific[oó]|modificaron|elimin[oó]|eliminaron|cre[oó]|crearon|descont[oó]|descontaron|pag[oó]|pagaron|anot[oó]|anotaron)|(?:qued[oó]|quedan|quedaron|ya\s+est[aá]n?)\s+(?:registrad|cargad|actualizad|guardad|acreditad|transferid|agendad|cread)|voy\s+a\s+(?:registrar|cargar|actualizar|transferir|crear|agendar)|te\s+propongo\s+(?:lo\s+siguiente|registrar|cargar))\b/i;
+
+const CHANGE_REQUEST_VERB_RE =
+  /\b(actualiz|cambi|correg|pon[eé]|dej[aá]|carg[aáeéoó]|sub[ií]|registr[aáeéoó]|anot[aáeé]|transfer|transfir|pas[eé]\s+(?:plata|dinero|\$|\d)|borr[aáeé]|elimin[aáeé]|modific[aáeé]|reemplaz[aáeé]|cre[aáeé]\s+(?:una?\s+)?(?:caja|cuenta|billetera|fondo|efectivo|gasto|ingreso|movimiento)|saldo|gast[aáeéoó]|ingres[aáeéoó]|entr[oóaá]\s+(?:plata|dinero|\$|\d)|pagu[eé]|pag[oóaá]|cobr[eéoóaá]|compr[eéoóaá]|deposit[eéoóaá]|acredit[eéoóaá]|saqu[eé]|extracci[oó]n|retir[eéoóaá]|pr[eé]stamo|agend[aáeé]|tarea|evento|nota)\b/i;
+
+const MONEY_AMOUNT_RE = /(?:\$|us\$|ars|usd)\s*\d|\b\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?\b|\b\d+(?:[.,]\d+)?\s*(?:pesos|ars|usd|d[oó]lares|lucas|mil)\b/i;
+
+const ACCOUNT_MENTION_RE =
+  /\b(naranja\s*x|aranja\s*x|nx|brubank|mercado\s*pago|mp|patagonia|corrientes|galicia|bna|naci[oó]n|ual[aá]|santander|bbva|macro|personal\s*pay|prex|astropay|modo|lemon|belo|binance|efectivo|cash|caja|billetera|tarjeta|cuenta)\b/i;
+
+const PURE_QUERY_RE =
+  /^\s*(?:\/(?:hoy|finanzas|start|ayuda|help|prs|issues|repo|code|voz|alertas|nuevo|cuenta)\b|(?:c[oó]mo|cu[aá]nto|cu[aá]l|cu[aá]les|qu[eé]\s+(?:tengo|debo|hay|venc|saldo)|mostrame|muestrame|decime|ver\s+|resumen|balance|estado\s+de\s+cuenta)\b)/i;
+
+const ASKS_CLARIFICATION_RE =
+  /(?:\?|\b(?:confirmame|decime\s+(?:exactamente|qu[eé]|cu[aá]l|de\s+qu[eé]|si)|no\s+(?:entend[ií]|reconoc[ií]|me\s+queda\s+claro|aparece|se\s+ve)|falta\s+(?:el\s+monto|la\s+cuenta|confirmar|indicar|especificar)|de\s+qu[eé]\s+(?:banco|tarjeta|cuenta|billetera)|qu[eé]\s+(?:cuenta|billetera|banco|tarjeta|monto|concepto))\b)/i;
+
+export function analyzeFinanceWriteIntent({
+  userText = '',
+  rawText = '',
+  extractedImageCtx = '',
+  replyText = '',
+  isCodeMode = false,
+} = {}) {
+  if (isCodeMode) {
+    return {
+      claimsWrite: false,
+      isChangeRequest: false,
+      shouldRecoverActions: false,
+    };
+  }
+
+  const uText = String(userText || '').trim();
+  const rText = String(rawText || uText).trim();
+  const aText = String(replyText || '').trim();
+  const imgCtx = String(extractedImageCtx || '').trim();
+
+  const claimsWrite = PHANTOM_WRITE_CLAIM_RE.test(aText);
+  const isPureQuery = PURE_QUERY_RE.test(rText) && !MONEY_AMOUNT_RE.test(uText) && !imgCtx;
+  const hasMoneyAndAccount = MONEY_AMOUNT_RE.test(uText) && ACCOUNT_MENTION_RE.test(uText);
+  const hasFinancialImage = Boolean(imgCtx) && /MOVIMIENTOS_VISIBLES|SALDO_ACTUAL_VISIBLE|MONTO_NETO|comprobante|resumen de tarjeta/i.test(imgCtx);
+  const imageMissingBank =
+    hasFinancialImage &&
+    /CUENTA_O_APP_VISIBLE\s*:\s*\*?\*?\s*No visible/i.test(imgCtx) &&
+    !ACCOUNT_MENTION_RE.test(uText);
+  const isChangeRequest = !isPureQuery && (CHANGE_REQUEST_VERB_RE.test(uText) || hasMoneyAndAccount || hasFinancialImage);
+  // If Yvy genuinely asked a clarifying question (and did NOT falsely claim it already saved anything), respect it!
+  const askedGenuineClarification = !claimsWrite && ASKS_CLARIFICATION_RE.test(aText);
+
+  const shouldRecoverActions = claimsWrite || (isChangeRequest && !imageMissingBank && !askedGenuineClarification);
+
+  return {
+    claimsWrite,
+    isChangeRequest,
+    shouldRecoverActions,
+  };
+}
+
+export function buildActionRecoveryInstruction(todayIso) {
+  return `[VERIFICACIÓN INTERNA OBLIGATORIA — MODO BANCO REAL]:
+No emitiste NINGÚN bloque [[ACTION:...]], por lo que la base de datos NO se modificó todavía.
+REGLAS ESTRICTAS PARA ESTA RESPUESTA:
+1. Emití AHORA TODOS los bloques [[ACTION:...]] necesarios al FINAL de tu respuesta (una línea por bloque, JSON válido, SIN backticks ni \`\`\`).
+2. Orden bancario automático:
+   - Si necesitás crear una caja/billetera nueva (ej. "Efectivo", "Caja chica"), emití primero:
+     [[ACTION:{"type":"upsert_finance_account","name":"Efectivo","kind":"cash","currency":"ARS","balance":0}]]
+   - Por cada INGRESO (cobro, transferencia recibida, préstamo acreditado):
+     [[ACTION:{"type":"create_finance_tx","kind":"income","title":"...","amount":400000,"currency":"ARS","category":"Ingresos","account_name":"Banco Patagonia","tx_date":"${todayIso}"}]]
+   - Por cada TRANSFERENCIA entre cuentas propias o EXTRACCIÓN A EFECTIVO (NUNCA como expense):
+     [[ACTION:{"type":"transfer_finance_funds","from_account":"Naranja X","to_account":"Efectivo","amount":11750,"currency":"ARS","tx_date":"${todayIso}","title":"Extracción a Efectivo"}]]
+   - Por cada GASTO / PAGO real:
+     [[ACTION:{"type":"create_finance_tx","kind":"expense","title":"...","amount":4500,"currency":"ARS","category":"General","account_name":"Naranja X","tx_date":"${todayIso}"}]]
+3. NO escribas resúmenes de saldos ni cuentas manuales (el sistema los adjunta reales desde la base).
+4. Si realmente falta un dato crítico (cuenta o monto) y NO figura en el historial ni en la captura, NO inventes: pedile ese dato puntual a Agustín en 1 línea sin emitir acciones.`;
+}
+
 export async function extractImageStructuredData(env, attachment, userHint = '') {
   if (!attachment || attachment.type !== 'image' || !attachment.data) return '';
 
@@ -1479,8 +1652,9 @@ Devolvé el detalle estructurado en español con estos campos:
 - SALDO_ACTUAL_VISIBLE: (si la imagen muestra la pantalla principal con el saldo disponible de la cuenta, escribir el número exacto en decimal estándar ej: 38513.55; si no muestra saldo total, escribir "No visible")
 - FECHA: (YYYY-MM-DD o fecha/hora visible, ej: "Hoy 12:17")
 - MONEDA: (ARS o USD según símbolos o formato)
-- MOVIMIENTOS_VISIBLES: (si hay lista de movimientos, listar CADA fila visible en orden cronológico o de aparición, respetando el texto EXACTO impreso en pantalla — ej: "Cloudflare" NO "Clover", "Canva", "Percepción Ganancias (ARCA)", "De una cuenta tuya (logo NX / Naranja X)" — con signo + o - y monto exacto convertido a decimal estándar; si no hay movimientos, "No aplica")
-- MONTO_BRUTO_O_SUBTOTAL: (si es comprobante único, número exacto; si es captura de saldo o lista de movimientos, "Ver SALDO_ACTUAL_VISIBLE / MOVIMIENTOS_VISIBLES")
+- MOVIMIENTOS_VISIBLES: (si hay lista de movimientos, listar CADA fila visible en orden cronológico o de aparición, respetando el texto EXACTO impreso en pantalla — ej: "Cloudflare" NO "Clover", "Canva", "Percepción Ganancias (ARCA)", "BONIF. CONSUMO FREDDO -$6.540,00" — con signo + o - y monto exacto convertido a decimal estándar; si no hay movimientos, "No aplica")
+- BONIFICACIONES_O_DESCUENTOS: (si aparecen líneas de "BONIF.", "BONIFICACIÓN", "DESCUENTO" o "REINTEGRO" asociadas a un consumo, listar cada par consumo - bonificación = monto neto exacto a pagar; si no hay, "No aplica")
+- MONTO_BRUTO_O_SUBTOTAL: (si es comprobante único o resumen de tarjeta, número exacto; si es captura de saldo o lista de movimientos, "Ver SALDO_ACTUAL_VISIBLE / MOVIMIENTOS_VISIBLES")
 - RETENCIONES_E_IMPUESTOS: (listar cada retención/percepción/impuesto visible con su monto exacto)
 - COMISIONES_O_CARGOS: (listar comisiones/aranceles si aparecen)
 - MONTO_NETO_ACREDITADO_O_PAGADO: (si es comprobante único, número exacto)
@@ -1754,7 +1928,17 @@ export async function fetchLiveWebContext(userText) {
 
 export async function runYvyCompletion(
   env,
-  { model, systemPrompt, messages, attachment = null, maxTokens = 4096, forceDirectAi = false, fallbackToWorkersAi = false }
+  {
+    model,
+    systemPrompt,
+    messages,
+    attachment = null,
+    maxTokens = 4096,
+    forceDirectAi = false,
+    fallbackToWorkersAi = false,
+    temperature = 0.7,
+    responseMimeType = null,
+  }
 ) {
   let rawReply = '';
   let turnUsage = null;
@@ -1764,7 +1948,10 @@ export async function runYvyCompletion(
   if (effectiveProvider === 'gemini') {
     const geminiModel = model.slice('gemini:'.length);
     try {
-      const gRes = await callGeminiApi(geminiModel, systemPrompt, messages, attachment, env, maxTokens);
+      const gRes = await callGeminiApi(geminiModel, systemPrompt, messages, attachment, env, maxTokens, {
+        temperature,
+        responseMimeType,
+      });
       if (gRes.ok) {
         rawReply = gRes.reply;
         turnUsage = gRes.usage || null;
@@ -1899,6 +2086,7 @@ Si Agustín te pide crear un evento, tarea, nota o borrador usando los datos de 
         const aiRes = await env.AI.run(fallbackModel, {
           messages: [{ role: 'system', content: systemPrompt }, ...effectiveMessages],
           max_tokens: Math.min(maxTokens, 4096),
+          temperature: typeof temperature === 'number' ? Math.max(0, Math.min(2, temperature)) : 0.6,
         });
         rawReply = String(aiRes?.response || aiRes?.choices?.[0]?.message?.content || '').trim();
       } catch (err) {
@@ -2010,6 +2198,7 @@ export async function sendYvyChatMessage(chatId, request, env) {
   const content = String(body.content || '').trim().slice(0, 12000);
   const attachment = body.attachment && typeof body.attachment === 'object' ? body.attachment : null;
   const mode = body.mode === 'code' ? 'code' : 'chat';
+  const activeBotId = String(body.botId || (mode === 'code' ? 'dev' : 'yvy')).trim().toLowerCase() || 'yvy';
   const isVoiceMode = Boolean(body.voiceMode);
   const plugins = body.plugins && typeof body.plugins === 'object' ? body.plugins : {};
   const useWorkspacePlugin = plugins.workspace !== false;
@@ -2042,13 +2231,16 @@ export async function sendYvyChatMessage(chatId, request, env) {
   const needsAiTitle = !chat.title || chat.title === 'Nuevo chat';
   let nextTitle = chat.title || 'Nuevo chat';
 
-  // Fetch recent conversation history + live workspace context + live web search in parallel
-  const [{ results: histRows }, liveWorkspaceCtx, liveWebCtx] = await Promise.all([
+  // Fetch recent conversation history + live workspace context + live web search + SuperBot memory overlay in parallel
+  const [{ results: histRows }, liveWorkspaceCtx, liveWebCtx, superbotOverlay] = await Promise.all([
     env.DB.prepare('SELECT role, content FROM yvy_messages WHERE chat_id = ? ORDER BY id DESC LIMIT 12')
       .bind(chatId)
       .all(),
     useWorkspacePlugin ? buildLiveWorkspaceContext(env) : Promise.resolve(''),
     mode === 'code' ? Promise.resolve('') : fetchLiveWebContext(userText),
+    import('./yvy-superbot.js')
+      .then((m) => m.buildSuperbotPromptOverlay(env, activeBotId))
+      .catch(() => ''),
   ]);
 
   const messages = (histRows || [])
@@ -2057,14 +2249,19 @@ export async function sendYvyChatMessage(chatId, request, env) {
 
   const isGemini = model.startsWith('gemini:');
   let systemPrompt = isGemini
-    ? `Sos un asistente de inteligencia artificial avanzado integrado en el panel privado de Agustín Stoppello (agustinst.code). Respondé de forma clara, directa y precisa (español de Argentina) usando Markdown limpio.`
-    : `Sos Yvy, la asistente oficial de inteligencia artificial de Smart Techs Argentina integrada dentro del sistema privado de Agustín Stoppello (agustinst.code). Respondé de forma cálida, clara y directa al grano (español de Argentina) usando Markdown limpio.`;
+    ? `Sos un asistente ejecutivo de inteligencia artificial de alto nivel integrado en el panel privado de Agustín Stoppello (agustinst.code). Trabajás con máxima precisión analítica, síntesis estructurada y claridad ejecutiva (español de Argentina, Markdown limpio).`
+    : `Sos Yvy, la asistente ejecutiva oficial de inteligencia artificial de Smart Techs Argentina integrada en el sistema privado de Agustín Stoppello (agustinst.code). Trabajás con alto rigor analítico, síntesis ejecutiva de primer nivel, memoria de contexto y foco práctico (español de Argentina, Markdown limpio).`;
 
-  systemPrompt += `\n\nREGLAS DE CONVERSACIÓN (OBLIGATORIAS):
-1. Respondé ÚNICA y DIRECTAMENTE al último mensaje de Agustín. Sé clara, concisa y directa al grano.
-2. NUNCA repitas, vuelvas a listar ni vuelvas a ejecutar acciones que ya hiciste en mensajes anteriores (salvo que Agustín te lo pida explícitamente).
-3. Si el mensaje (o un audio transcripto) es confuso, incompleto, ambiguo o no entendés qué te está pidiendo, NO inventes ni adivines ni ejecutes acciones: decile con naturalidad que no terminaste de entender bien y pedile que te lo repita o aclare.
-4. SÍ estás conectada a internet en vivo: cuando recibas el bloque "INFORMACIÓN EN VIVO DE INTERNET", usá esos datos actuales directamente y nunca digas que no tenés acceso a internet.`;
+  systemPrompt += `\n\nREGLAS DE CONVERSACIÓN Y CALIDAD ANALÍTICA (OBLIGATORIAS):
+1. Respondé ÚNICA y DIRECTAMENTE al último mensaje de Agustín. Sé clara, concisa, precisa y accionable — cero relleno ni frases genéricas.
+2. Cuando Agustín te pida resumir, tomar notas, analizar una reunión, audio o documento, estructurá la respuesta con criterio ejecutivo claro: **Resumen ejecutivo**, **Puntos clave**, **Decisiones** y **Próximos pasos** (con responsables y fechas si existen).
+3. NUNCA repitas, vuelvas a listar ni vuelvas a ejecutar acciones que ya hiciste en mensajes anteriores (salvo que Agustín te lo pida explícitamente).
+4. Si el mensaje (o un audio transcripto) es confuso, incompleto, ambiguo o no entendés qué te está pidiendo, NO inventes ni adivines ni ejecutes acciones: decile con naturalidad que no terminaste de entender bien y pedile que te lo repita o aclare.
+5. SÍ estás conectada a internet en vivo: cuando recibas el bloque "INFORMACIÓN EN VIVO DE INTERNET", usá esos datos actuales directamente y nunca digas que no tenés acceso a internet.`;
+
+  if (superbotOverlay) {
+    systemPrompt += `\n\n${superbotOverlay}`;
+  }
 
   if (mode === 'code') {
     const filesSummary = workspaceFiles.length
@@ -2140,11 +2337,15 @@ REGLAS CRÍTICAS DE COMUNICACIÓN Y EJECUCIÓN (MUY IMPORTANTES):
 2. Si Agustín pide mejorar, detallar, cambiar el título o ajustar un evento/movimiento que ya está cargado (incluso uno que acabás de crear en el mensaje anterior), usá SIEMPRE update_event / update_finance_tx (con su ID exacto o match_title). NUNCA crees un duplicado si pidió modificar el existente.
 3. NUNCA muestres al usuario texto en crudo, JSON, comandos de terminal, curl, SQL, código técnico ni menciones las etiquetas [[ACTION:...]]. El sistema ejecuta los bloques [[ACTION:...]] en silencio y los oculta automáticamente.
 4. Tu respuesta visible para Agustín debe ser siempre natural, cálida, profesional y conversacional (español de Argentina): confirmale claramente qué cambio hiciste en su agenda/sistema (por ejemplo, el nuevo título, fecha/hora y un breve resumen del detalle actualizado), como un asistente personal humano de primer nivel.
-5. Solo emití [[ACTION:...]] cuando Agustín realmente pida crear, modificar, completar o eliminar algo.
-6. REGLA DE FINANZAS TIPO BANCO REAL (TRANSFERENCIAS, COHERENCIA Y PREGUNTAR ANTE DUDA):
-   - Si Agustín mueve plata de una cuenta suya a otra (ej. de Naranja X a Brubank) y luego paga desde la cuenta destino, emití PRIMERO \`transfer_finance_funds\` (con \`amount > 0\`, NUNCA 0 y NUNCA como \`expense\`+\`income\`) y DESPUÉS los \`create_finance_tx\` sobre la cuenta destino.
-   - Verificá que las cuentas existan en \`CUENTAS, BILLETERAS Y TARJETAS\`, que el saldo alcance tras la transferencia y que los nombres coincidan con la captura (ej. si la transcripción dice "Bruan" o "Uruguay" o "Clover", cruzalo con sus cuentas y la captura antes de actuar).
-   - Si falta un monto, cuenta origen/destino, o algo suena incoherente o ambiguo, NO emitas ningún \`[[ACTION:...]]\`: preguntale brevemente a Agustín para confirmar antes de registrar.`;
+5. REGISTRO AUTOMÁTICO OBLIGATORIO (MODO BANCO REAL — SIN PEDIR PERMISO):
+   - Cada vez que Agustín te informe un ingreso, gasto, pago, cobro, préstamo, transferencia, extracción a efectivo, creación de caja/billetera o cambio de saldo (aunque NO diga explícitamente "cargalo en el sistema"), ejecutá INMEDIATAMENTE los bloques \`[[ACTION:...]]\` en esa misma respuesta.
+   - PROHIBIDO responder "Voy a registrar...", "Te propongo registrar..." o "¿Querés que lo cargue?" si ya tenés los datos.
+   - PROHIBIDO decir "Se registró..." / "Cargué..." sin incluir los bloques \`[[ACTION:...]]\` reales al final.
+6. REGLA DE FINANZAS TIPO BANCO REAL (TRANSFERENCIAS, EXTRACCIONES, NUEVAS CAJAS Y COHERENCIA):
+   - Si Agustín mueve plata de una cuenta suya a otra (ej. de Naranja X a Brubank) o extrae efectivo (ej. de Naranja X a Efectivo), emití PRIMERO \`upsert_finance_account\` si la caja/cuenta no existe (ej. \`"name":"Efectivo","kind":"cash","balance":0\`) y luego \`transfer_finance_funds\` (con \`amount > 0\`, NUNCA 0 y NUNCA como \`expense\`).
+   - Si recibe un préstamo o ingreso en una cuenta y luego transfiere o paga desde otra, emití en el MISMO turno: 1) \`create_finance_tx\` (\`kind: "income"\`), 2) \`transfer_finance_funds\`, 3) \`create_finance_tx\` (\`kind: "expense"\`), 4) \`create_finance_reminder\` si hay cuotas futuras.
+   - Verificá que las cuentas existan (o crealas con \`upsert_finance_account\` si es una caja/billetera real nueva como Efectivo o Caja Chica) y cruzá nombres de audio contra la captura (ej. "Aranja X" = Naranja X, "Bruan" = Brubank).
+   - Si falta un monto o cuenta y no está en el historial ni captura, NO inventes ni emitas \`[[ACTION:...]]\`: preguntale en 1 línea.`;
   }
 
   let rawReply = '';
@@ -2163,23 +2364,66 @@ REGLAS CRÍTICAS DE COMUNICACIÓN Y EJECUCIÓN (MUY IMPORTANTES):
   }
 
   const { files: generatedFiles, cleanedReply: replyWithoutFiles } = extractGeneratedFiles(rawReply, mode);
-  const actionResult = useActionsPlugin
-    ? await executeYvyActions(replyWithoutFiles, env)
+  let actionResult = useActionsPlugin
+    ? await executeYvyActions(replyWithoutFiles, env, { botId: activeBotId })
     : { cleanReply: replyWithoutFiles, executed: [], blockedDuplicates: [], validationIssues: [], balanceWarnings: [], accounts: [] };
+
+  // Anti-Phantom-Action Guard for Web Chat (mirrors Telegram guard)
+  if (useActionsPlugin && mode !== 'code') {
+    const noGuardrailYet =
+      !actionResult.blockedDuplicates.length &&
+      !actionResult.validationIssues.length &&
+      !actionResult.balanceWarnings.length;
+    const intent = analyzeFinanceWriteIntent({
+      userText,
+      rawText: userText,
+      replyText: actionResult.cleanReply || '',
+      isCodeMode: false,
+    });
+    if (actionResult.executed.length === 0 && noGuardrailYet && intent.shouldRecoverActions) {
+      const recoveryMessages = [
+        ...messages,
+        { role: 'assistant', content: actionResult.cleanReply || replyWithoutFiles },
+        { role: 'user', content: buildActionRecoveryInstruction(getArgentinaTodayIso()) },
+      ];
+      const recovery = await runYvyCompletion(env, {
+        model,
+        systemPrompt,
+        messages: recoveryMessages,
+        attachment: null,
+        maxTokens: 1200,
+        forceDirectAi: true,
+        fallbackToWorkersAi: true,
+      });
+      actionResult = await executeYvyActions(recovery.reply, env, { botId: activeBotId });
+    }
+  }
+
   const { cleanReply, executed, blockedDuplicates, validationIssues, balanceWarnings, accounts } = actionResult;
   const hasGuardrail =
     blockedDuplicates.length > 0 || validationIssues.length > 0 || balanceWarnings.length > 0;
   const guardrailText = hasGuardrail
     ? formatFinanceGuardrailReply({ blockedDuplicates, validationIssues, balanceWarnings, accounts, executed }).visibleReply
     : '';
+  const postFinanceSummary = !hasGuardrail && executed.length ? await buildPostFinanceWriteSummary(env, executed) : '';
+  const finalIntentCheck = analyzeFinanceWriteIntent({
+    userText,
+    rawText: userText,
+    replyText: cleanReply || '',
+    isCodeMode: mode === 'code',
+  });
   const finalReply =
     guardrailText ||
-    cleanReply ||
-    (generatedFiles.length
-      ? `Listo, actualicé ${generatedFiles.length} archivo(s) en Code Studio.`
-      : executed.length
-        ? `Listo Agustín, ya apliqué los cambios en tu sistema:\n\n${executed.map((a) => `- **${a.label}**`).join('\n')}`
-        : rawReply);
+    (postFinanceSummary
+      ? `Listo Agustín, ya quedó registrado en el sistema:\n\n${postFinanceSummary}`
+      : executed.length === 0 && finalIntentCheck.claimsWrite && finalIntentCheck.isChangeRequest
+        ? 'Todavía no pude impactar ese movimiento en la base de datos. Confirmame cuenta, monto y tipo (ingreso, gasto o transferencia) así lo registro ahora mismo.'
+        : cleanReply ||
+          (generatedFiles.length
+            ? `Listo, actualicé ${generatedFiles.length} archivo(s) en Code Studio.`
+            : executed.length
+              ? `Listo Agustín, ya apliqué los cambios en tu sistema:\n\n${executed.map((a) => `- **${a.label}**`).join('\n')}`
+              : rawReply));
 
   if (needsAiTitle) {
     nextTitle = await generateAiChatTitle(userText, finalReply, env);
@@ -2279,6 +2523,31 @@ export async function buildFinanceSttPrompt(env) {
   }
 }
 
+const WHISPER_HALLUCINATION_PATTERNS = [
+  /^(subt[ií]tulos?\s+(realizados?|hechos?|creados?)\s+por\b.*)/i,
+  /^(gracias\s+por\s+(ver|escuchar|mirar|acompañarnos).*)/i,
+  /^(suscr[ií]b(ete|ite|anse)\b.*)/i,
+  /^(amara\.org\b.*)/i,
+  /^(m[uú]sica|aplausos|risas|silencio|sonido)\.?$/i,
+  /^[\s.,!?…\-–—•·]+$/,
+  /^(ok|okay|hmm+|eh+|ah+|uh+|mmm+)\.?$/i,
+];
+
+export function cleanWhisperTranscript(rawText) {
+  const text = String(rawText || '').replace(/\s+/g, ' ').trim();
+  if (!text || text.length < 2) return '';
+  for (const rx of WHISPER_HALLUCINATION_PATTERNS) {
+    if (rx.test(text)) return '';
+  }
+  // Detect repetitive loop hallucination (same short phrase repeated 4+ times)
+  const words = text.toLowerCase().split(/\s+/);
+  if (words.length >= 8) {
+    const unique = new Set(words);
+    if (unique.size <= 2) return '';
+  }
+  return text;
+}
+
 export async function transcribeAudioBytes(env, audioBytes, { language = 'es', prompt = '' } = {}) {
   if (!env?.AI) {
     throw new Error('Workers AI no está disponible en este entorno.');
@@ -2292,7 +2561,7 @@ export async function transcribeAudioBytes(env, audioBytes, { language = 'es', p
   }
 
   const base64Audio = uint8ToBase64(bytes);
-  const initialPrompt = prompt || (await buildFinanceSttPrompt(env));
+  const initialPrompt = String(prompt || (await buildFinanceSttPrompt(env))).slice(0, 720);
 
   // 1) Primary: Whisper Large V3 Turbo (highest accuracy for Argentine Spanish & tech terms)
   try {
@@ -2302,8 +2571,12 @@ export async function transcribeAudioBytes(env, audioBytes, { language = 'es', p
       task: 'transcribe',
       initial_prompt: initialPrompt,
     });
-    const text = String(res?.text || '').trim();
+    const text = cleanWhisperTranscript(res?.text || '');
     if (text) return { text, model: '@cf/openai/whisper-large-v3-turbo' };
+    if (res && typeof res.text === 'string') {
+      // Whisper succeeded but returned only silence/hallucination -> do not re-hallucinate on weaker model
+      return { text: '', model: '@cf/openai/whisper-large-v3-turbo' };
+    }
   } catch (err) {
     console.error('whisper-large-v3-turbo error:', err);
   }
@@ -2313,7 +2586,7 @@ export async function transcribeAudioBytes(env, audioBytes, { language = 'es', p
     audio: [...bytes],
   });
   return {
-    text: String(fb?.text || '').trim(),
+    text: cleanWhisperTranscript(fb?.text || ''),
     model: '@cf/openai/whisper',
   };
 }

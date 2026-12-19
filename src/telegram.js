@@ -12,6 +12,8 @@ import {
   formatFinanceGuardrailReply,
   buildFinanceSttPrompt,
   buildPostFinanceWriteSummary,
+  analyzeFinanceWriteIntent,
+  buildActionRecoveryInstruction,
 } from './yvy-chat.js';
 import { getArgentinaTodayIso } from './finance.js';
 import {
@@ -32,11 +34,14 @@ import {
 import { readMailNotificationContext } from './google.js';
 
 const DEFAULT_PR_REVIEW_REPO = 'Smart-Techs-Arg/PeakSocial';
-const TG_COMMANDS_VERSION = '2026-12-08-v4-issues-prs';
+const TG_COMMANDS_VERSION = '2026-12-19-v5-superbot';
 const TG_BOT_COMMANDS = [
   { command: 'start', description: 'Panel completo de inicio (Dashboard)' },
   { command: 'hoy', description: 'Resumen de agenda, tareas y novedades' },
   { command: 'finanzas', description: 'Balance del mes, saldos y vencimientos' },
+  { command: 'bots', description: 'Ver o cambiar de bot especializado (SuperBot)' },
+  { command: 'memoria', description: 'Ver o agregar reglas a tu USER.md compartida' },
+  { command: 'rutinas', description: 'Ver rutinas autónomas programadas' },
   { command: 'prs', description: 'Revisar, aprobar y mergear todos los PRs abiertos' },
   { command: 'issues', description: 'Ver issues abiertos reales de GitHub' },
   { command: 'cuenta', description: 'Elegir cuenta de GitHub (Yvy Bot o Personal)' },
@@ -70,6 +75,7 @@ const TG_ALERTS_KV_KEY = 'telegram_alerts_enabled';
 const TG_CODE_MODE_KV_KEY = 'telegram_code_mode';
 const TG_CODE_REPO_KV_KEY = 'telegram_code_repo';
 const TG_GH_ACCOUNT_KV_KEY = 'telegram_gh_account';
+const TG_ACTIVE_BOT_KV_KEY = 'telegram_active_bot';
 
 async function getActiveTelegramGithubAccount(env) {
   const stored = (await getKv(env, TG_GH_ACCOUNT_KV_KEY)) || '';
@@ -204,12 +210,14 @@ async function tgSendMessage(token, chatId, text, replyToMessageId = null, { htm
   }
 }
 
-export async function sendTelegramAlert(env, { category = 'system', title = '', body = '' } = {}) {
+export async function sendTelegramAlert(env, { category = 'system', title = '', body = '', bypassToggle = false } = {}) {
   const token = String(env?.TELEGRAM_BOT_TOKEN || '').trim();
   if (!token) return { sent: false };
 
-  const alertsEnabled = (await getKv(env, TG_ALERTS_KV_KEY)) !== 'false';
-  if (!alertsEnabled) return { sent: false, skipped: true };
+  if (!bypassToggle) {
+    const alertsEnabled = (await getKv(env, TG_ALERTS_KV_KEY)) !== 'false';
+    if (!alertsEnabled) return { sent: false, skipped: true };
+  }
 
   const envAllowed = String(env?.TELEGRAM_ALLOWED_CHAT_ID || '').trim();
   const chatId = envAllowed ? envAllowed.split(',')[0].trim() : await getKv(env, TG_OWNER_KV_KEY);
@@ -217,6 +225,8 @@ export async function sendTelegramAlert(env, { category = 'system', title = '', 
 
   const catMeta = {
     github: { icon: '🐙', label: 'Novedad en GitHub' },
+    yvy_github: { icon: '🤖', label: 'Reporte Yvy · GitHub' },
+    routine: { icon: '⏰', label: 'Rutina Autónoma Yvy' },
     mail: { icon: '✉️', label: 'Nuevo correo' },
     calendar: { icon: '📅', label: 'Recordatorio de Agenda' },
     finance: { icon: '💳', label: 'Aviso Contable' },
@@ -227,6 +237,16 @@ export async function sendTelegramAlert(env, { category = 'system', title = '', 
   const msg = `${catMeta.icon} **${catMeta.label}**\n**${title}**${body ? `\n${body}` : ''}`;
   await tgSendMessage(token, chatId, msg);
   return { sent: true };
+}
+
+export async function sendTelegramReport(env, markdownText, { replyMarkup = null } = {}) {
+  const token = String(env?.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!token) return { sent: false, reason: 'missing_token' };
+  const envAllowed = String(env?.TELEGRAM_ALLOWED_CHAT_ID || '').trim();
+  const chatId = envAllowed ? envAllowed.split(',')[0].trim() : await getKv(env, TG_OWNER_KV_KEY);
+  if (!chatId) return { sent: false, reason: 'missing_chat_id' };
+  await tgSendMessage(token, chatId, markdownText, null, { html: true, replyMarkup });
+  return { sent: true, chatId };
 }
 
 export async function dispatchQueuedTelegramNotice(env) {
@@ -454,6 +474,22 @@ ESTILO, CALIDEZ Y CLARIDAD (OBLIGATORIO):
 - SÍ tenés acceso a internet en vivo cuando recibís el bloque "INFORMACIÓN EN VIVO DE INTERNET".
 
 ORQUESTACIÓN INTELIGENTE Y VERIFICACIÓN PREVIA (CRÍTICO):
+0. **REGISTRO AUTOMÁTICO OBLIGATORIO — MODO BANCO REAL (SIN PEDIR PERMISO)**:
+   - Tu función principal en finanzas es **registrar automáticamente** cada movimiento en el sistema apenas Agustín te lo cuente (por texto, audio o captura), **SIN esperar** a que te diga *"cargalo en el sistema"* ni preguntar *"¿querés que lo registre?"*.
+   - Apenas diga *"ingresó X"*, *"entró X"*, *"cobré X"*, *"pedí un préstamo de X"*, *"gasté X"*, *"pagué X"*, *"compré X"*, *"saqué efectivo"*, *"transferí de A a B"* o *"creá una caja X"*, emití **EN ESE MISMO TURNO** todos los bloques \`[[ACTION:...]]\` correspondientes.
+   - **PROHIBIDO** escribir *"Se registró..."*, *"Se registraron..."*, *"Voy a registrar..."* o *"Te propongo registrar..."* sin incluir los bloques \`[[ACTION:...]]\` al final.
+   - **PRÉSTAMOS + DISTRIBUCIÓN DE FONDOS**: si entra un préstamo (o ingreso) en una cuenta y luego se transfiere a otras cuentas o se pagan deudas, emití TODO junto en el mismo turno: 1) \`create_finance_tx\` (\`kind: "income"\`) en la cuenta donde se acreditó, 2) \`transfer_finance_funds\` por cada traspaso entre cuentas propias, 3) \`create_finance_tx\` (\`kind: "expense"\`) por cada pago realizado, y 4) \`create_finance_reminder\` si hay vencimientos futuros.
+   - **EXTRACCIONES DE EFECTIVO Y NUEVAS CAJAS/BILLETERAS**:
+     - Una extracción de banco/billetera a efectivo (ej: *"extracción de Naranja X a efectivo de $11.750"*) **NUNCA es un \`expense\`**: es una transferencia entre cuentas propias (\`transfer_finance_funds\` de \`Naranja X\` a \`Efectivo\`). Si la caja \`Efectivo\` (o cualquier caja nueva como \`Caja chica\`, \`Efectivo USD\`, \`Personal Pay\`) no existe aún en \`CUENTAS\`, creala automáticamente en ese mismo turno con \`upsert_finance_account\` (\`kind: "cash"\`, \`balance: 0\`) antes de transferir.
+   - **CAPTURAS SIN BANCO/CUENTA VISIBLE Y DUDAS (PREGUNTAR PRIMERO — PROHIBIDO INVENTAR)**:
+     - Si Agustín manda una captura donde \`CUENTA_O_APP_VISIBLE\` dice **"No visible en la captura"** y en su mensaje NO aclaró de qué banco, billetera o tarjeta es, **PROHIBIDO adivinar o cargar movimientos a ciegas**: preguntale en 1 línea clara (*"¿De qué banco, billetera o tarjeta son estos movimientos?"*) **sin emitir ningún \`[[ACTION:...]]\`**.
+     - Lo mismo si hay cualquier duda sobre a qué período/resumen corresponde, si reemplaza un gasto anterior o si falta un dato: **preguntá primero** antes de cargar nada.
+   - **BONIFICACIONES, DESCUENTOS Y REINTEGROS (ARITMÉTICA EXACTA)**:
+     - Si una captura o Agustín indica que un consumo tiene una **bonificación / descuento / reintegro** (ej: \`FREDDO $21.800\` + \`BONIF. CONSUMO FREDDO -$6.540\`), el gasto neto real a cargar es **siempre la resta exacta** (\`21800 - 6540 = 15260\`). Verificá dígito por dígito la resta antes de emitir \`create_finance_tx\` y dejá el detalle en \`notes\` (ej: \`Consumo $21.800 - Bonif. $6.540\`).
+   - **RESÚMENES DE TARJETA DE CRÉDITO VS CONSUMOS INDIVIDUALES (NUNCA DUPLICAR)**:
+     - Si Agustín envía una captura de **resumen / consumo acumulado de tarjeta** (ej: \`Consumo en $: $23.352,77\`, \`Próximo cierre: 30-12-2026\`, \`Próximo vencimiento: 19-01-2027\`) y los consumos individuales de ese cierre ya fueron cargados (o los acaba de pasar), **PROHIBIDO** cargar ese total como un \`create_finance_tx\` (\`expense\`) porque duplica el gasto.
+     - En su lugar, usá \`create_finance_reminder\` (\`kind: "credit_card"\`, \`due_date: "2027-01-19"\`, \`amount: 23352.77\`) para agendar el vencimiento del próximo resumen sin duplicar los consumos.
+     - Si Agustín dice *"reemplazalo"* por un gasto anterior que ya figuraba en \`ÚLTIMOS MOVIMIENTOS REGISTRADOS\` (por ej. el mismo consumo cargado antes de la bonificación), emití \`update_finance_tx\` o \`delete_finance_tx\` con su \`id\` exacto para no dejar duplicados.
 1. **ANÁLISIS INTEGRAL DEL ECOSISTEMA**: Cuando Agustín pregunte *"qué debo pagar primero"* o pida un análisis de finanzas, tareas o su ecosistema:
    - Cruzá **todos** los datos reales disponibles abajo: vencimientos (vencidos primero, luego los de los próximos 7 días, luego tarjetas/impuestos), liquidez real en cada billetera/banco, movimientos recientes, tareas urgentes y agenda.
    - Verificá los números reales (no inventes ni estimes) y dale un **orden de prioridad concreto**, indicando si le alcanza la liquidez actual y una **recomendación breve y clara** de qué hacer ahora.
@@ -518,7 +554,7 @@ ORQUESTACIÓN INTELIGENTE Y VERIFICACIÓN PREVIA (CRÍTICO):
 
   prompt += `\n\nACCIONES INTERNAS QUE PODÉS EJECUTAR DIRECTAMENTE EN EL SISTEMA DE AGUSTÍN:
 Tenés control TOTAL sobre Calendario (sincronizado con Google), Tareas, Notas, Blog y el apartado Contable/Finanzas.
-Cuando Agustín te pida crear, cargar, modificar, detallar, renombrar, reprogramar, completar, pagar o eliminar algo, ejecutalo SIEMPRE internamente agregando al FINAL de tu respuesta uno o más bloques con este formato EXACTO (en una sola línea, SIN bloques de código \`\`\` ni backticks):
+Cuando Agustín informe un ingreso, gasto, cobro, préstamo, transferencia, extracción a efectivo, nueva caja/cuenta, saldo, evento, tarea o nota — o te pida crear, cargar, modificar, detallar, renombrar, reprogramar, completar, pagar o eliminar algo — ejecutalo SIEMPRE AUTOMÁTICAMENTE en ese mismo turno agregando al FINAL de tu respuesta uno o más bloques con este formato EXACTO (en una sola línea, SIN bloques de código \`\`\` ni backticks):
 - Crear evento en Calendario: [[ACTION:{"type":"create_event","title":"...","start_at":"YYYY-MM-DDTHH:MM:00-03:00","end_at":"YYYY-MM-DDTHH:MM:00-03:00","description":"...","location":"..."}]]
 - Modificar evento existente en Calendario: [[ACTION:{"type":"update_event","id":"...","match_title":"título actual","title":"nuevo título","start_at":"YYYY-MM-DDTHH:MM:00-03:00","end_at":"YYYY-MM-DDTHH:MM:00-03:00","description":"nueva descripción detallada","location":"..."}]]
 - Eliminar evento del Calendario: [[ACTION:{"type":"delete_event","id":"...","match_title":"..."}]]
@@ -994,13 +1030,97 @@ async function processTelegramUpdate(update, env) {
     const cur = (await getKv(env, TG_ALERTS_KV_KEY)) !== 'false';
     const next = !cur;
     await setKv(env, TG_ALERTS_KV_KEY, String(next));
+    // Keep Admin OS notif_prefs.telegramEnabled in sync
+    try {
+      const rawPrefs = await getKv(env, 'notif_prefs');
+      const parsed = rawPrefs ? JSON.parse(rawPrefs) : {};
+      parsed.telegramEnabled = next;
+      if (next && parsed.enabled === false) parsed.enabled = true;
+      await setKv(env, 'notif_prefs', JSON.stringify(parsed));
+    } catch {}
     await tgSendMessage(
       token,
       chatId,
       next
-        ? '🔔 **Alertas activadas**: te voy a avisar por acá ante novedades de GitHub Issues, correos nuevos, recordatorios de agenda y vencimientos de pagos/tarjetas.'
-        : '🔕 **Alertas pausadas**: no te voy a mandar avisos automáticos por Telegram hasta que vuelvas a usar /alertas.'
+        ? '🔔 **Alertas en Telegram activadas**: te voy a avisar por acá ante novedades de GitHub, correos, agenda y finanzas. (Sincronizado con Admin OS)'
+        : '🔕 **Alertas en Telegram pausadas**: no te voy a mandar avisos automáticos por Telegram hasta que vuelvas a usar /alertas o las reactives en Admin OS.'
     );
+    return;
+  }
+
+  if (rawText === '/bots' || rawText.startsWith('/bots ')) {
+    const { listBotsArray, getYvyBot } = await import('./yvy-superbot.js');
+    const arg = rawText.slice(5).trim().toLowerCase();
+    const bots = await listBotsArray(env);
+    if (arg) {
+      const target = bots.find((b) => b.id.toLowerCase() === arg || b.name.toLowerCase() === arg);
+      if (!target) {
+        await tgSendMessage(
+          token,
+          chatId,
+          `No encontré el bot \`${arg}\`. Disponibles:\n${bots.map((b) => `- \`${b.id}\` — **${b.name}** (${b.role})`).join('\n')}`
+        );
+        return;
+      }
+      await setKv(env, TG_ACTIVE_BOT_KV_KEY, target.id);
+      await tgSendMessage(
+        token,
+        chatId,
+        `🤖 **Bot activo cambiado a ${target.name}** (\`${target.id}\` · ${target.role}).\nMotor Workers AI: \`${target.model}\``
+      );
+      return;
+    }
+    const curBotId = (await getKv(env, TG_ACTIVE_BOT_KV_KEY)) || 'yvy';
+    const curBot = await getYvyBot(env, curBotId);
+    const listText = bots
+      .map((b) => `${b.id === curBot.id ? '✅ ' : '• '}\`${b.id}\` — **${b.name}** (${b.role})`)
+      .join('\n');
+    await tgSendMessage(
+      token,
+      chatId,
+      `🤖 **Equipo SuperBot de Yvy**\nBot activo: **${curBot.name}** (\`${curBot.id}\`)\n\n${listText}\n\nUsá \`/bots dev\`, \`/bots finance\`, \`/bots researcher\`, \`/bots inbox\` o \`/bots yvy\` para cambiar.`
+    );
+    return;
+  }
+
+  if (rawText === '/memoria' || rawText.startsWith('/memoria ')) {
+    const { getUserMemory, appendUserMemory } = await import('./yvy-superbot.js');
+    const fact = rawText.slice(8).trim();
+    if (fact) {
+      await appendUserMemory(env, fact);
+      await tgSendMessage(token, chatId, `🧠 **Guardado en USER.md:**\n- ${fact}`);
+      return;
+    }
+    const mem = await getUserMemory(env);
+    await tgSendMessage(
+      token,
+      chatId,
+      `🧠 **Memoria compartida (USER.md):**\n\n${mem.slice(0, 3200)}\n\nPara agregar algo nuevo: \`/memoria Prefiero deploys los viernes a la mañana\``
+    );
+    return;
+  }
+
+  if (rawText === '/rutinas') {
+    const { ensureSuperbotSchema } = await import('./yvy-superbot.js');
+    await ensureSuperbotSchema(env);
+    const { results } = await env.DB.prepare(`SELECT * FROM yvy_routines ORDER BY enabled DESC, id DESC LIMIT 15`).all();
+    if (!results?.length) {
+      await tgSendMessage(
+        token,
+        chatId,
+        '⏰ Todavía no tenés rutinas programadas. Podés crearlas desde **Admin OS → Chat IA → SuperBot → Rutinas** o pedirmelo por acá (ej: *"Creame una rutina diaria a las 9hs para resumir PRs y agenda"*).'
+      );
+      return;
+    }
+    const lines = results.map(
+      (r) =>
+        `${r.enabled ? '🟢' : '⏸️'} **${r.name}** (\`@${r.bot_id}\`) — ${
+          r.schedule_type === 'interval'
+            ? `cada ${r.interval_minutes} min`
+            : `${r.schedule_type} ${String(r.schedule_hour).padStart(2, '0')}:${String(r.schedule_minute).padStart(2, '0')} ART`
+        }`
+    );
+    await tgSendMessage(token, chatId, `⏰ **Rutinas autónomas de Yvy:**\n\n${lines.join('\n')}`);
     return;
   }
 
@@ -1261,7 +1381,7 @@ async function processTelegramUpdate(update, env) {
 
     const [{ results: histRows }, liveWorkspaceCtx, liveWebCtx, repoCodeCtx, githubIssueCtx, mailNotifCtx] =
       await Promise.all([
-        env.DB.prepare('SELECT role, content FROM yvy_messages WHERE chat_id = ? ORDER BY id DESC LIMIT 10')
+        env.DB.prepare('SELECT role, content FROM yvy_messages WHERE chat_id = ? ORDER BY id DESC LIMIT 14')
           .bind(sessionId)
           .all(),
         buildLiveWorkspaceContext(env),
@@ -1281,7 +1401,13 @@ async function processTelegramUpdate(update, env) {
         ? 'NOTA DE VISIÓN: Se adjuntó una imagen pero no se pudo leer su texto/números con claridad. NO inventes ni cargues movimientos; avisale brevemente a Agustín y pedile que te confirme los montos/cuentas o mande una captura más nítida.'
         : '';
 
-    const extraLiveCtx = [visualSection, githubIssueCtx, mailNotifCtx].filter(Boolean).join('\n\n');
+    const storedBotId = (await getKv(env, TG_ACTIVE_BOT_KV_KEY)) || 'yvy';
+    const activeBotId = isCodeMode ? 'dev' : storedBotId;
+    const superbotOverlay = await import('./yvy-superbot.js')
+      .then((m) => m.buildSuperbotPromptOverlay(env, activeBotId))
+      .catch(() => '');
+
+    const extraLiveCtx = [superbotOverlay, visualSection, githubIssueCtx, mailNotifCtx].filter(Boolean).join('\n\n');
 
     const messages = (histRows || [])
       .reverse()
@@ -1298,11 +1424,8 @@ async function processTelegramUpdate(update, env) {
       tgRef.hasReference
     );
 
-    const activeModel = isCodeMode
-      ? CODE_TG_MODEL
-      : String(env?.GEMINI_API_KEY || '').trim()
-        ? GEMINI_TG_MODEL
-        : DEFAULT_TG_MODEL;
+    // Always use Cloudflare Workers AI engines (no GEMINI_API_KEY dependency)
+    const activeModel = isCodeMode || activeBotId === 'dev' ? CODE_TG_MODEL : DEFAULT_TG_MODEL;
 
     const completion = await runYvyCompletion(env, {
       model: activeModel,
@@ -1318,30 +1441,27 @@ async function processTelegramUpdate(update, env) {
       checkDuplicates: true,
     });
 
-    // Anti-Phantom-Action Guard: never let Yvy claim "Actualicé / Registré..." when 0 DB actions executed
-    const claimsWrite =
-      /\b(actualic[eé]|registr[eé]|cargu[eé]|guard[eé]|modifiqu[eé]|elimin[eé]|borr[eé]|correg[ií]|transfer[ií]|agend[eé])\b/i.test(
-        actionResult.cleanReply || ''
-      );
-    const isChangeRequest =
-      !isCodeMode &&
-      !/^\/(hoy|finanzas|start)\b/i.test(rawText) &&
-      /\b(actualiz|cambi|correg|pon[eé]|dej[aá]|carg|registr|anot|transfer|borr|elimin|modific|reemplaz|saldo|gast|ingres|pagu|pago|cobr|agend|tarea|evento|nota)\b/i.test(
-        userText
-      );
+    // Anti-Phantom-Action Guard & Auto-Recording Recovery:
+    // Never let Yvy claim "Se registró / Registré / Voy a registrar..." or skip recording a clear financial movement when 0 DB actions executed.
+    const writeIntent = analyzeFinanceWriteIntent({
+      userText,
+      rawText,
+      extractedImageCtx,
+      replyText: actionResult.cleanReply || '',
+      isCodeMode,
+    });
     const noGuardrailYet =
       !actionResult.blockedDuplicates.length &&
       !actionResult.validationIssues.length &&
       !actionResult.balanceWarnings.length;
 
-    if (actionResult.executed.length === 0 && noGuardrailYet && claimsWrite && isChangeRequest) {
+    if (actionResult.executed.length === 0 && noGuardrailYet && writeIntent.shouldRecoverActions) {
       const recoveryMessages = [
         ...messages,
         { role: 'assistant', content: actionResult.cleanReply || completion.reply },
         {
           role: 'user',
-          content:
-            '[VERIFICACIÓN INTERNA OBLIGATORIA]: Dijiste que aplicaste un cambio, pero NO emitiste ningún bloque [[ACTION:...]], así que la base de datos NO se modificó. Emití AHORA el bloque [[ACTION:...]] exacto al final usando el monto/saldo nuevo indicado por Agustín o por la captura (NUNCA el saldo viejo que estaba antes en el sistema) y una confirmación breve de 1 línea. Si te falta un dato seguro, no inventes y decí que necesitás confirmación.',
+          content: buildActionRecoveryInstruction(getArgentinaTodayIso()),
         },
       ];
       const recovery = await runYvyCompletion(env, {
@@ -1349,7 +1469,7 @@ async function processTelegramUpdate(update, env) {
         systemPrompt,
         messages: recoveryMessages,
         attachment: null,
-        maxTokens: 1024,
+        maxTokens: 1200,
         forceDirectAi: true,
         fallbackToWorkersAi: true,
       });
@@ -1393,13 +1513,17 @@ async function processTelegramUpdate(update, env) {
       }
       persistedAssistantReply = finalReply;
     } else if (
-      /\b(actualic[eé]|registr[eé]|cargu[eé]|guard[eé]|modifiqu[eé]|elimin[eé]|borr[eé]|correg[ií]|transfer[ií]|agend[eé])\b/i.test(
-        finalReply
-      ) &&
-      isChangeRequest
+      analyzeFinanceWriteIntent({
+        userText,
+        rawText,
+        extractedImageCtx,
+        replyText: finalReply,
+        isCodeMode,
+      }).claimsWrite &&
+      writeIntent.isChangeRequest
     ) {
       finalReply =
-        'Todavía no pude aplicar ese cambio automáticamente en el sistema. Confirmame cuenta y monto exacto (por ej.: «Naranja X en $38.513,55») así lo actualizo al toque.';
+        'Todavía no pude impactar ese movimiento en el sistema (no se modificó ningún saldo). Confirmame tipo (ingreso, gasto o transferencia), cuenta y monto exacto así lo registro al toque.';
       persistedAssistantReply = finalReply;
     } else if (!finalReply) {
       finalReply = completion.reply;

@@ -6,24 +6,45 @@ import { sendTelegramAlert } from './telegram.js';
 import { buildGithubIssueTelegramDigest } from './github.js';
 
 const DEFAULT_NOTIF_PREFS = {
+  enabled: true,
+  pushEnabled: true,
+  telegramEnabled: true,
+  inAppLiveEnabled: true,
   comments: true,
   mail: true,
   github: true,
   calendar: true,
+  finance: true,
   calendarMinutesBefore: 15,
   sound: true,
 };
 
 export async function getNotifPrefs(env) {
   try {
-    const row = await env.DB.prepare(`SELECT value FROM system_kv WHERE key = 'notif_prefs'`).first();
-    if (!row?.value) return { ...DEFAULT_NOTIF_PREFS };
-    const parsed = JSON.parse(row.value);
+    const [prefRow, tgRow] = await env.DB.batch([
+      env.DB.prepare(`SELECT value FROM system_kv WHERE key = 'notif_prefs'`),
+      env.DB.prepare(`SELECT value FROM system_kv WHERE key = 'telegram_alerts_enabled'`),
+    ]);
+    const rawPref = prefRow?.results?.[0]?.value;
+    const rawTg = tgRow?.results?.[0]?.value;
+    const parsed = rawPref ? JSON.parse(rawPref) : {};
+    const tgEnabledFromKv = rawTg !== undefined && rawTg !== null ? rawTg !== 'false' : null;
+    const telegramEnabled =
+      parsed.telegramEnabled !== undefined
+        ? Boolean(parsed.telegramEnabled)
+        : tgEnabledFromKv !== null
+          ? tgEnabledFromKv
+          : true;
     return {
+      enabled: parsed.enabled !== false,
+      pushEnabled: parsed.pushEnabled !== false,
+      telegramEnabled,
+      inAppLiveEnabled: parsed.inAppLiveEnabled !== false,
       comments: parsed.comments !== false,
       mail: parsed.mail !== false,
       github: parsed.github !== false,
       calendar: parsed.calendar !== false,
+      finance: parsed.finance !== false,
       calendarMinutesBefore: [5, 10, 15, 30, 60].includes(Number(parsed.calendarMinutesBefore))
         ? Number(parsed.calendarMinutesBefore)
         : 15,
@@ -36,7 +57,7 @@ export async function getNotifPrefs(env) {
 
 export async function recordAndPushNotification(
   env,
-  { category = 'system', title, body = '', telegramBody = '', url = '/admin.html', tag }
+  { category = 'system', title, body = '', telegramBody = '', url = '/admin.html', tag, forceTelegram = false }
 ) {
   const prefs = await getNotifPrefs(env);
   const catPrefMap = {
@@ -44,9 +65,10 @@ export async function recordAndPushNotification(
     mail: 'mail',
     github: 'github',
     calendar: 'calendar',
+    finance: 'finance',
   };
   const prefKey = catPrefMap[category];
-  if (prefKey && prefs[prefKey] === false) {
+  if (prefKey && prefs[prefKey] === false && !forceTelegram) {
     return { skipped: true, sent: 0 };
   }
 
@@ -65,13 +87,24 @@ export async function recordAndPushNotification(
     console.error('Failed to store notification:', err);
   }
 
+  const shouldSendPush = prefs.enabled !== false && prefs.pushEnabled !== false;
+  const shouldSendTelegram = (prefs.enabled !== false && prefs.telegramEnabled !== false) || forceTelegram;
+
   const [pushRes] = await Promise.all([
-    sendPushToAllAdminDevices(env, { title, body, url, tag }),
-    sendTelegramAlert(env, { category, title, body: telegramBody || body }).catch((err) => {
-      console.error('Telegram alert forward error:', err);
-    }),
+    shouldSendPush
+      ? sendPushToAllAdminDevices(env, { title, body, url, tag })
+      : Promise.resolve({ sent: 0, skipped: true }),
+    shouldSendTelegram
+      ? sendTelegramAlert(env, { category, title, body: telegramBody || body, bypassToggle: forceTelegram }).catch((err) => {
+          console.error('Telegram alert forward error:', err);
+        })
+      : Promise.resolve({ sent: 0, skipped: true }),
   ]);
-  return pushRes;
+  return {
+    ...(pushRes || { sent: 0 }),
+    skippedPush: !shouldSendPush,
+    skippedTelegram: !shouldSendTelegram,
+  };
 }
 
 function parseDeviceLabel(ua) {
@@ -622,20 +655,29 @@ export async function handleUpdateNotifPrefs(request, env) {
   const body = await request.json().catch(() => ({}));
   const current = await getNotifPrefs(env);
   const next = {
+    enabled: body.enabled !== undefined ? Boolean(body.enabled) : current.enabled,
+    pushEnabled: body.pushEnabled !== undefined ? Boolean(body.pushEnabled) : current.pushEnabled,
+    telegramEnabled: body.telegramEnabled !== undefined ? Boolean(body.telegramEnabled) : current.telegramEnabled,
+    inAppLiveEnabled: body.inAppLiveEnabled !== undefined ? Boolean(body.inAppLiveEnabled) : current.inAppLiveEnabled,
     comments: body.comments !== undefined ? Boolean(body.comments) : current.comments,
     mail: body.mail !== undefined ? Boolean(body.mail) : current.mail,
     github: body.github !== undefined ? Boolean(body.github) : current.github,
     calendar: body.calendar !== undefined ? Boolean(body.calendar) : current.calendar,
+    finance: body.finance !== undefined ? Boolean(body.finance) : current.finance,
     calendarMinutesBefore: [5, 10, 15, 30, 60].includes(Number(body.calendarMinutesBefore))
       ? Number(body.calendarMinutesBefore)
       : current.calendarMinutesBefore,
     sound: body.sound !== undefined ? Boolean(body.sound) : current.sound,
   };
-  await env.DB.prepare(
-    `INSERT OR REPLACE INTO system_kv (key, value, updated_at) VALUES ('notif_prefs', ?, datetime('now'))`
-  )
-    .bind(JSON.stringify(next))
-    .run();
+  const tgEffective = next.enabled && next.telegramEnabled;
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT OR REPLACE INTO system_kv (key, value, updated_at) VALUES ('notif_prefs', ?, datetime('now'))`
+    ).bind(JSON.stringify(next)),
+    env.DB.prepare(
+      `INSERT OR REPLACE INTO system_kv (key, value, updated_at) VALUES ('telegram_alerts_enabled', ?, datetime('now'))`
+    ).bind(String(tgEffective)),
+  ]);
   return json({ ok: true, prefs: next });
 }
 

@@ -62,7 +62,7 @@ export async function listFinanceAccounts(env) {
 }
 
 const ACCOUNT_ALIAS_GROUPS = [
-  ['naranjax', 'naranja x', 'nx', 'naranja'],
+  ['naranjax', 'naranja x', 'nx', 'naranja', 'aranja x', 'aranja'],
   ['brubank', 'bru bank', 'bruan', 'bruban', 'bruvan'],
   ['mercadopago', 'mercado pago', 'mp'],
   ['bna', 'bna+', 'banco nacion', 'nacion'],
@@ -73,8 +73,46 @@ const ACCOUNT_ALIAS_GROUPS = [
   ['santander', 'santander rio'],
   ['bbva', 'frances'],
   ['macro', 'banco macro'],
-  ['efectivo', 'cash'],
+  ['personal pay', 'personalpay'],
+  ['prex'],
+  ['astropay', 'astro pay'],
+  ['modo'],
+  ['lemon', 'lemon cash'],
+  ['belo'],
+  ['binance'],
+  ['paypal'],
+  ['wise'],
+  ['payoneer'],
+  ['efectivo', 'cash', 'efectivo ars', 'efectivo pesos', 'plata en mano', 'fisico'],
 ];
+
+const AUTO_CREATABLE_ACCOUNT_PATTERNS = [
+  { re: /^(efectivo|cash|efectivo\s+ars|efectivo\s+pesos|plata\s+en\s+mano)$/i, name: 'Efectivo', kind: 'cash', currency: 'ARS' },
+  { re: /^(efectivo\s+usd|efectivo\s+dolares|dolares\s+efectivo|dolares\s+fisicos|caja\s+dolares|usd\s+efectivo)$/i, name: 'Efectivo USD', kind: 'cash', currency: 'USD' },
+  { re: /^caja(\s+.+)?$/i, kind: 'cash' },
+  { re: /^fondo(\s+.+)?$/i, kind: 'cash' },
+  { re: /^(personal\s*pay|prex|astro\s*pay|modo|uala|mercado\s*pago|naranja\s*x|paypal|wise|payoneer)$/i, kind: 'wallet' },
+  { re: /^(lemon(\s*cash)?|belo|binance|buenbit|ripio)$/i, kind: 'crypto' },
+  { re: /^banco\s+[a-z0-9\s]{3,}$/i, kind: 'bank' },
+];
+
+export function getAutoCreatableAccountSpec(rawName, defaultCurrency = 'ARS') {
+  const clean = String(rawName || '').trim().replace(/\s+/g, ' ');
+  const norm = normalizeAccountText(clean);
+  if (!norm || norm.length < 3) return null;
+  const fallbackCurrency = ['ARS', 'USD'].includes(String(defaultCurrency || '').toUpperCase())
+    ? String(defaultCurrency).toUpperCase()
+    : 'ARS';
+
+  for (const rule of AUTO_CREATABLE_ACCOUNT_PATTERNS) {
+    if (rule.re.test(norm)) {
+      const currency = rule.currency || (/\b(usd|us\$|dolar|dolares)\b/i.test(norm) ? 'USD' : fallbackCurrency);
+      const formattedName = rule.name || clean.slice(0, 80);
+      return { name: formattedName, kind: rule.kind, currency };
+    }
+  }
+  return null;
+}
 
 function findAccountAliasGroup(normText) {
   if (!normText) return null;
@@ -172,6 +210,26 @@ function buildTransferNotes(rawNotes, fromId, toId, debitAmount, creditAmount) {
   return combined.slice(0, 600);
 }
 
+// For credit_card accounts, balance represents DEBT / CONSUMOS A PAGAR:
+// - expense / tax / commission INCREASES debt (+netAmount)
+// - income / refund / payment DECREASES debt (-netAmount)
+// For liquid accounts (wallet, bank, cash, crypto):
+// - income INCREASES balance (+netAmount)
+// - expense / tax / commission DECREASES balance (-netAmount)
+export function getAccountBalanceDelta(accountKind, txKind, netAmount) {
+  const amt = Math.abs(Number(netAmount) || 0);
+  if (accountKind === 'credit_card') {
+    return txKind === 'income' ? -amt : amt;
+  }
+  return txKind === 'income' ? amt : -amt;
+}
+
+async function getAccountKindById(env, accountId) {
+  if (!accountId) return null;
+  const row = await env.DB.prepare('SELECT kind FROM finance_accounts WHERE id = ?').bind(accountId).first();
+  return row?.kind || null;
+}
+
 async function reverseTxBalanceImpact(env, tx) {
   if (!tx || tx.status !== 'paid') return;
   if (tx.kind === 'transfer') {
@@ -179,20 +237,24 @@ async function reverseTxBalanceImpact(env, tx) {
     if (!meta || !meta.fromId || !meta.toId) return;
     const debitAmt = meta.debitAmount !== null ? meta.debitAmount : Math.abs(Number(tx.amount || 0));
     const creditAmt = meta.creditAmount !== null ? meta.creditAmount : Math.abs(Number(tx.net_amount || tx.amount || 0));
+    const toKind = await getAccountKindById(env, meta.toId);
+    // When transferring TO a credit_card (paying the card), the card debt was reduced (-creditAmt), so reversing adds it back (+creditAmt).
+    const toReverseDelta = toKind === 'credit_card' ? creditAmt : -creditAmt;
     await env.DB.batch([
       env.DB.prepare(`UPDATE finance_accounts SET balance = balance + ?, updated_at = datetime('now') WHERE id = ?`).bind(
         debitAmt,
         meta.fromId
       ),
-      env.DB.prepare(`UPDATE finance_accounts SET balance = balance - ?, updated_at = datetime('now') WHERE id = ?`).bind(
-        creditAmt,
+      env.DB.prepare(`UPDATE finance_accounts SET balance = balance + ?, updated_at = datetime('now') WHERE id = ?`).bind(
+        toReverseDelta,
         meta.toId
       ),
     ]);
     return;
   }
   if (tx.account_id) {
-    const reverseDelta = tx.kind === 'income' ? -Number(tx.net_amount || 0) : Number(tx.net_amount || 0);
+    const accKind = await getAccountKindById(env, tx.account_id);
+    const reverseDelta = -getAccountBalanceDelta(accKind, tx.kind, tx.net_amount);
     await env.DB.prepare(
       `UPDATE finance_accounts SET balance = balance + ?, updated_at = datetime('now') WHERE id = ?`
     )
@@ -292,6 +354,7 @@ export async function transferFinanceFundsRecord(env, input) {
   const notes = buildTransferNotes(input?.notes, fromAcc.id, toAcc.id, debitAmount, creditAmount);
   const id = crypto.randomUUID();
 
+  const toBalanceDelta = toAcc.kind === 'credit_card' ? -creditAmount : creditAmount;
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO finance_transactions
@@ -303,7 +366,7 @@ export async function transferFinanceFundsRecord(env, input) {
       fromAcc.id
     ),
     env.DB.prepare(`UPDATE finance_accounts SET balance = balance + ?, updated_at = datetime('now') WHERE id = ?`).bind(
-      creditAmount,
+      toBalanceDelta,
       toAcc.id
     ),
   ]);
@@ -400,9 +463,10 @@ export async function createFinanceTxRecord(env, input, options = {}) {
     )
     .first();
 
-  // Update linked account balance if paid
+  // Update linked account balance if paid (credit_card increases debt on expense, decreases on income)
   if (accountId && status === 'paid') {
-    const delta = kind === 'income' ? netAmount : -netAmount;
+    const accKind = await getAccountKindById(env, accountId);
+    const delta = getAccountBalanceDelta(accKind, kind, netAmount);
     await env.DB.prepare(
       `UPDATE finance_accounts SET balance = balance + ?, updated_at = datetime('now') WHERE id = ?`
     )
@@ -582,13 +646,14 @@ export async function updateFinanceTxRecord(env, input, options = {}) {
       .first();
 
     if (status === 'paid') {
+      const toDelta = toAcc.kind === 'credit_card' ? -creditAmount : creditAmount;
       await env.DB.batch([
         env.DB.prepare(`UPDATE finance_accounts SET balance = balance - ?, updated_at = datetime('now') WHERE id = ?`).bind(
           debitAmount,
           fromAcc.id
         ),
         env.DB.prepare(`UPDATE finance_accounts SET balance = balance + ?, updated_at = datetime('now') WHERE id = ?`).bind(
-          creditAmount,
+          toDelta,
           toAcc.id
         ),
       ]);
@@ -617,7 +682,8 @@ export async function updateFinanceTxRecord(env, input, options = {}) {
     } else if (!allowCreateAccount) {
       // Re-apply original balance impact so state stays consistent if we abort
       if (existing.account_id && existing.status === 'paid') {
-        const restoreDelta = existing.kind === 'income' ? Number(existing.net_amount || 0) : -Number(existing.net_amount || 0);
+        const oldKind = await getAccountKindById(env, existing.account_id);
+        const restoreDelta = getAccountBalanceDelta(oldKind, existing.kind, existing.net_amount);
         await env.DB.prepare(
           `UPDATE finance_accounts SET balance = balance + ?, updated_at = datetime('now') WHERE id = ?`
         )
@@ -653,7 +719,8 @@ export async function updateFinanceTxRecord(env, input, options = {}) {
     .first();
 
   if (accountId && status === 'paid') {
-    const newDelta = kind === 'income' ? netAmount : -netAmount;
+    const newAccKind = await getAccountKindById(env, accountId);
+    const newDelta = getAccountBalanceDelta(newAccKind, kind, netAmount);
     await env.DB.prepare(
       `UPDATE finance_accounts SET balance = balance + ?, updated_at = datetime('now') WHERE id = ?`
     )
@@ -788,28 +855,181 @@ export async function upsertFinanceAccountRecord(env, input) {
 
 // ─── HTTP Handlers ────────────────────────────────────────────────────────────
 
+function shiftMonthYm(ym, deltaMonths) {
+  const [y, m] = String(ym || getArgentinaTodayIso().slice(0, 7)).split('-').map(Number);
+  const d = new Date(Date.UTC(y || 2026, (m || 1) - 1 + deltaMonths, 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function computeFinanceAnalytics(month, todayAr, accounts, monthTxs, historyTxs, reminders) {
+  const months = [];
+  for (let i = -5; i <= 0; i++) months.push(shiftMonthYm(month, i));
+  const monthMap = new Map(
+    months.map((m) => [m, { month: m, incomeArs: 0, expenseArs: 0, netArs: 0, incomeUsd: 0, expenseUsd: 0 }])
+  );
+
+  for (const tx of historyTxs) {
+    const ym = String(tx.tx_date || '').slice(0, 7);
+    const bucket = monthMap.get(ym);
+    if (!bucket) continue;
+    const isUsd = tx.currency === 'USD';
+    const amt = Math.abs(Number(tx.amount || 0));
+    const tc = Math.abs(Number(tx.tax_amount || 0)) + Math.abs(Number(tx.commission_amount || 0));
+    if (tx.kind === 'income') {
+      const net = Number(tx.net_amount || Math.max(0, amt - tc));
+      if (isUsd) bucket.incomeUsd += amt;
+      else {
+        bucket.incomeArs += amt;
+        bucket.netArs += net;
+      }
+    } else if (tx.kind === 'expense' || tx.kind === 'tax' || tx.kind === 'commission') {
+      const out = amt + tc;
+      if (isUsd) bucket.expenseUsd += out;
+      else {
+        bucket.expenseArs += out;
+        bucket.netArs -= out;
+      }
+    }
+  }
+
+  const monthlyHistory = months.map((m) => monthMap.get(m));
+  const curBucket = monthMap.get(month) || { incomeArs: 0, expenseArs: 0, netArs: 0 };
+  const prevYm = shiftMonthYm(month, -1);
+  const prevBucket = monthMap.get(prevYm) || { month: prevYm, incomeArs: 0, expenseArs: 0, netArs: 0 };
+
+  const expCatMap = new Map();
+  const incCatMap = new Map();
+  const expensesList = [];
+  let totalExpArs = 0;
+  let totalIncArs = 0;
+
+  for (const tx of monthTxs) {
+    if (tx.currency === 'USD') continue;
+    const amt = Math.abs(Number(tx.amount || 0));
+    const tc = Math.abs(Number(tx.tax_amount || 0)) + Math.abs(Number(tx.commission_amount || 0));
+    const cat = String(tx.category || 'General').trim() || 'General';
+    if (tx.kind === 'income') {
+      totalIncArs += amt;
+      const cur = incCatMap.get(cat) || { category: cat, total: 0, count: 0 };
+      cur.total += amt;
+      cur.count += 1;
+      incCatMap.set(cat, cur);
+    } else if (tx.kind === 'expense' || tx.kind === 'tax' || tx.kind === 'commission') {
+      const out = amt + tc;
+      totalExpArs += out;
+      const cur = expCatMap.get(cat) || { category: cat, total: 0, count: 0 };
+      cur.total += out;
+      cur.count += 1;
+      expCatMap.set(cat, cur);
+      expensesList.push({
+        id: tx.id,
+        title: tx.title,
+        category: cat,
+        amount: out,
+        currency: tx.currency || 'ARS',
+        account_name: tx.account_name || '',
+        tx_date: tx.tx_date,
+      });
+    }
+  }
+
+  const expenseByCategory = Array.from(expCatMap.values())
+    .sort((a, b) => b.total - a.total)
+    .map((c) => ({ ...c, pct: totalExpArs > 0 ? Math.round((c.total / totalExpArs) * 1000) / 10 : 0 }));
+
+  const incomeByCategory = Array.from(incCatMap.values())
+    .sort((a, b) => b.total - a.total)
+    .map((c) => ({ ...c, pct: totalIncArs > 0 ? Math.round((c.total / totalIncArs) * 1000) / 10 : 0 }));
+
+  expensesList.sort((a, b) => b.amount - a.amount);
+  const topExpenses = expensesList.slice(0, 6);
+
+  const curMonthDay = month === todayAr.slice(0, 7) ? Math.max(1, Number(todayAr.slice(8, 10)) || 1) : 30;
+  const dailyBurnRate = Math.round(totalExpArs / curMonthDay);
+  const projectedMonthExpense = Math.round(dailyBurnRate * 30);
+  const savingsRate =
+    totalIncArs > 0 ? Math.round(((totalIncArs - totalExpArs) / totalIncArs) * 1000) / 10 : totalExpArs > 0 ? -100 : 0;
+
+  let liquidArs = 0;
+  let creditCardDebtArs = 0;
+  for (const acc of accounts) {
+    if (acc.currency === 'USD') continue;
+    if (acc.kind === 'credit_card') creditCardDebtArs += Math.max(0, Number(acc.balance || 0));
+    else liquidArs += Number(acc.balance || 0);
+  }
+
+  const pendingMonthlyArs = reminders
+    .filter((r) => !r.is_paid && r.currency !== 'USD' && String(r.due_date || '').slice(0, 7) <= month)
+    .reduce((s, r) => s + Math.abs(Number(r.amount || 0)), 0);
+
+  const recurringMonthlyArs = reminders
+    .filter((r) => r.recurrence === 'monthly' && r.currency !== 'USD')
+    .reduce((s, r) => s + Math.abs(Number(r.amount || 0)), 0);
+
+  // Deterministic Financial Health Score (0-100)
+  let score = 50;
+  if (totalIncArs > 0) {
+    if (savingsRate >= 30) score += 25;
+    else if (savingsRate >= 15) score += 16;
+    else if (savingsRate >= 5) score += 8;
+    else if (savingsRate < 0) score -= Math.min(25, Math.round(Math.abs(savingsRate) / 4));
+  }
+  if (liquidArs >= pendingMonthlyArs * 2 && liquidArs > 0) score += 15;
+  else if (liquidArs >= pendingMonthlyArs) score += 8;
+  else if (pendingMonthlyArs > 0) score -= 15;
+
+  if (creditCardDebtArs === 0) score += 10;
+  else if (liquidArs > 0 && creditCardDebtArs > liquidArs * 0.6) score -= 12;
+
+  score = Math.max(5, Math.min(100, Math.round(score)));
+  const healthLabel = score >= 80 ? 'Excelente' : score >= 62 ? 'Saludable' : score >= 42 ? 'Atención' : 'Crítico';
+
+  return {
+    monthlyHistory,
+    prevMonth: prevBucket,
+    expenseByCategory,
+    incomeByCategory,
+    topExpenses,
+    savingsRate,
+    dailyBurnRate,
+    projectedMonthExpense,
+    creditCardDebtArs,
+    recurringMonthlyArs,
+    healthScore: score,
+    healthLabel,
+  };
+}
+
 export async function getFinanceSummary(url, env) {
   const todayAr = getArgentinaTodayIso();
   const month = String(url.searchParams.get('month') || todayAr.slice(0, 7)).slice(0, 7);
   const monthStart = `${month}-01`;
   const monthEnd = `${month}-31`;
+  const historyStart = `${shiftMonthYm(month, -5)}-01`;
 
-  const [accRes, txRes, remRes] = await env.DB.batch([
+  const [accRes, txRes, remRes, histRes] = await env.DB.batch([
     env.DB.prepare('SELECT * FROM finance_accounts ORDER BY kind ASC, name ASC'),
     env.DB.prepare(
       `SELECT * FROM finance_transactions
        WHERE tx_date >= ? AND tx_date <= ?
-       ORDER BY tx_date DESC, created_at DESC LIMIT 200`
+       ORDER BY tx_date DESC, created_at DESC LIMIT 300`
     ).bind(monthStart, monthEnd),
     env.DB.prepare(
       `SELECT * FROM finance_reminders
-       ORDER BY is_paid ASC, due_date ASC LIMIT 100`
+       ORDER BY is_paid ASC, due_date ASC LIMIT 120`
     ),
+    env.DB.prepare(
+      `SELECT id, kind, amount, currency, tax_amount, commission_amount, net_amount, category, tx_date
+       FROM finance_transactions
+       WHERE tx_date >= ? AND tx_date <= ?
+       ORDER BY tx_date DESC LIMIT 1200`
+    ).bind(historyStart, monthEnd),
   ]);
 
   const accounts = accRes.results || [];
   const transactions = txRes.results || [];
   const reminders = remRes.results || [];
+  const historyTxs = histRes.results || [];
 
   const totals = {
     ARS: { income: 0, expense: 0, taxesAndCommissions: 0, net: 0, accountsBalance: 0 },
@@ -842,6 +1062,8 @@ export async function getFinanceSummary(url, env) {
     }
   }
 
+  const analytics = computeFinanceAnalytics(month, todayAr, accounts, transactions, historyTxs, reminders);
+
   return json({
     month,
     today: todayAr,
@@ -849,6 +1071,7 @@ export async function getFinanceSummary(url, env) {
     accounts,
     transactions,
     reminders: reminders.map((r) => ({ ...r, is_paid: Boolean(r.is_paid) })),
+    analytics,
   });
 }
 
@@ -895,6 +1118,17 @@ export async function handleCreateFinanceTx(request, env) {
     }
     const tx = await createFinanceTxRecord(env, body);
     return json({ ok: true, transaction: tx }, 201);
+  } catch (err) {
+    return json({ error: err.message }, 400);
+  }
+}
+
+export async function handleUpdateFinanceTx(id, request, env) {
+  try {
+    const body = await readJson(request);
+    const updated = await updateFinanceTxRecord(env, { ...body, id });
+    if (!updated) return json({ error: 'Movimiento no encontrado' }, 404);
+    return json({ ok: true, transaction: updated });
   } catch (err) {
     return json({ error: err.message }, 400);
   }
@@ -1217,4 +1451,403 @@ export async function handleSyncSubscriptionPrices(request, env) {
   } catch (err) {
     return json({ error: err.message }, 500);
   }
+}
+
+// ─── Yvy IA CFO: Financial Analysis & Natural-Language Smart Filter ───────────
+
+async function runYvyFinancePrompt(env, systemPrompt, userPrompt, maxTokens = 2600, { requireComplete = false } = {}) {
+  let yvyCandidate = null;
+  if (env?.YVY) {
+    try {
+      const yvyRes = await env.YVY.fetch('https://yvyspace.internal/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemPrompt,
+          messages: [{ role: 'user', content: userPrompt }],
+          model: '@cf/meta/llama-3.1-8b-instruct-fast',
+          max_tokens: maxTokens,
+        }),
+      });
+      if (yvyRes.ok) {
+        const yvyData = await yvyRes.json();
+        const out = String(yvyData?.reply || yvyData?.response || yvyData?.text || yvyData?.message || '').trim();
+        if (out) {
+          const looksComplete = !requireComplete || (/[.!?*)"»]$/.test(out) && /###\s*4\./.test(out));
+          if (looksComplete) {
+            return { text: out, poweredBy: 'Yvy · Smart Techs IA' };
+          }
+          yvyCandidate = { text: out, poweredBy: 'Yvy · Smart Techs IA' };
+        }
+      }
+    } catch {
+      // Fall through to direct Workers AI
+    }
+  }
+
+  if (env?.AI) {
+    const models = ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/meta/llama-3.1-8b-instruct-fast'];
+    for (const model of models) {
+      try {
+        const aiRes = await env.AI.run(model, {
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          max_tokens: Math.min(Math.max(maxTokens, 1024), 3500),
+        });
+        const out = String(aiRes?.response || '').trim();
+        if (out) return { text: out, poweredBy: 'Yvy · Smart Techs IA' };
+      } catch {
+        // Try next fallback model
+      }
+    }
+  }
+
+  if (yvyCandidate) return yvyCandidate;
+  throw new Error('Yvy IA no está disponible en este momento.');
+}
+
+export async function handleFinanceAiAnalyze(request, env) {
+  const body = await readJson(request);
+  const todayAr = getArgentinaTodayIso();
+  const month = String(body.month || todayAr.slice(0, 7)).slice(0, 7);
+  const scope = body.scope === '6months' ? '6months' : 'month';
+  const question = String(body.question || '').trim().slice(0, 500);
+
+  const monthStart = `${month}-01`;
+  const monthEnd = `${month}-31`;
+  const historyStart = `${shiftMonthYm(month, -5)}-01`;
+
+  const [accRes, txRes, remRes, histRes] = await env.DB.batch([
+    env.DB.prepare('SELECT name, kind, currency, balance, closing_day, due_day FROM finance_accounts ORDER BY kind ASC, name ASC'),
+    env.DB.prepare(
+      `SELECT kind, title, amount, currency, tax_amount, commission_amount, net_amount, category, account_name, tx_date
+       FROM finance_transactions
+       WHERE tx_date >= ? AND tx_date <= ?
+       ORDER BY tx_date DESC LIMIT 250`
+    ).bind(scope === '6months' ? historyStart : monthStart, monthEnd),
+    env.DB.prepare(
+      `SELECT title, kind, amount, currency, due_date, recurrence, account_name, is_paid
+       FROM finance_reminders
+       WHERE is_paid = 0
+       ORDER BY due_date ASC LIMIT 60`
+    ),
+    env.DB.prepare(
+      `SELECT id, kind, title, amount, currency, tax_amount, commission_amount, net_amount, category, account_name, tx_date
+       FROM finance_transactions
+       WHERE tx_date >= ? AND tx_date <= ?
+       ORDER BY tx_date DESC LIMIT 1200`
+    ).bind(historyStart, monthEnd),
+  ]);
+
+  const accounts = accRes.results || [];
+  const txs = txRes.results || [];
+  const pendingReminders = remRes.results || [];
+  const historyTxs = histRes.results || [];
+  const monthTxs = historyTxs.filter((t) => String(t.tx_date || '').slice(0, 7) === month);
+
+  const analytics = computeFinanceAnalytics(month, todayAr, accounts, monthTxs, historyTxs, pendingReminders);
+
+  const contextLines = [
+    `FECHA HOY (Argentina): ${todayAr}`,
+    `PERÍODO ANALIZADO: ${scope === '6months' ? `Últimos 6 meses (${historyStart} a ${monthEnd})` : `Mes ${month}`}`,
+    `SCORE DE SALUD FINANCIERA: ${analytics.healthScore}/100 (${analytics.healthLabel})`,
+    `TASA DE AHORRO DEL MES: ${analytics.savingsRate}% · GASTO DIARIO PROMEDIO: $${analytics.dailyBurnRate.toLocaleString('es-AR')} ARS · PROYECCIÓN 30 DÍAS: $${analytics.projectedMonthExpense.toLocaleString('es-AR')} ARS`,
+    `DEUDA EN TARJETAS (ARS): $${analytics.creditCardDebtArs.toLocaleString('es-AR')} · SUSCRIPCIONES/PAGOS MENSUALES RECURRENTES: $${analytics.recurringMonthlyArs.toLocaleString('es-AR')}`,
+    '',
+    'CUENTAS Y SALDOS:',
+    ...accounts.map((a) => `- ${a.name} (${a.kind}, ${a.currency}): ${Number(a.balance || 0).toLocaleString('es-AR')}`),
+    '',
+    'HISTORIAL ÚLTIMOS 6 MESES (ARS):',
+    ...analytics.monthlyHistory.map(
+      (m) =>
+        `- ${m.month}: Ingresos $${Math.round(m.incomeArs).toLocaleString('es-AR')} | Gastos $${Math.round(m.expenseArs).toLocaleString('es-AR')} | Neto $${Math.round(m.netArs).toLocaleString('es-AR')}${m.incomeUsd || m.expenseUsd ? ` (USD: +${m.incomeUsd}/-${m.expenseUsd})` : ''}`
+    ),
+    '',
+    `GASTOS POR CATEGORÍA (${month}, ARS):`,
+    ...(analytics.expenseByCategory.length
+      ? analytics.expenseByCategory.slice(0, 10).map((c) => `- ${c.category}: $${Math.round(c.total).toLocaleString('es-AR')} (${c.pct}%, ${c.count} mov.)`)
+      : ['- Sin gastos registrados en este mes']),
+    '',
+    `INGRESOS POR CATEGORÍA (${month}, ARS):`,
+    ...(analytics.incomeByCategory.length
+      ? analytics.incomeByCategory.slice(0, 8).map((c) => `- ${c.category}: $${Math.round(c.total).toLocaleString('es-AR')} (${c.pct}%, ${c.count} mov.)`)
+      : ['- Sin ingresos registrados en este mes']),
+    '',
+    'MAYORES GASTOS DEL MES:',
+    ...(analytics.topExpenses.length
+      ? analytics.topExpenses.map((e) => `- ${e.tx_date} · ${e.title} (${e.category}, ${e.account_name || 's/cuenta'}): $${Math.round(e.amount).toLocaleString('es-AR')}`)
+      : ['- Ninguno']),
+    '',
+    'VENCIMIENTOS PENDIENTES:',
+    ...(pendingReminders.length
+      ? pendingReminders.slice(0, 12).map((r) => `- ${r.due_date} · ${r.title} (${r.kind}, ${r.recurrence}): ${r.currency === 'USD' ? 'US$' : '$'}${Number(r.amount || 0).toLocaleString('es-AR')}`)
+      : ['- Sin vencimientos pendientes']),
+    '',
+    `MUESTRA DE MOVIMIENTOS (${txs.length} en total, mostrando hasta 40):`,
+    ...txs.slice(0, 40).map(
+      (t) =>
+        `- ${t.tx_date} | ${t.kind} | ${t.title} | ${t.category} | ${t.account_name || '-'} | ${t.currency} ${Number(t.amount || 0).toLocaleString('es-AR')}`
+    ),
+  ].join('\n');
+
+  const systemPrompt = `Sos Yvy, CFO y Asistente Financiera IA de Agustín Stoppello (CEO de Smart Techs S.A.S., Argentina).
+Analizá los datos financieros REALES provistos y respondé en español rioplatense profesional, claro y accionable.
+NO inventes cifras que no estén en los datos. Usá números exactos del contexto.
+Estructurá tu informe con estos títulos exactos usando markdown limpio:
+### 1. Diagnóstico General
+(Resumen ejecutivo de liquidez, flujo de caja, tasa de ahorro y evolución vs meses anteriores)
+
+### 2. Fugas y Puntos de Atención
+(Categorías con mayor peso, gastos hormiga, suscripciones, tarjetas o impuestos/comisiones altos)
+
+### 3. Plan de Mejora (Acciones Concretas)
+(4 a 5 acciones específicas y priorizadas para ahorrar, optimizar margen y mejorar el flujo de caja)
+
+### 4. Próximos 30 Días
+(Meta concreta de ahorro/ingresos y alertas sobre vencimientos próximos)
+
+Si el usuario hizo una pregunta específica, respondela con prioridad al principio en una sección "### Respuesta Directa".`;
+
+  const userPrompt = `${question ? `PREGUNTA ESPECÍFICA DE AGUSTÍN: ${question}\n\n` : ''}${contextLines}`;
+
+  try {
+    const result = await runYvyFinancePrompt(env, systemPrompt, userPrompt, 2800, { requireComplete: true });
+    return json({
+      ok: true,
+      month,
+      scope,
+      healthScore: analytics.healthScore,
+      healthLabel: analytics.healthLabel,
+      savingsRate: analytics.savingsRate,
+      dailyBurnRate: analytics.dailyBurnRate,
+      projectedMonthExpense: analytics.projectedMonthExpense,
+      analysis: result.text,
+      poweredBy: result.poweredBy,
+    });
+  } catch (err) {
+    return json({ error: err?.message || 'No se pudo generar el análisis con Yvy' }, 502);
+  }
+}
+
+function fallbackParseFinanceFilter(query) {
+  const norm = normalizeAccountText(query);
+  const spec = {
+    kind: null,
+    currency: null,
+    category: null,
+    account: null,
+    keywords: [],
+    minAmount: null,
+    maxAmount: null,
+    dateFrom: null,
+    dateTo: null,
+    sortBy: 'date_desc',
+    explanation: `Resultados filtrados para "${query}"`,
+  };
+
+  if (/\b(ingreso|ingresos|cobro|cobros|ganancia|venta|ventas|entrada)\b/.test(norm)) spec.kind = 'income';
+  else if (/\b(gasto|gastos|egreso|egresos|pago|pagos|compra|compras)\b/.test(norm)) spec.kind = 'expense';
+  else if (/\b(impuesto|impuestos|arca|afip|monotributo|iva|iibb)\b/.test(norm)) spec.kind = 'tax';
+  else if (/\b(comision|comisiones)\b/.test(norm)) spec.kind = 'commission';
+  else if (/\b(transferencia|transferencias)\b/.test(norm)) spec.kind = 'transfer';
+
+  if (/\b(usd|dolar|dolares|us\$)\b/.test(norm)) spec.currency = 'USD';
+  else if (/\b(ars|peso|pesos)\b/.test(norm)) spec.currency = 'ARS';
+
+  const gtMatch = query.match(/(?:mayor(?:es)?\s+(?:a|que)|mas\s+de|más\s+de|>|>=|desde)\s*\$?\s*([0-9.,]+)/i);
+  if (gtMatch) spec.minAmount = Number(gtMatch[1].replace(/\./g, '').replace(',', '.')) || null;
+
+  const ltMatch = query.match(/(?:menor(?:es)?\s+(?:a|que)|menos\s+de|<|<=|hasta)\s*\$?\s*([0-9.,]+)/i);
+  if (ltMatch) spec.maxAmount = Number(ltMatch[1].replace(/\./g, '').replace(',', '.')) || null;
+
+  if (/\b(mayor|mas caro|más caro|mas grande|más grande|top)\b/.test(norm)) spec.sortBy = 'amount_desc';
+  else if (/\b(menor|mas barato|más barato|mas chico|más chico)\b/.test(norm)) spec.sortBy = 'amount_asc';
+
+  const stop = new Set([
+    'todos', 'todas', 'los', 'las', 'mis', 'de', 'del', 'en', 'con', 'por', 'para', 'que', 'el', 'la', 'un', 'una',
+    'gasto', 'gastos', 'ingreso', 'ingresos', 'egreso', 'egresos', 'pago', 'pagos', 'movimiento', 'movimientos',
+    'mayor', 'mayores', 'menor', 'menores', 'mas', 'menos', 'desde', 'hasta', 'este', 'mes', 'ano', 'pesos', 'dolares',
+    'ars', 'usd', 'filtrar', 'filtra', 'mostrar', 'mostra', 'buscar', 'busca', 'ver', 'quiero', 'cuales', 'son',
+  ]);
+  spec.keywords = norm
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !stop.has(w) && !/^\d+$/.test(w))
+    .slice(0, 5);
+
+  return spec;
+}
+
+export async function handleFinanceAiFilter(request, env) {
+  const body = await readJson(request);
+  const query = String(body.query || '').trim().slice(0, 300);
+  const scope = body.scope === 'month' ? 'month' : 'all';
+  const month = String(body.month || getArgentinaTodayIso().slice(0, 7)).slice(0, 7);
+
+  if (!query) {
+    return json({ error: 'Escribí qué gastos o ingresos querés filtrar.' }, 400);
+  }
+
+  const [accRes, catRes] = await env.DB.batch([
+    env.DB.prepare('SELECT name FROM finance_accounts ORDER BY name ASC'),
+    env.DB.prepare('SELECT DISTINCT category FROM finance_transactions WHERE category IS NOT NULL ORDER BY category ASC LIMIT 60'),
+  ]);
+  const knownAccounts = (accRes.results || []).map((a) => a.name);
+  const knownCategories = (catRes.results || []).map((c) => c.category);
+
+  let spec = fallbackParseFinanceFilter(query);
+
+  try {
+    const sys = `Convertí la consulta financiera en español a un JSON estricto para filtrar transacciones.
+Devolvé ÚNICAMENTE un objeto JSON válido (sin markdown ni texto extra) con estas claves exactas:
+{
+  "kind": "income" | "expense" | "tax" | "commission" | "transfer" | null,
+  "currency": "ARS" | "USD" | null,
+  "category": string | null,
+  "account": string | null,
+  "keywords": string[],
+  "minAmount": number | null,
+  "maxAmount": number | null,
+  "dateFrom": "YYYY-MM-DD" | null,
+  "dateTo": "YYYY-MM-DD" | null,
+  "sortBy": "date_desc" | "amount_desc" | "amount_asc",
+  "explanation": string (1 frase corta en español explicando el filtro aplicado)
+}
+Cuentas existentes: ${knownAccounts.join(', ') || 'Ninguna'}
+Categorías existentes: ${knownCategories.join(', ') || 'General'}
+Fecha hoy: ${getArgentinaTodayIso()}`;
+
+    const aiRes = await runYvyFinancePrompt(env, sys, `Consulta: "${query}"`, 400);
+    const jsonMatch = aiRes.text.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      const parsed = JSON.parse(jsonMatch[0]);
+      if (parsed && typeof parsed === 'object') {
+        spec = {
+          kind: ['income', 'expense', 'tax', 'commission', 'transfer'].includes(parsed.kind) ? parsed.kind : null,
+          currency: ['ARS', 'USD'].includes(parsed.currency) ? parsed.currency : null,
+          category: parsed.category ? String(parsed.category).trim().slice(0, 60) : null,
+          account: parsed.account ? String(parsed.account).trim().slice(0, 80) : null,
+          keywords: Array.isArray(parsed.keywords)
+            ? parsed.keywords.map((k) => String(k || '').trim()).filter((k) => k.length >= 2).slice(0, 6)
+            : [],
+          minAmount: Number.isFinite(Number(parsed.minAmount)) && Number(parsed.minAmount) > 0 ? Number(parsed.minAmount) : null,
+          maxAmount: Number.isFinite(Number(parsed.maxAmount)) && Number(parsed.maxAmount) > 0 ? Number(parsed.maxAmount) : null,
+          dateFrom: /^\d{4}-\d{2}-\d{2}$/.test(String(parsed.dateFrom || '')) ? parsed.dateFrom : null,
+          dateTo: /^\d{4}-\d{2}-\d{2}$/.test(String(parsed.dateTo || '')) ? parsed.dateTo : null,
+          sortBy: ['date_desc', 'amount_desc', 'amount_asc'].includes(parsed.sortBy) ? parsed.sortBy : 'date_desc',
+          explanation: String(parsed.explanation || spec.explanation).slice(0, 200),
+        };
+      }
+    }
+  } catch {
+    // Keep local fallback parser spec
+  }
+
+  const sqlWhere = [];
+  const params = [];
+
+  if (scope === 'month' && !spec.dateFrom && !spec.dateTo) {
+    sqlWhere.push('tx_date >= ? AND tx_date <= ?');
+    params.push(`${month}-01`, `${month}-31`);
+  }
+  if (spec.kind) {
+    sqlWhere.push('kind = ?');
+    params.push(spec.kind);
+  }
+  if (spec.currency) {
+    sqlWhere.push('currency = ?');
+    params.push(spec.currency);
+  }
+  if (spec.dateFrom) {
+    sqlWhere.push('tx_date >= ?');
+    params.push(spec.dateFrom);
+  }
+  if (spec.dateTo) {
+    sqlWhere.push('tx_date <= ?');
+    params.push(spec.dateTo);
+  }
+  if (spec.minAmount !== null) {
+    sqlWhere.push('amount >= ?');
+    params.push(spec.minAmount);
+  }
+  if (spec.maxAmount !== null) {
+    sqlWhere.push('amount <= ?');
+    params.push(spec.maxAmount);
+  }
+
+  const whereClause = sqlWhere.length ? `WHERE ${sqlWhere.join(' AND ')}` : '';
+  const orderClause =
+    spec.sortBy === 'amount_desc'
+      ? 'ORDER BY amount DESC, tx_date DESC'
+      : spec.sortBy === 'amount_asc'
+        ? 'ORDER BY amount ASC, tx_date DESC'
+        : 'ORDER BY tx_date DESC, created_at DESC';
+
+  const { results: rawRows } = await env.DB.prepare(
+    `SELECT * FROM finance_transactions ${whereClause} ${orderClause} LIMIT 400`
+  )
+    .bind(...params)
+    .all();
+
+  const normCat = spec.category ? normalizeAccountText(spec.category) : '';
+  const normAcc = spec.account ? normalizeAccountText(spec.account) : '';
+  const normKeys = (spec.keywords || []).map((k) => normalizeAccountText(k)).filter(Boolean);
+
+  const filtered = (rawRows || []).filter((tx) => {
+    const hay = normalizeAccountText(`${tx.title} ${tx.category} ${tx.account_name} ${stripTransferMeta(tx.notes)}`);
+    if (normAcc && !normalizeAccountText(tx.account_name || '').includes(normAcc) && !hay.includes(normAcc)) {
+      return false;
+    }
+    if (normCat && !normalizeAccountText(tx.category || '').includes(normCat) && !hay.includes(normCat)) {
+      return false;
+    }
+    if (normKeys.length) {
+      // Match if at least one keyword matches (handles synonyms/OR intent cleanly)
+      const hit = normKeys.some((kw) => hay.includes(kw));
+      if (!hit) return false;
+    }
+    return true;
+  });
+
+  const totals = { count: filtered.length, incomeArs: 0, expenseArs: 0, netArs: 0, incomeUsd: 0, expenseUsd: 0 };
+  for (const tx of filtered) {
+    const amt = Math.abs(Number(tx.amount || 0));
+    const tc = Math.abs(Number(tx.tax_amount || 0)) + Math.abs(Number(tx.commission_amount || 0));
+    const isUsd = tx.currency === 'USD';
+    if (tx.kind === 'income') {
+      if (isUsd) totals.incomeUsd += amt;
+      else {
+        totals.incomeArs += amt;
+        totals.netArs += Number(tx.net_amount || Math.max(0, amt - tc));
+      }
+    } else if (tx.kind === 'expense' || tx.kind === 'tax' || tx.kind === 'commission') {
+      const out = amt + tc;
+      if (isUsd) totals.expenseUsd += out;
+      else {
+        totals.expenseArs += out;
+        totals.netArs -= out;
+      }
+    }
+  }
+
+  const appliedFilters = [];
+  if (spec.kind) appliedFilters.push(`Tipo: ${spec.kind}`);
+  if (spec.currency) appliedFilters.push(`Moneda: ${spec.currency}`);
+  if (spec.category) appliedFilters.push(`Categoría: ${spec.category}`);
+  if (spec.account) appliedFilters.push(`Cuenta: ${spec.account}`);
+  if (spec.minAmount !== null) appliedFilters.push(`Desde: $${spec.minAmount.toLocaleString('es-AR')}`);
+  if (spec.maxAmount !== null) appliedFilters.push(`Hasta: $${spec.maxAmount.toLocaleString('es-AR')}`);
+  if (spec.dateFrom || spec.dateTo) appliedFilters.push(`Fechas: ${spec.dateFrom || '…'} → ${spec.dateTo || '…'}`);
+  if (spec.keywords?.length) appliedFilters.push(`Claves: ${spec.keywords.join(', ')}`);
+
+  return json({
+    ok: true,
+    query,
+    scope,
+    explanation: spec.explanation,
+    appliedFilters,
+    totals,
+    transactions: filtered.slice(0, 150),
+  });
 }

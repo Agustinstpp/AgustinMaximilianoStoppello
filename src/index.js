@@ -11,12 +11,14 @@ import {
   updateWorkspacePage,
   deleteWorkspacePage,
   publishWorkspacePageToBlog,
+  handleWorkspaceAiAssist,
 } from './workspace.js';
 import {
   listCalendarEvents,
   createCalendarEvent,
   updateCalendarEvent,
   deleteCalendarEvent,
+  handleCalendarAiAssist,
 } from './calendar.js';
 import {
   handleGoogleAuthUrl,
@@ -30,6 +32,7 @@ import {
   modifyMailMessage,
   translateMailContent,
 } from './google.js';
+import { handleIncomingCloudflareEmail, getMailSettings, saveMailSettings, handleMailAiAssist } from './cf-email.js';
 
 import {
   listGithubRepos,
@@ -94,13 +97,32 @@ import {
   transcribeYvyAudio,
   synthesizeYvySpeech,
 } from './yvy-chat.js';
+import {
+  listYvyMeetings,
+  createYvyMeeting,
+  getYvyMeeting,
+  updateYvyMeeting,
+  deleteYvyMeeting,
+  appendYvyMeetingChunk,
+  synthesizeYvyMeetingNotes,
+  askYvyMeetingQuestion,
+  exportYvyMeetingToWorkspace,
+  createTodosFromMeetingActions,
+} from './yvy-meetings.js';
 import { handleTelegramWebhook, dispatchQueuedTelegramNotice } from './telegram.js';
+import {
+  handleWhatsAppWebhook,
+  handleAdminWhatsAppOverview,
+  handleAdminWhatsAppMessages,
+  handleAdminWhatsAppSend,
+} from './whatsapp-github.js';
 import {
   getFinanceSummary,
   handleCreateFinanceAccount,
   handleUpdateFinanceAccount,
   handleDeleteFinanceAccount,
   handleCreateFinanceTx,
+  handleUpdateFinanceTx,
   handleDeleteFinanceTx,
   handleCreateFinanceReminder,
   handleUpdateFinanceReminder,
@@ -108,6 +130,8 @@ import {
   checkFinanceRemindersForPush,
   syncSubscriptionPrices,
   handleSyncSubscriptionPrices,
+  handleFinanceAiAnalyze,
+  handleFinanceAiFilter,
 } from './finance.js';
 import {
   Sandbox,
@@ -132,8 +156,24 @@ import {
   getCodeRepoFile,
   publishCodeToGithub,
 } from './yvy-code.js';
+import {
+  handleListYvyBots,
+  handleCreateYvyBot,
+  handleUpdateYvyBot,
+  handleDeleteYvyBot,
+  handleGetUserMemory,
+  handleUpdateUserMemory,
+  handleListYvyRoutines,
+  handleCreateYvyRoutine,
+  handleUpdateYvyRoutine,
+  handleDeleteYvyRoutine,
+  handleRunYvyRoutineNow,
+  handleListGithubMentions,
+  runDueYvyRoutines,
+} from './yvy-superbot.js';
+import { handleGithubYvyMention } from './github-yvy.js';
 
-const APP_VERSION = '3.5.0';
+const APP_VERSION = '3.7.0';
 
 const SECURITY_HEADERS = {
   'Strict-Transport-Security': 'max-age=31536000; includeSubDomains; preload',
@@ -270,22 +310,40 @@ async function handleVersion(env) {
 }
 
 async function handleHealth(env) {
+  const deployId = String(env?.CF_VERSION_METADATA?.id || '').trim() || APP_VERSION;
+  const deployTag = String(env?.CF_VERSION_METADATA?.tag || '').trim() || '';
+  const buildId = deployId === APP_VERSION ? APP_VERSION : `${APP_VERSION}-${deployId.slice(0, 12)}`;
+  const noStoreHeaders = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store, no-cache, must-revalidate',
+    ...CORS_HEADERS,
+  };
   try {
     await env.DB.prepare('SELECT 1 AS ok').first();
-    return jsonResponse({
-      status: 'ok',
-      database: 'connected',
-      engine: 'cloudflare-d1',
-      timestamp: new Date().toISOString(),
-    });
+    return new Response(
+      JSON.stringify({
+        status: 'ok',
+        version: APP_VERSION,
+        deployId,
+        deployTag,
+        buildId,
+        database: 'connected',
+        engine: 'cloudflare-d1',
+        timestamp: new Date().toISOString(),
+      }),
+      { status: 200, headers: noStoreHeaders }
+    );
   } catch (error) {
-    return jsonResponse(
-      {
+    return new Response(
+      JSON.stringify({
         status: 'error',
+        version: APP_VERSION,
+        deployId,
+        buildId,
         database: 'disconnected',
         error: error.message,
-      },
-      500
+      }),
+      { status: 500, headers: noStoreHeaders }
     );
   }
 }
@@ -1255,6 +1313,18 @@ async function handleApi(request, url, env, ctx) {
     return method === 'POST' ? handleTelegramWebhook(request, env, ctx) : methodNotAllowed();
   }
 
+  // ─── Official WhatsApp Cloud API Webhook (Meta) — GitHub-only Yvy Bot ──
+  if (route === 'whatsapp/webhook') {
+    return method === 'GET' || method === 'POST'
+      ? handleWhatsAppWebhook(request, env, ctx)
+      : methodNotAllowed();
+  }
+
+  // ─── GitHub @Yvy / @Ivi Autonomous Mention Responder (Webhook or GitHub Action Bridge) ──
+  if (route === 'github/yvy-mention') {
+    return method === 'POST' ? handleGithubYvyMention(request, env, ctx) : methodNotAllowed();
+  }
+
   // ─── Admin OS Auth Routes ─────────────────────────────────────────────────
   if (route === 'admin/login') {
     return method === 'POST' ? handleAdminLogin(request, url, env) : methodNotAllowed();
@@ -1272,6 +1342,21 @@ async function handleApi(request, url, env, ctx) {
     const authErr = await requireAdmin(request, env);
     if (authErr) return authErr;
     return method === 'GET' ? handleAdminCommunityStats(env) : methodNotAllowed();
+  }
+  if (route === 'admin/whatsapp/overview') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    return method === 'GET' ? handleAdminWhatsAppOverview(env) : methodNotAllowed();
+  }
+  if (route === 'admin/whatsapp/messages') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    return method === 'GET' ? handleAdminWhatsAppMessages(url, env) : methodNotAllowed();
+  }
+  if (route === 'admin/whatsapp/send') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    return method === 'POST' ? handleAdminWhatsAppSend(request, env) : methodNotAllowed();
   }
   if (route === 'admin/blog-comments') {
     const authErr = await requireAdmin(request, env);
@@ -1434,6 +1519,45 @@ async function handleApi(request, url, env, ctx) {
     if (route === 'yvy/usage') {
       return method === 'GET' ? getYvyUsage(env) : methodNotAllowed();
     }
+    // ─── SuperBot Engine Routes (Team of Bots, Growing Memory, Routines, GitHub Mentions) ──
+    if (route === 'yvy/bots') {
+      if (method === 'GET') return handleListYvyBots(env);
+      if (method === 'POST') return handleCreateYvyBot(request, env);
+      return methodNotAllowed();
+    }
+    if (route.startsWith('yvy/bots/')) {
+      const botId = decodeURIComponent(route.slice('yvy/bots/'.length));
+      if (botId && !botId.includes('/')) {
+        if (method === 'PUT' || method === 'PATCH') return handleUpdateYvyBot(botId, request, env);
+        if (method === 'DELETE') return handleDeleteYvyBot(botId, env);
+        return methodNotAllowed();
+      }
+    }
+    if (route === 'yvy/memory') {
+      if (method === 'GET') return handleGetUserMemory(env);
+      if (method === 'PUT' || method === 'POST') return handleUpdateUserMemory(request, env);
+      return methodNotAllowed();
+    }
+    if (route === 'yvy/routines') {
+      if (method === 'GET') return handleListYvyRoutines(env);
+      if (method === 'POST') return handleCreateYvyRoutine(request, env);
+      return methodNotAllowed();
+    }
+    if (route.startsWith('yvy/routines/')) {
+      const rest = route.slice('yvy/routines/'.length).split('/');
+      const rid = rest[0];
+      if (rest.length === 2 && rest[1] === 'run') {
+        return method === 'POST' ? handleRunYvyRoutineNow(rid, env) : methodNotAllowed();
+      }
+      if (rest.length === 1 && rid) {
+        if (method === 'PUT' || method === 'PATCH') return handleUpdateYvyRoutine(rid, request, env);
+        if (method === 'DELETE') return handleDeleteYvyRoutine(rid, env);
+        return methodNotAllowed();
+      }
+    }
+    if (route === 'yvy/github-mentions') {
+      return method === 'GET' ? handleListGithubMentions(env) : methodNotAllowed();
+    }
     if (route === 'yvy/usage/budgets') {
       return method === 'PUT' || method === 'POST' ? updateYvyUsageBudgets(request, env) : methodNotAllowed();
     }
@@ -1442,6 +1566,36 @@ async function handleApi(request, url, env, ctx) {
     }
     if (route === 'yvy/tts') {
       return method === 'POST' ? synthesizeYvySpeech(request, env) : methodNotAllowed();
+    }
+    if (route === 'yvy/meetings') {
+      if (method === 'GET') return listYvyMeetings(env);
+      if (method === 'POST') return createYvyMeeting(request, env);
+      return methodNotAllowed();
+    }
+    if (route.startsWith('yvy/meetings/')) {
+      const rest = route.slice('yvy/meetings/'.length).split('/');
+      const meetingId = rest[0];
+      if (rest.length === 2 && rest[1] === 'chunk') {
+        return method === 'POST' ? appendYvyMeetingChunk(meetingId, request, env) : methodNotAllowed();
+      }
+      if (rest.length === 2 && rest[1] === 'synthesize') {
+        return method === 'POST' ? synthesizeYvyMeetingNotes(meetingId, request, env) : methodNotAllowed();
+      }
+      if (rest.length === 2 && rest[1] === 'ask') {
+        return method === 'POST' ? askYvyMeetingQuestion(meetingId, request, env) : methodNotAllowed();
+      }
+      if (rest.length === 2 && rest[1] === 'export-note') {
+        return method === 'POST' ? exportYvyMeetingToWorkspace(meetingId, env) : methodNotAllowed();
+      }
+      if (rest.length === 2 && rest[1] === 'create-todos') {
+        return method === 'POST' ? createTodosFromMeetingActions(meetingId, request, env) : methodNotAllowed();
+      }
+      if (rest.length === 1 && meetingId) {
+        if (method === 'GET') return getYvyMeeting(meetingId, env);
+        if (method === 'PATCH' || method === 'PUT') return updateYvyMeeting(meetingId, request, env);
+        if (method === 'DELETE') return deleteYvyMeeting(meetingId, env);
+        return methodNotAllowed();
+      }
     }
 
     if (route === 'finance/summary') {
@@ -1461,7 +1615,15 @@ async function handleApi(request, url, env, ctx) {
     }
     if (route.startsWith('finance/transactions/')) {
       const fid = route.slice('finance/transactions/'.length);
-      return method === 'DELETE' ? handleDeleteFinanceTx(fid, env) : methodNotAllowed();
+      if (method === 'PUT' || method === 'PATCH') return handleUpdateFinanceTx(fid, request, env);
+      if (method === 'DELETE') return handleDeleteFinanceTx(fid, env);
+      return methodNotAllowed();
+    }
+    if (route === 'finance/ai/analyze') {
+      return method === 'POST' ? handleFinanceAiAnalyze(request, env) : methodNotAllowed();
+    }
+    if (route === 'finance/ai/filter') {
+      return method === 'POST' ? handleFinanceAiFilter(request, env) : methodNotAllowed();
     }
     if (route === 'finance/reminders') {
       return method === 'POST' ? handleCreateFinanceReminder(request, env) : methodNotAllowed();
@@ -1529,6 +1691,9 @@ async function handleApi(request, url, env, ctx) {
       return method === 'POST' ? createGithubBranchAndPr(request, env) : methodNotAllowed();
     }
 
+    if (route === 'workspace/ai') {
+      return method === 'POST' ? handleWorkspaceAiAssist(request, env) : methodNotAllowed();
+    }
     if (route === 'workspace/pages') {
       if (method === 'GET') return listWorkspacePages(url, env);
       if (method === 'POST') return createWorkspacePage(request, env);
@@ -1548,6 +1713,9 @@ async function handleApi(request, url, env, ctx) {
       }
     }
 
+    if (route === 'calendar/ai') {
+      return method === 'POST' ? handleCalendarAiAssist(request, env) : methodNotAllowed();
+    }
     if (route === 'calendar/events') {
       if (method === 'GET') return listCalendarEvents(url, env);
       if (method === 'POST') return createCalendarEvent(request, env);
@@ -1587,6 +1755,14 @@ async function handleApi(request, url, env, ctx) {
     }
     if (route === 'mail/translate') {
       return method === 'POST' ? translateMailContent(request, env) : methodNotAllowed();
+    }
+    if (route === 'mail/ai') {
+      return method === 'POST' ? handleMailAiAssist(request, env) : methodNotAllowed();
+    }
+    if (route === 'mail/settings') {
+      if (method === 'GET') return getMailSettings(env);
+      if (method === 'PUT' || method === 'POST') return saveMailSettings(request, env);
+      return methodNotAllowed();
     }
 
     return jsonResponse({ error: 'Admin OS endpoint not found' }, 404);
@@ -1780,6 +1956,15 @@ export default {
     }
   },
 
+  async email(message, env, ctx) {
+    try {
+      await handleIncomingCloudflareEmail(message, env, ctx);
+    } catch (err) {
+      console.error('Inbound email handler error:', err);
+      message.setReject('Temporary error storing incoming email');
+    }
+  },
+
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
       Promise.all([
@@ -1789,6 +1974,7 @@ export default {
         checkFinanceRemindersForPush(env).catch((err) => console.error('Cron Finance error:', err)),
         syncSubscriptionPrices(env, { force: false }).catch((err) => console.error('Cron Subs Sync error:', err)),
         dispatchQueuedTelegramNotice(env).catch((err) => console.error('Cron TG notice error:', err)),
+        runDueYvyRoutines(env).catch((err) => console.error('Cron Yvy Routines error:', err)),
       ])
     );
   },

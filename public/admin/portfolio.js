@@ -1,6 +1,6 @@
 // Portfolio CMS (Projects, Brand Works, Blog Posts) + Site Analytics
 
-import { api, esc, toast, uploadImageR2, pickImage, fmtDate, fmtDateTime, withLoading, renderSkeleton, invalidateApiCache, registerViewCleanup } from './api.js';
+import { api, esc, toast, uploadImageR2, pickImage, fmtDate, fmtDateTime, withLoading, renderSkeleton, invalidateApiCache, registerViewCleanup, getViewToken, isViewActive } from './api.js';
 import { icon } from './icons.js';
 
 // ─── Shared Portfolio Helpers ─────────────────────────────────────────────────
@@ -489,6 +489,7 @@ function openBannerCropper({ src, file = null, onApply, onUseOriginal = null }) 
 // ─── Projects ─────────────────────────────────────────────────────────────────
 
 export async function renderProjectsView(container, topbarRight, openModal) {
+  const viewToken = getViewToken();
   let cache = [];
   let searchQuery = '';
   let statusFilter = 'all'; // all | visible | featured | hidden
@@ -629,6 +630,7 @@ export async function renderProjectsView(container, topbarRight, openModal) {
   }
 
   function render() {
+    if (!isViewActive(viewToken)) return;
     const total = cache.length;
     const visibleCount = cache.filter((p) => p.is_visible !== false).length;
     const featuredCount = cache.filter((p) => p.featured).length;
@@ -1395,6 +1397,7 @@ function isBrandWorkDraft(b) {
 }
 
 export async function renderBrandsView(container, topbarRight, openModal) {
+  const viewToken = getViewToken();
   let cache = [];
   let activeBrand = 'all';
   let searchQuery = '';
@@ -1402,6 +1405,7 @@ export async function renderBrandsView(container, topbarRight, openModal) {
   topbarRight.innerHTML = `<button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-new-brand">${icon('plus', 14)} Nuevo trabajo</button>`;
 
   function render() {
+    if (!isViewActive(viewToken)) return;
     const allBrands = Array.from(new Set([...KNOWN_BRANDS, ...cache.map((b) => b.brand).filter(Boolean)]));
     const countsByBrand = new Map();
     for (const b of cache) {
@@ -1678,6 +1682,7 @@ export async function renderBrandsView(container, topbarRight, openModal) {
 // ─── Blog Posts ───────────────────────────────────────────────────────────────
 
 export async function renderPostsView(container, topbarRight, openModal) {
+  const viewToken = getViewToken();
   let cache = [];
   topbarRight.innerHTML = `<button type="button" class="os-btn os-btn-accent os-btn-sm" id="btn-new-post">+ Nuevo artículo</button>`;
 
@@ -1686,6 +1691,7 @@ export async function renderPostsView(container, topbarRight, openModal) {
       api('/api/get-posts?include_hidden=true'),
       api('/api/admin/blog-comments').catch(() => ({ comments: [] })),
     ]);
+    if (!isViewActive(viewToken)) return;
     cache = posts || [];
     const comments = commData.comments || [];
 
@@ -2021,6 +2027,7 @@ function buildInteractiveChartMarkup(daily, mode = 'both') {
 }
 
 export async function renderAnalyticsView(container, topbarRight) {
+  const viewToken = getViewToken();
   let days = 30;
   let chartMode = 'both';
   let selectedDay = null;
@@ -2412,7 +2419,7 @@ export async function renderAnalyticsView(container, topbarRight) {
       return;
     }
 
-    if (seq !== loadSeq) return;
+    if (seq !== loadSeq || !isViewActive(viewToken)) return;
     analyticsCache.set(queryUrl, d);
     communityCache = community;
     container.style.opacity = '1';
@@ -2809,6 +2816,7 @@ export async function renderAnalyticsView(container, topbarRight) {
 
   // Real-time 24/7 auto-sync (every 15s when visible & online, zero skeleton flicker)
   const silentSync = () => {
+    if (!isViewActive(viewToken)) return;
     if (document.visibilityState === 'hidden' || navigator.onLine === false) return;
     if (document.getElementById('os-modal-backdrop')?.classList.contains('open')) return;
     analyticsCache.clear();
@@ -2818,15 +2826,21 @@ export async function renderAnalyticsView(container, topbarRight) {
     invalidateApiCache('/api/admin/community-stats');
     load(true, { silent: true }).catch(() => {});
   };
-  const pollTimer = setInterval(silentSync, 15000);
+  const pollTimer = setInterval(() => {
+    if (!isViewActive(viewToken)) {
+      clearInterval(pollTimer);
+      return;
+    }
+    silentSync();
+  }, 15000);
   const onVis = () => {
-    if (document.visibilityState === 'visible') silentSync();
+    if (isViewActive(viewToken) && document.visibilityState === 'visible') silentSync();
   };
   document.addEventListener('visibilitychange', onVis);
   registerViewCleanup(() => {
     clearInterval(pollTimer);
     document.removeEventListener('visibilitychange', onVis);
-  });
+  }, viewToken);
 
   await load();
 }

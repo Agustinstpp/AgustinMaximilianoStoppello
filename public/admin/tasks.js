@@ -1,6 +1,6 @@
 // Tasks View (Google Tasks List + Kanban Board + Full GitHub Issues Filters)
 
-import { api, esc, toast, fmtDate, fmtDateTime, withLoading, invalidateApiCache, registerViewCleanup } from './api.js';
+import { api, esc, toast, fmtDate, fmtDateTime, withLoading, invalidateApiCache, registerViewCleanup, getViewToken, isViewActive } from './api.js';
 import { icon } from './icons.js';
 
 const DEFAULT_COLUMNS = [
@@ -359,6 +359,7 @@ function renderDiffFilesHtml(files) {
 }
 
 export async function renderTasksView(container, topbarRight, openModal) {
+  const viewToken = getViewToken();
   topbarRight.innerHTML = `
     <div class="os-toolbar-group" title="Cambiar vista">
       <button type="button" class="os-icon-action ${viewMode === 'list' ? 'is-active' : ''}" id="btn-view-list" title="Vista Lista (Google Tasks)">${icon('list', 15)}</button>
@@ -527,6 +528,7 @@ export async function renderTasksView(container, topbarRight, openModal) {
   }
 
   function render() {
+    if (!isViewActive(viewToken)) return;
     const activeProj = getSelectedProject();
     const activeCols = getActiveColumns();
 
@@ -1537,7 +1539,9 @@ export async function renderTasksView(container, topbarRight, openModal) {
       invalidateApiCache('/api/todos');
       invalidateApiCache('/api/github/projects');
       await loadGithubProjects(false);
+      if (!isViewActive(viewToken)) return;
       const fresh = await api('/api/todos', { silent: true, cache: false });
+      if (!isViewActive(viewToken)) return;
       if (Array.isArray(fresh)) {
         todosCache = fresh;
         render();
@@ -1547,14 +1551,18 @@ export async function renderTasksView(container, topbarRight, openModal) {
     }
   }
 
-  if (githubConfigured && Date.now() - lastAutoSyncAt > 90000) {
+  if (githubConfigured && Date.now() - lastAutoSyncAt > 90000 && isViewActive(viewToken)) {
     silentGithubSync();
   }
 
   const tasksTimer = setInterval(() => {
+    if (!isViewActive(viewToken)) {
+      clearInterval(tasksTimer);
+      return;
+    }
     if (document.visibilityState === 'hidden' || navigator.onLine === false) return;
     if (document.getElementById('os-modal-backdrop')?.classList.contains('open')) return;
     silentGithubSync();
   }, 90000);
-  registerViewCleanup(() => clearInterval(tasksTimer));
+  registerViewCleanup(() => clearInterval(tasksTimer), viewToken);
 }

@@ -1,21 +1,79 @@
 // Admin OS Main Application Shell (Sidebar, Auth, Home Dashboard, Command Palette Ctrl+K)
 
-import { api, esc, toast, fmtDateTime, withLoading, renderSkeleton, invalidateApiCache, getArgentinaNow, registerViewCleanup, runViewCleanups } from './api.js';
+import { api, prefetchApi, esc, toast, fmtDateTime, withLoading, renderSkeleton, invalidateApiCache, getArgentinaNow, registerViewCleanup, runViewCleanups, getViewToken, isViewActive } from './api.js';
 import { icon, renderPageIcon } from './icons.js';
-import { renderWorkspacePageView } from './editor.js';
-import { renderCalendarView } from './calendar.js';
 import { getEventMeta, openEventDetailModal, openEventFormModal, openTaskQuickDetailModal, diffDaysFromToday } from './event-modal.js';
-import { renderMailView } from './mail.js';
-import { renderTasksView } from './tasks.js';
-import { renderFinanceView } from './finance.js';
-import { renderYvyChatView } from './chat.js';
 import { initContextMenus } from './context-menu.js';
-import {
-  renderProjectsView,
-  renderBrandsView,
-  renderPostsView,
-  renderAnalyticsView,
-} from './portfolio.js';
+
+// Lazy-loaded view module cache (keeps initial boot fast & tab switches instant after prefetch)
+const MODULE_IMPORTERS = {
+  page: () => import('./editor.js'),
+  calendar: () => import('./calendar.js'),
+  mail: () => import('./mail.js'),
+  tasks: () => import('./tasks.js'),
+  finance: () => import('./finance.js'),
+  chat: () => import('./chat.js'),
+  whatsapp: () => import('./whatsapp.js'),
+  projects: () => import('./portfolio.js'),
+  brands: () => import('./portfolio.js'),
+  posts: () => import('./portfolio.js'),
+  stats: () => import('./portfolio.js'),
+};
+const moduleCache = new Map();
+
+function loadViewModule(view) {
+  const key = ['projects', 'brands', 'posts', 'stats'].includes(view) ? 'portfolio' : view;
+  if (moduleCache.has(key)) return moduleCache.get(key);
+  const importer = MODULE_IMPORTERS[view];
+  if (!importer) return Promise.resolve(null);
+  const p = importer().catch((err) => {
+    moduleCache.delete(key);
+    throw err;
+  });
+  moduleCache.set(key, p);
+  return p;
+}
+
+const VIEW_PREFETCH_ENDPOINTS = {
+  home: ['/api/admin/home'],
+  calendar: ['/api/calendar/events', '/api/google/accounts'],
+  mail: ['/api/google/accounts'],
+  tasks: ['/api/todos'],
+  finance: ['/api/finance/summary'],
+  chat: ['/api/yvy/chats', '/api/yvy/usage'],
+  whatsapp: ['/api/admin/whatsapp/overview'],
+  projects: ['/api/projects'],
+  brands: ['/api/brand-works'],
+  posts: ['/api/posts'],
+  stats: ['/api/analytics/summary'],
+};
+
+const prefetchedViewsAt = new Map();
+function prefetchView(view) {
+  if (!view || view === currentView) return;
+  if (MODULE_IMPORTERS[view]) loadViewModule(view).catch(() => {});
+  const last = prefetchedViewsAt.get(view) || 0;
+  if (Date.now() - last < 20000) return;
+  prefetchedViewsAt.set(view, Date.now());
+  const endpoints = VIEW_PREFETCH_ENDPOINTS[view] || [];
+  for (const ep of endpoints) prefetchApi(ep, 60000);
+}
+
+function warmCommonViewsWhenIdle() {
+  const runner = () => {
+    const common = ['tasks', 'calendar', 'chat', 'finance', 'mail'];
+    common.forEach((v, i) => {
+      setTimeout(() => {
+        if (MODULE_IMPORTERS[v]) loadViewModule(v).catch(() => {});
+      }, i * 350);
+    });
+  };
+  if ('requestIdleCallback' in window) {
+    window.requestIdleCallback(runner, { timeout: 2500 });
+  } else {
+    setTimeout(runner, 900);
+  }
+}
 
 let pagesCache = [];
 let googleAccountsCache = [];
@@ -327,6 +385,7 @@ function buildMiniSparkline(values, color = '#c8f31d') {
 
 async function renderHomeView(container, topbarRight, { silent = false } = {}) {
   if (silent && typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const viewToken = getViewToken();
   const showInstall = !isAppInstalled();
   if (!silent) {
     topbarRight.innerHTML = `
@@ -354,6 +413,8 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
     safeFetch('/api/admin/community-stats', { users: [], totals: {} }),
     safeFetch('/api/admin/blog-comments', { comments: [] }),
   ]);
+
+  if (!isViewActive(viewToken) || currentView !== 'home') return;
 
   // If offline / network failed during a background silent refresh, preserve current screen instead of wiping to zeros
   if (silent && netErrors >= 3) return;
@@ -951,15 +1012,15 @@ async function renderHomeView(container, topbarRight, { silent = false } = {}) {
     };
   });
 
-  if (!silent) {
+  if (!silent && isViewActive(viewToken)) {
     const homePoll = setInterval(() => {
-      if (currentView !== 'home' || document.visibilityState === 'hidden') return;
+      if (!isViewActive(viewToken) || currentView !== 'home' || document.visibilityState === 'hidden') return;
       if (document.getElementById('os-modal-backdrop')?.classList.contains('open')) return;
       const searchEl = document.getElementById('crm-search');
       if (searchEl && (document.activeElement === searchEl || searchEl.value.trim())) return;
       renderHomeView(container, topbarRight, { silent: true }).catch(() => {});
     }, 30000);
-    registerViewCleanup(() => clearInterval(homePoll));
+    registerViewCleanup(() => clearInterval(homePoll), viewToken);
   }
 }
 
@@ -1238,11 +1299,35 @@ function openNotificationCenterModal() {
           </label>
         </div>`;
 
+      const isMutedAll = prefs.enabled === false;
+      const isOnlyTg = !isMutedAll && prefs.telegramEnabled !== false && prefs.pushEnabled === false && prefs.inAppLiveEnabled === false;
+      const isOnlyApp = !isMutedAll && prefs.telegramEnabled === false && prefs.pushEnabled !== false;
+      const isBoth = !isMutedAll && prefs.telegramEnabled !== false && prefs.pushEnabled !== false;
+
       bodyHtml = `
-        ${renderSwitch('np-mail', 'Correos nuevos de Gmail', 'Aviso push 24/7 y alerta en vivo al recibir correos en cualquiera de tus cuentas.', prefs.mail)}
-        ${renderSwitch('np-github', 'Issues de GitHub', 'Notifica cuando vos o alguien del equipo crea o actualiza un issue en tus repositorios.', prefs.github)}
+        <div style="margin-bottom:14px;padding:12px 14px;border-radius:12px;background:rgba(255,255,255,0.03);border:1px solid var(--os-border);">
+          <div style="font-weight:700;font-size:12.5px;color:var(--os-text);margin-bottom:4px;">Modo rápido anti-duplicados</div>
+          <div style="font-size:11.5px;color:var(--os-text-3);margin-bottom:10px;">Elegí por dónde recibir avisos para evitar notificaciones repetidas entre la App y Telegram.</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" class="os-btn os-btn-sm os-btn-pill ${isOnlyTg ? 'os-btn-accent' : ''}" data-nc-preset="telegram_only">Solo Telegram</button>
+            <button type="button" class="os-btn os-btn-sm os-btn-pill ${isOnlyApp ? 'os-btn-accent' : ''}" data-nc-preset="app_only">Solo App Push</button>
+            <button type="button" class="os-btn os-btn-sm os-btn-pill ${isBoth ? 'os-btn-accent' : ''}" data-nc-preset="both">Ambos</button>
+            <button type="button" class="os-btn os-btn-sm os-btn-pill ${isMutedAll ? 'os-btn-danger' : ''}" data-nc-preset="mute_all">Silenciar todo</button>
+          </div>
+        </div>
+
+        <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--os-text-3);margin:10px 0 6px;">Canales de entrega</div>
+        ${renderSwitch('np-enabled', 'Notificaciones activas (General)', 'Apagá este interruptor para silenciar todos los envíos (App Push, alertas en vivo y Telegram).', prefs.enabled !== false)}
+        ${renderSwitch('np-push-enabled', 'Push de la App (PWA / Navegador)', 'Desactivalo si ya recibís los avisos por Telegram y no querés duplicados en el celular o PC.', prefs.pushEnabled !== false)}
+        ${renderSwitch('np-telegram-enabled', 'Alertas en Telegram (@Yvyia_bot)', 'Sincronizado con el comando /alertas de Telegram. Apagalo para recibir solo en Admin OS.', prefs.telegramEnabled !== false)}
+        ${renderSwitch('np-inapp-enabled', 'Avisos emergentes en el panel', 'Muestra tarjetas flotantes dentro de Admin OS cuando el panel está abierto.', prefs.inAppLiveEnabled !== false)}
+
+        <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--os-text-3);margin:14px 0 6px;">Categorías</div>
+        ${renderSwitch('np-mail', 'Correos nuevos de Gmail', 'Aviso 24/7 y alerta en vivo al recibir correos en cualquiera de tus cuentas.', prefs.mail)}
+        ${renderSwitch('np-github', 'Issues y menciones de GitHub', 'Notifica cuando hay actividad en issues o cuando mencionan a @Yvy.', prefs.github)}
         ${renderSwitch('np-comments', 'Comentarios del Blog y Proyectos', 'Notificación instantánea cuando un lector comenta o consulta.', prefs.comments)}
-        ${renderSwitch('np-calendar', 'Recordatorios de Calendario', 'Envía aviso push antes de que comience un evento local o de Google Calendar.', prefs.calendar)}
+        ${renderSwitch('np-calendar', 'Recordatorios de Calendario', 'Envía aviso antes de que comience un evento local o de Google Calendar.', prefs.calendar)}
+        ${renderSwitch('np-finance', 'Finanzas y Vencimientos', 'Recordatorios de pagos, tarjetas y vencimientos contables.', prefs.finance !== false)}
         <div class="notif-pref-row">
           <div>
             <div style="font-weight:600;font-size:13.5px;color:var(--os-text);">Anticipación del recordatorio</div>
@@ -1351,22 +1436,56 @@ function openNotificationCenterModal() {
     });
 
     // Preferences auto-save
-    const savePrefs = async () => {
-      const next = {
+    const savePrefs = async (override = null) => {
+      const next = override || {
+        enabled: Boolean(document.getElementById('np-enabled')?.checked),
+        pushEnabled: Boolean(document.getElementById('np-push-enabled')?.checked),
+        telegramEnabled: Boolean(document.getElementById('np-telegram-enabled')?.checked),
+        inAppLiveEnabled: Boolean(document.getElementById('np-inapp-enabled')?.checked),
         mail: Boolean(document.getElementById('np-mail')?.checked),
         github: Boolean(document.getElementById('np-github')?.checked),
         comments: Boolean(document.getElementById('np-comments')?.checked),
         calendar: Boolean(document.getElementById('np-calendar')?.checked),
+        finance: Boolean(document.getElementById('np-finance')?.checked),
         calendarMinutesBefore: Number(document.getElementById('np-cal-mins')?.value || 15),
         sound: Boolean(document.getElementById('np-sound')?.checked),
       };
       const res = await api('/api/admin/notifications/prefs', { method: 'PUT', body: next });
       state.prefs = res.prefs || next;
       cachedNotifPrefs = state.prefs;
+      if (override) renderCenter();
       toast('Preferencias guardadas');
     };
-    ['np-mail', 'np-github', 'np-comments', 'np-calendar', 'np-cal-mins', 'np-sound'].forEach((id) => {
-      document.getElementById(id)?.addEventListener('change', savePrefs);
+    [
+      'np-enabled',
+      'np-push-enabled',
+      'np-telegram-enabled',
+      'np-inapp-enabled',
+      'np-mail',
+      'np-github',
+      'np-comments',
+      'np-calendar',
+      'np-finance',
+      'np-cal-mins',
+      'np-sound',
+    ].forEach((id) => {
+      document.getElementById(id)?.addEventListener('change', () => savePrefs());
+    });
+
+    root.querySelectorAll('[data-nc-preset]').forEach((btn) => {
+      btn.onclick = () => {
+        const preset = btn.dataset.ncPreset;
+        const base = { ...state.prefs };
+        if (preset === 'telegram_only') {
+          savePrefs({ ...base, enabled: true, pushEnabled: false, inAppLiveEnabled: false, telegramEnabled: true });
+        } else if (preset === 'app_only') {
+          savePrefs({ ...base, enabled: true, pushEnabled: true, inAppLiveEnabled: true, telegramEnabled: false });
+        } else if (preset === 'both') {
+          savePrefs({ ...base, enabled: true, pushEnabled: true, inAppLiveEnabled: true, telegramEnabled: true });
+        } else if (preset === 'mute_all') {
+          savePrefs({ ...base, enabled: false, pushEnabled: false, inAppLiveEnabled: false, telegramEnabled: false });
+        }
+      };
     });
 
     document.getElementById('nc-enable-push')?.addEventListener('click', async () => {
@@ -1408,6 +1527,7 @@ function openNotificationCenterModal() {
 }
 
 function showLiveAlert({ iconName = 'sparkles', title, body, targetView }) {
+  if (cachedNotifPrefs.enabled === false || cachedNotifPrefs.inAppLiveEnabled === false) return;
   playNotifChime();
   document.querySelector('.os-live-alert')?.remove();
   const el = document.createElement('div');
@@ -1556,13 +1676,28 @@ const VIEW_LABELS = {
   tasks: `${icon('checkSquare', 14)} Tareas`,
   finance: `${icon('barChart', 14)} Finanzas & Contabilidad`,
   chat: `${icon('sparkles', 14)} Chat IA`,
+  whatsapp: `${icon('messageSquare', 14)} WhatsApp Bot (Espectador)`,
   projects: `${icon('layers', 14)} Proyectos`,
   brands: `${icon('briefcase', 14)} Trabajos por Marca`,
   posts: `${icon('penTool', 14)} Blog`,
   stats: `${icon('barChart', 14)} Estadísticas`,
 };
 
-async function navigateTo(view, pageId = null) {
+async function navigateTo(view, pageId = null, { force = false } = {}) {
+  const container = document.getElementById('os-content');
+  const topbarRight = document.getElementById('os-topbar-right');
+  const breadcrumb = document.getElementById('os-breadcrumb');
+
+  // Same-tab click: avoid tearing down and rebuilding the entire view; just scroll to top smoothly
+  if (!force && view === currentView && pageId === currentPageId && container && container.childElementCount > 0) {
+    document.getElementById('os-sidebar')?.classList.remove('mobile-open');
+    document.getElementById('os-sidebar-backdrop')?.classList.remove('open');
+    document.getElementById('os-more-backdrop')?.classList.remove('open');
+    container.scrollTo({ top: 0, behavior: 'smooth' });
+    return;
+  }
+
+  const prevView = currentView;
   runViewCleanups();
   const seq = ++navSeq;
   currentView = view;
@@ -1583,14 +1718,17 @@ async function navigateTo(view, pageId = null) {
   });
   document.getElementById('btn-bnav-more')?.classList.toggle('active', !primaryMobileViews.has(view));
   requestAnimationFrame(() => moveLiquidIndicator(true));
-  renderSidebarTree();
 
-  const container = document.getElementById('os-content');
-  const topbarRight = document.getElementById('os-topbar-right');
-  const breadcrumb = document.getElementById('os-breadcrumb');
+  // Only re-render sidebar pages tree when entering or leaving a Workspace page
+  if (view === 'page' || prevView === 'page') {
+    renderSidebarTree();
+  }
+
   container.classList.remove('os-content--flush', 'os-view-enter');
-  void container.offsetWidth;
-  container.classList.add('os-view-enter');
+  container.scrollTop = 0;
+  requestAnimationFrame(() => {
+    if (seq === navSeq) container.classList.add('os-view-enter');
+  });
   topbarRight.innerHTML = '';
 
   // Bail out cleanly if another navigation started before async work finished
@@ -1600,13 +1738,18 @@ async function navigateTo(view, pageId = null) {
     const p = pagesCache.find((x) => x.id === pageId);
     breadcrumb.innerHTML = `<span>Mis Notas</span> / <strong style="display:inline-flex;align-items:center;gap:6px;">${renderPageIcon(p?.icon, 14)} ${esc(p?.title || 'Cargando…')}</strong>`;
     window.location.hash = `page/${pageId}`;
-    await renderWorkspacePageView(container, topbarRight, pageId, {
+    container.innerHTML = renderSkeleton('doc');
+    const mod = await loadViewModule('page');
+    if (seq !== navSeq || !mod) return;
+    await mod.renderWorkspacePageView(container, topbarRight, pageId, {
       onMetaChanged: (updated) => {
         const idx = pagesCache.findIndex((x) => x.id === updated.id);
         if (idx !== -1) {
           pagesCache[idx] = { ...pagesCache[idx], ...updated };
           renderSidebarTree();
-          breadcrumb.innerHTML = `<span>Mis Notas</span> / <strong style="display:inline-flex;align-items:center;gap:6px;">${renderPageIcon(updated.icon, 14)} ${esc(updated.title)}</strong>`;
+          if (currentView === 'page' && currentPageId === updated.id) {
+            breadcrumb.innerHTML = `<span>Mis Notas</span> / <strong style="display:inline-flex;align-items:center;gap:6px;">${renderPageIcon(updated.icon, 14)} ${esc(updated.title)}</strong>`;
+          }
         }
       },
       onCreateSubpage: (pid) => createNewPage(pid),
@@ -1622,9 +1765,14 @@ async function navigateTo(view, pageId = null) {
   window.location.hash = view;
 
   if (view === 'home') return renderHomeView(container, topbarRight);
-  if (view === 'calendar') return renderCalendarView(container, topbarRight, openModal, navigateTo);
+
+  container.innerHTML = renderSkeleton(view === 'calendar' ? 'calendar' : view === 'stats' ? 'stats' : 'list');
+  const mod = await loadViewModule(view);
+  if (seq !== navSeq || !mod) return;
+
+  if (view === 'calendar') return mod.renderCalendarView(container, topbarRight, openModal, navigateTo);
   if (view === 'mail') {
-    return renderMailView(container, topbarRight, {
+    return mod.renderMailView(container, topbarRight, {
       openModal,
       onOpenPage: async (pid) => {
         await refreshSidebarData();
@@ -1632,10 +1780,10 @@ async function navigateTo(view, pageId = null) {
       },
     });
   }
-  if (view === 'tasks') return renderTasksView(container, topbarRight, openModal);
-  if (view === 'finance') return renderFinanceView(container, topbarRight, openModal);
+  if (view === 'tasks') return mod.renderTasksView(container, topbarRight, openModal);
+  if (view === 'finance') return mod.renderFinanceView(container, topbarRight, openModal);
   if (view === 'chat') {
-    return renderYvyChatView(container, topbarRight, {
+    return mod.renderYvyChatView(container, topbarRight, {
       onOpenPage: async (pid) => {
         await refreshSidebarData();
         navigateTo('page', pid);
@@ -1646,10 +1794,11 @@ async function navigateTo(view, pageId = null) {
       },
     });
   }
-  if (view === 'projects') return renderProjectsView(container, topbarRight, openModal);
-  if (view === 'brands') return renderBrandsView(container, topbarRight, openModal);
-  if (view === 'posts') return renderPostsView(container, topbarRight, openModal);
-  if (view === 'stats') return renderAnalyticsView(container, topbarRight);
+  if (view === 'whatsapp') return mod.renderWhatsAppMonitorView(container, topbarRight);
+  if (view === 'projects') return mod.renderProjectsView(container, topbarRight, openModal);
+  if (view === 'brands') return mod.renderBrandsView(container, topbarRight, openModal);
+  if (view === 'posts') return mod.renderPostsView(container, topbarRight, openModal);
+  if (view === 'stats') return mod.renderAnalyticsView(container, topbarRight);
 }
 
 // ─── Command Palette (Ctrl+K) ─────────────────────────────────────────────────
@@ -1922,6 +2071,10 @@ function openMoreSheet() {
         ${icon('sparkles', 19)}
         <span>Chat IA</span>
       </button>
+      <button type="button" class="os-sheet-tile ${currentView === 'whatsapp' ? 'active' : ''}" data-more-view="whatsapp">
+        <svg class="os-svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5Z"/></svg>
+        <span>WhatsApp</span>
+      </button>
       <button type="button" class="os-sheet-tile ${currentView === 'finance' ? 'active' : ''}" data-more-view="finance">
         <svg class="os-svg" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
         <span>Finanzas</span>
@@ -2022,38 +2175,103 @@ async function unlockWorkspace() {
   // Initial route from hash
   const hash = (window.location.hash || '').replace(/^#/, '');
   if (hash.startsWith('page/')) {
-    navigateTo('page', hash.slice(5));
+    await navigateTo('page', hash.slice(5), { force: true });
   } else if (VIEW_LABELS[hash]) {
-    navigateTo(hash);
+    await navigateTo(hash, null, { force: true });
   } else {
-    navigateTo('home');
+    await navigateTo('home', null, { force: true });
+  }
+
+  // Gently pre-warm most-used tab modules while idle
+  warmCommonViewsWhenIdle();
+}
+
+let loadedBuildId = null;
+let pendingUpdateBuildId = null;
+let waitingSwWorker = null;
+let pwaReloading = false;
+let adminUpdateShown = false;
+
+function showAdminUpdateAvailable(nextVersionLabel = '') {
+  // Only show update prompt inside authenticated Admin OS shell
+  const shell = document.getElementById('os-shell');
+  if (!shell || shell.style.display === 'none') return;
+
+  const banner = document.getElementById('os-update-banner');
+  const subEl = document.getElementById('os-update-banner-sub');
+  const sideBtn = document.getElementById('btn-sidebar-update');
+
+  if (subEl && nextVersionLabel) {
+    subEl.textContent = `Versión ${nextVersionLabel} lista para aplicar sin perder tu sesión.`;
+  }
+  if (banner) {
+    banner.classList.add('show');
+    banner.setAttribute('aria-hidden', 'false');
+  }
+  if (sideBtn) {
+    sideBtn.style.display = 'flex';
+  }
+  if (!adminUpdateShown) {
+    adminUpdateShown = true;
+    toast('Actualización nueva disponible · tocá Actualizar abajo');
   }
 }
 
-let loadedAppVersion = null;
-let pwaReloading = false;
+async function applyAdminUpdate() {
+  if (pwaReloading) return;
+  pwaReloading = true;
+
+  const btn = document.getElementById('btn-os-apply-update');
+  const sideBtn = document.getElementById('btn-sidebar-update');
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = `<span class="os-spinner"></span> Actualizando…`;
+  }
+  if (sideBtn) sideBtn.disabled = true;
+
+  try {
+    if ('caches' in window) {
+      const keys = await caches.keys().catch(() => []);
+      await Promise.all(keys.map((k) => caches.delete(k).catch(() => {})));
+    }
+    if (waitingSwWorker) {
+      waitingSwWorker.postMessage({ type: 'SKIP_WAITING' });
+    } else if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration().catch(() => null);
+      if (reg?.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+    }
+  } catch {
+    // non-fatal
+  }
+
+  // Hard reload cleanly preserving hash route
+  const url = new URL(window.location.href);
+  url.searchParams.set('_upd', String(Date.now()));
+  window.location.replace(url.toString());
+}
 
 async function checkForAppUpdate(swReg = null) {
   if (pwaReloading) return;
   try {
-    if (swReg) swReg.update().catch(() => {});
+    if (swReg) {
+      swReg.update().catch(() => {});
+      if (swReg.waiting && navigator.serviceWorker?.controller) {
+        waitingSwWorker = swReg.waiting;
+        showAdminUpdateAvailable();
+      }
+    }
     const res = await fetch(`/health?t=${Date.now()}`, { cache: 'no-store' });
     if (!res.ok) return;
     const data = await res.json().catch(() => ({}));
-    const srvVer = data?.version || null;
-    if (!srvVer) return;
-    if (!loadedAppVersion) {
-      loadedAppVersion = srvVer;
+    const srvBuild = data?.buildId || data?.deployId || data?.version || null;
+    if (!srvBuild) return;
+    if (!loadedBuildId) {
+      loadedBuildId = srvBuild;
       return;
     }
-    if (srvVer !== loadedAppVersion) {
-      pwaReloading = true;
-      toast('Nueva versión disponible · actualizando…');
-      if ('caches' in window) {
-        const keys = await caches.keys().catch(() => []);
-        await Promise.all(keys.map((k) => caches.delete(k).catch(() => {})));
-      }
-      setTimeout(() => window.location.reload(), 650);
+    if (srvBuild !== loadedBuildId) {
+      pendingUpdateBuildId = srvBuild;
+      showAdminUpdateAvailable(data?.version || '');
     }
   } catch {
     // offline — ignore
@@ -2061,31 +2279,44 @@ async function checkForAppUpdate(swReg = null) {
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
-  // Register PWA Service Worker with no HTTP caching & automatic update activation (Android & iOS)
+  // Clean cache-bust param after an applied update
+  const urlAfterUpdate = new URL(window.location.href);
+  if (urlAfterUpdate.searchParams.has('_upd')) {
+    urlAfterUpdate.searchParams.delete('_upd');
+    window.history.replaceState({}, '', urlAfterUpdate.pathname + urlAfterUpdate.search + urlAfterUpdate.hash);
+  }
+
+  // Wire admin-only bottom Update buttons
+  document.getElementById('btn-os-apply-update')?.addEventListener('click', applyAdminUpdate);
+  document.getElementById('btn-sidebar-update')?.addEventListener('click', applyAdminUpdate);
+
+  // Register PWA Service Worker with no HTTP caching & admin-controlled update prompt
   let swReg = null;
   if ('serviceWorker' in navigator) {
     try {
       swReg = await navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' });
       swReg.update().catch(() => {});
+      if (swReg.waiting && navigator.serviceWorker.controller) {
+        waitingSwWorker = swReg.waiting;
+      }
       swReg.addEventListener('updatefound', () => {
         const nw = swReg.installing;
         if (!nw) return;
         nw.addEventListener('statechange', () => {
           if (nw.state === 'installed' && navigator.serviceWorker.controller) {
-            nw.postMessage({ type: 'SKIP_WAITING' });
+            waitingSwWorker = nw;
+            showAdminUpdateAvailable();
           }
         });
-      });
-      navigator.serviceWorker.addEventListener('controllerchange', () => {
-        if (pwaReloading) return;
-        pwaReloading = true;
-        window.location.reload();
       });
     } catch {
       // ignore SW registration failure
     }
   }
   checkForAppUpdate(swReg);
+  setInterval(() => {
+    if (document.visibilityState === 'visible') checkForAppUpdate(swReg);
+  }, 90000);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') checkForAppUpdate(swReg);
   });
@@ -2122,12 +2353,18 @@ document.addEventListener('DOMContentLoaded', async () => {
     }, 'Conectando con Google…');
   });
 
-  // Bind navigation (sidebar + mobile bottom nav)
+  // Bind navigation (sidebar + mobile bottom nav) with hover/touch prefetching for instant tab switches
   document.querySelectorAll('[data-nav-view]').forEach((btn) => {
-    btn.onclick = () => navigateTo(btn.dataset.navView);
+    const target = btn.dataset.navView;
+    btn.addEventListener('pointerenter', () => prefetchView(target), { passive: true });
+    btn.addEventListener('touchstart', () => prefetchView(target), { passive: true });
+    btn.onclick = () => navigateTo(target);
   });
   document.querySelectorAll('[data-bnav-view]').forEach((btn) => {
-    btn.onclick = () => navigateTo(btn.dataset.bnavView);
+    const target = btn.dataset.bnavView;
+    btn.addEventListener('pointerenter', () => prefetchView(target), { passive: true });
+    btn.addEventListener('touchstart', () => prefetchView(target), { passive: true });
+    btn.onclick = () => navigateTo(target);
   });
 
   document.getElementById('btn-bnav-more')?.addEventListener('click', openMoreSheet);
@@ -2139,7 +2376,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   initContextMenus({
     getPages: () => pagesCache,
     navigateTo,
-    refreshCurrentView: () => navigateTo(currentView, currentPageId),
+    refreshCurrentView: () => navigateTo(currentView, currentPageId, { force: true }),
     refreshSidebarData,
     createNewPage,
     openModal,
@@ -2199,6 +2436,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (session.authenticated) {
       await unlockWorkspace();
       resyncExistingPushSubscription();
+      if (pendingUpdateBuildId || waitingSwWorker) {
+        showAdminUpdateAvailable();
+      }
     }
   } catch {
     // Stay on login screen

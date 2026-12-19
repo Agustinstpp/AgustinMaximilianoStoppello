@@ -1,7 +1,10 @@
-// Service Worker v3.5.0 for agustinst.code PWA + 24/7 Web Push Notifications (Android & iOS)
+// Service Worker v3.7.0 for agustinst.code PWA + 24/7 Web Push Notifications (Android & iOS)
 
 self.addEventListener('install', () => {
-  self.skipWaiting();
+  // Wait for user confirmation ("Actualizar" button in Admin OS) when an active SW already controls the page
+  if (!self.registration.active) {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {

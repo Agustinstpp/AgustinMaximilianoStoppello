@@ -282,3 +282,176 @@ export async function deleteCalendarEvent(id, url, env) {
   await env.DB.prepare('DELETE FROM calendar_events WHERE id = ?').bind(id).run();
   return json({ ok: true, id });
 }
+
+
+// ─── Yvy IA Calendar Assistant (Natural-Language Quick Add + Weekly Planner) ──
+
+async function runYvyCalendarPrompt(env, systemPrompt, userPrompt, maxTokens = 2000) {
+  let yvyCandidate = null;
+  if (env?.YVY) {
+    try {
+      const yvyRes = await env.YVY.fetch('https://yvyspace.internal/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemPrompt,
+          messages: [{ role: 'user', content: userPrompt }],
+          model: '@cf/meta/llama-3.1-8b-instruct-fast',
+          max_tokens: maxTokens,
+        }),
+      });
+      if (yvyRes.ok) {
+        const yvyData = await yvyRes.json();
+        const out = String(yvyData?.reply || yvyData?.response || yvyData?.text || yvyData?.message || '').trim();
+        if (out) {
+          if (/[.!?*)"»}]$/.test(out) || out.length < 400) {
+            return { text: out, poweredBy: 'Yvy · Smart Techs IA' };
+          }
+          yvyCandidate = { text: out, poweredBy: 'Yvy · Smart Techs IA' };
+        }
+      }
+    } catch {
+      // Fall through to Workers AI
+    }
+  }
+
+  if (env?.AI) {
+    const models = ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/meta/llama-3.1-8b-instruct-fast'];
+    for (const model of models) {
+      try {
+        const aiRes = await env.AI.run(model, {
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          max_tokens: Math.min(Math.max(maxTokens, 1024), 3000),
+        });
+        const out = String(aiRes?.response || '').trim();
+        if (out) return { text: out, poweredBy: 'Yvy · Smart Techs IA' };
+      } catch {
+        // Try next model
+      }
+    }
+  }
+
+  if (yvyCandidate) return yvyCandidate;
+  throw new Error('Yvy IA no está disponible en este momento.');
+}
+
+export async function handleCalendarAiAssist(request, env) {
+  const body = await readJson(request);
+  const mode = String(body.mode || 'plan_week').trim();
+  const todayAr = getArgentinaTodayIso();
+
+  if (mode === 'quick_create') {
+    const text = String(body.text || '').trim().slice(0, 400);
+    if (!text) return json({ error: 'Escribí el evento que querés agendar.' }, 400);
+
+    const dow = new Date(`${todayAr}T12:00:00-03:00`).toLocaleDateString('es-AR', {
+      timeZone: 'America/Argentina/Buenos_Aires',
+      weekday: 'long',
+    });
+
+    const sys = `Sos Yvy, asistente de agenda de Agustín Stoppello (Argentina, UTC-3).
+Convertí el texto del usuario en un evento de calendario en JSON estricto (sin markdown ni texto extra):
+{
+  "title": string (título claro y breve),
+  "date": "YYYY-MM-DD",
+  "start_time": "HH:MM" | null (24h, ej "15:00", null si es todo el día),
+  "duration_minutes": number (por defecto 60),
+  "all_day": boolean,
+  "location": string | null,
+  "description": string | null,
+  "color": "#c8f31d" | "#38bdf8" | "#a78bfa" | "#f59e0b"
+}
+Fecha de hoy: ${todayAr} (${dow}). Si dice "mañana", sumá 1 día. Si no especifica hora, all_day = true.`;
+
+    try {
+      const aiRes = await runYvyCalendarPrompt(env, sys, `Agendar: "${text}"`, 450);
+      const match = aiRes.text.match(/\{[\s\S]*\}/);
+      if (!match) return json({ error: 'No pude interpretar la fecha del evento. Probá indicar día y hora.' }, 422);
+      const parsed = JSON.parse(match[0]);
+      const title = String(parsed.title || text).trim().slice(0, 180);
+      const dateIso = /^\d{4}-\d{2}-\d{2}$/.test(String(parsed.date || '')) ? parsed.date : todayAr;
+      const allDay = Boolean(parsed.all_day || !parsed.start_time);
+      const startTime = /^\d{2}:\d{2}$/.test(String(parsed.start_time || '')) ? parsed.start_time : '09:00';
+      const durationMin = Math.max(15, Math.min(480, Number(parsed.duration_minutes) || 60));
+
+      const startAt = allDay ? `${dateIso}T09:00:00-03:00` : `${dateIso}T${startTime}:00-03:00`;
+      const endAt = allDay ? null : new Date(new Date(startAt).getTime() + durationMin * 60000).toISOString();
+      const color = ['#c8f31d', '#38bdf8', '#a78bfa', '#f59e0b', '#fb7185'].includes(parsed.color)
+        ? parsed.color
+        : '#c8f31d';
+
+      const id = crypto.randomUUID();
+      const row = await env.DB.prepare(
+        `INSERT INTO calendar_events (id, title, description, start_at, end_at, all_day, color, location, source)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'local')
+         RETURNING *`
+      )
+        .bind(id, title, parsed.description || null, startAt, endAt, allDay ? 1 : 0, color, parsed.location || null)
+        .first();
+
+      await syncEventToAllGoogleCalendars(env, id, {
+        title,
+        description: parsed.description || null,
+        location: parsed.location || null,
+        start_at: startAt,
+        end_at: endAt,
+        all_day: allDay,
+      }).catch(() => {});
+
+      return json({ ok: true, event: { ...row, all_day: Boolean(row.all_day), kind: 'event' }, poweredBy: aiRes.poweredBy }, 201);
+    } catch (err) {
+      return json({ error: err?.message || 'Error interpretando evento con Yvy IA' }, 502);
+    }
+  }
+
+  // mode === 'plan_week'
+  const startIso = `${todayAr}T00:00:00-03:00`;
+  const endDate = new Date(new Date(`${todayAr}T12:00:00-03:00`).getTime() + 7 * 86400000).toISOString().slice(0, 10);
+  const endIso = `${endDate}T23:59:59-03:00`;
+
+  const [localRes, todosRes, remRes] = await env.DB.batch([
+    env.DB.prepare(`SELECT title, start_at, end_at, all_day, location FROM calendar_events WHERE start_at >= ? AND start_at <= ? ORDER BY start_at ASC LIMIT 60`).bind(startIso, endIso),
+    env.DB.prepare(`SELECT task, priority, due_date, category FROM todos WHERE is_completed = 0 AND due_date IS NOT NULL AND due_date != '' AND due_date <= ? ORDER BY due_date ASC LIMIT 40`).bind(endDate),
+    env.DB.prepare(`SELECT title, amount, currency, due_date, kind FROM finance_reminders WHERE is_paid = 0 AND due_date <= ? ORDER BY due_date ASC LIMIT 30`).bind(endDate),
+  ]);
+
+  const context = [
+    `HOY (Argentina): ${todayAr} · HORIZONTE: próximos 7 días (hasta ${endDate})`,
+    '',
+    'EVENTOS AGENDADOS:',
+    ...((localRes.results || []).length
+      ? localRes.results.map((e) => `- ${String(e.start_at).slice(0, 16)} | ${e.title}${e.location ? ` (${e.location})` : ''}`)
+      : ['- Sin eventos locales en los próximos 7 días']),
+    '',
+    'TAREAS PENDIENTES CON FECHA:',
+    ...((todosRes.results || []).length
+      ? todosRes.results.map((t) => `- ${t.due_date} | [${t.priority}] ${t.task} (${t.category || 'General'})`)
+      : ['- Sin tareas con vencimiento próximo']),
+    '',
+    'VENCIMIENTOS FINANCIEROS:',
+    ...((remRes.results || []).length
+      ? remRes.results.map((r) => `- ${r.due_date} | ${r.title}: ${r.currency === 'USD' ? 'US$' : '$'}${Number(r.amount || 0).toLocaleString('es-AR')}`)
+      : ['- Sin vencimientos financieros próximos']),
+  ].join('\n');
+
+  const sys = `Sos Yvy, Asistente Ejecutiva IA de Agustín Stoppello (CEO de Smart Techs S.A.S., Argentina).
+Analizá su agenda real de los próximos 7 días y armá un plan semanal ejecutivo claro en español usando markdown limpio:
+### 1. Panorama de la Semana
+(Días más cargados, alertas de vencimientos o posibles superposiciones)
+
+### 2. Bloques de Foco Recomendados
+(Qué días/franjas aprovechar para trabajo profundo, desarrollo o comercial)
+
+### 3. Prioridades Inmediatas
+(Top 3–5 acciones concretas ordenadas por urgencia)`;
+
+  try {
+    const res = await runYvyCalendarPrompt(env, sys, context, 2000);
+    return json({ ok: true, plan: res.text, poweredBy: res.poweredBy, range: { from: todayAr, to: endDate } });
+  } catch (err) {
+    return json({ error: err?.message || 'Error generando plan semanal con Yvy' }, 502);
+  }
+}

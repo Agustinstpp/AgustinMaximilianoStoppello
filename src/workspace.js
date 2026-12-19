@@ -253,3 +253,102 @@ export async function publishWorkspacePageToBlog(id, request, env) {
 
   return json({ ok: true, post: postRow, published_post_id: postRow.id });
 }
+
+
+// ─── Yvy IA Notes Assistant (Summarize, Continue, Improve, Extract Tasks) ─────
+
+async function runYvyNotesPrompt(env, systemPrompt, userPrompt, maxTokens = 2200) {
+  let yvyCandidate = null;
+  if (env?.YVY) {
+    try {
+      const yvyRes = await env.YVY.fetch('https://yvyspace.internal/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemPrompt,
+          messages: [{ role: 'user', content: userPrompt }],
+          model: '@cf/meta/llama-3.1-8b-instruct-fast',
+          max_tokens: maxTokens,
+        }),
+      });
+      if (yvyRes.ok) {
+        const yvyData = await yvyRes.json();
+        const out = String(yvyData?.reply || yvyData?.response || yvyData?.text || yvyData?.message || '').trim();
+        if (out) {
+          if (/[.!?*)"»`]$/.test(out) || out.length < 400) {
+            return { text: out, poweredBy: 'Yvy · Smart Techs IA' };
+          }
+          yvyCandidate = { text: out, poweredBy: 'Yvy · Smart Techs IA' };
+        }
+      }
+    } catch {
+      // Fall through to direct Workers AI
+    }
+  }
+
+  if (env?.AI) {
+    const models = ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/meta/llama-3.1-8b-instruct-fast'];
+    for (const model of models) {
+      try {
+        const aiRes = await env.AI.run(model, {
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          max_tokens: Math.min(Math.max(maxTokens, 1024), 3200),
+        });
+        const out = String(aiRes?.response || '').trim();
+        if (out) return { text: out, poweredBy: 'Yvy · Smart Techs IA' };
+      } catch {
+        // Try next model
+      }
+    }
+  }
+
+  if (yvyCandidate) return yvyCandidate;
+  throw new Error('Yvy IA no está disponible en este momento.');
+}
+
+export async function handleWorkspaceAiAssist(request, env) {
+  const body = await readJson(request);
+  const mode = String(body.mode || 'custom').trim();
+  const title = String(body.title || 'Sin título').trim().slice(0, 200);
+  const markdown = String(body.markdown || '').trim().slice(0, 9000);
+  const instruction = String(body.instruction || '').trim().slice(0, 600);
+
+  if (!markdown && !instruction && !title) {
+    return json({ error: 'Escribí contenido o una instrucción para Yvy.' }, 400);
+  }
+
+  let systemPrompt = '';
+  let userPrompt = '';
+
+  if (mode === 'summarize') {
+    systemPrompt =
+      'Sos Yvy, Asistente IA de Smart Techs S.A.S. Resumí la siguiente nota en español de forma clara y ejecutiva usando markdown limpio (un párrafo breve + 3 a 5 viñetas con "- "). Devolvé únicamente el resumen, sin comentarios extra.';
+    userPrompt = `Título: ${title}\n\nContenido:\n${markdown || '(Nota vacía)'}`;
+  } else if (mode === 'continue') {
+    systemPrompt =
+      'Sos Yvy, Asistente IA de Smart Techs S.A.S. Continuá redactando la siguiente nota de forma natural, coherente y profesional en español, manteniendo el estilo y estructura. Usá markdown limpio (##, ###, -, - [ ]) cuando aporte claridad. Devolvé únicamente la continuación nueva.';
+    userPrompt = `Título: ${title}\n\nContenido actual:\n${markdown || '(Inicio de nota)'}`;
+  } else if (mode === 'improve') {
+    systemPrompt =
+      'Sos Yvy, editora ejecutiva de Smart Techs S.A.S. Reorganizá y mejorá la claridad, redacción y estructura de esta nota en español usando encabezados (##, ###), listas (- ) y checklists (- [ ]) cuando corresponda, sin perder información importante. Devolvé únicamente la nota mejorada en markdown limpio.';
+    userPrompt = `Título: ${title}\n\nContenido:\n${markdown}`;
+  } else if (mode === 'extract_tasks') {
+    systemPrompt =
+      'Sos Yvy, Asistente IA de Smart Techs S.A.S. Extraé todas las tareas, pendientes y próximos pasos concretos de esta nota. Respondé ÚNICAMENTE con líneas en formato "- [ ] <tarea concreta y accionable>" (una por línea, sin texto adicional).';
+    userPrompt = `Título: ${title}\n\nContenido:\n${markdown}`;
+  } else {
+    systemPrompt =
+      'Sos Yvy, Asistente IA de Smart Techs S.A.S. Cumplí la instrucción del usuario sobre su nota en español con formato markdown limpio (##, ###, -, - [ ], >). Devolvé únicamente el contenido solicitado listo para insertar en la nota.';
+    userPrompt = `Instrucción: ${instruction || 'Ayudame a estructurar esta nota'}\nTítulo: ${title}\n\nContenido actual:\n${markdown || '(Nota vacía)'}`;
+  }
+
+  try {
+    const result = await runYvyNotesPrompt(env, systemPrompt, userPrompt, 2400);
+    return json({ ok: true, mode, text: result.text, poweredBy: result.poweredBy });
+  } catch (err) {
+    return json({ error: err?.message || 'No se pudo procesar con Yvy IA' }, 502);
+  }
+}

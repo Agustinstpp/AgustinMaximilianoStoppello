@@ -2,16 +2,78 @@
 
 let activeRequests = 0;
 const getCache = new Map();
-const DEFAULT_CACHE_TTL_MS = 25000;
+const inflightGets = new Map();
+const DEFAULT_CACHE_TTL_MS = 45000;
 
 export function invalidateApiCache(prefix = '') {
   if (!prefix) {
     getCache.clear();
     return;
   }
+  const prefixes = Array.isArray(prefix) ? prefix : [prefix];
   for (const key of getCache.keys()) {
-    if (key.startsWith(prefix)) getCache.delete(key);
+    if (prefixes.some((p) => p && key.startsWith(p))) getCache.delete(key);
   }
+}
+
+function invalidateRelatedCache(mutatedPath) {
+  const clean = String(mutatedPath || '').split('?')[0];
+  if (clean.startsWith('/api/todos')) {
+    invalidateApiCache(['/api/todos', '/api/admin/home', '/api/admin/notifications']);
+    return;
+  }
+  if (clean.startsWith('/api/calendar') || clean.startsWith('/api/google')) {
+    invalidateApiCache(['/api/calendar', '/api/google', '/api/admin/home']);
+    return;
+  }
+  if (clean.startsWith('/api/mail')) {
+    invalidateApiCache(['/api/mail', '/api/google', '/api/admin/home']);
+    return;
+  }
+  if (clean.startsWith('/api/finance')) {
+    invalidateApiCache(['/api/finance', '/api/admin/home']);
+    return;
+  }
+  if (clean.startsWith('/api/workspace')) {
+    invalidateApiCache(['/api/workspace', '/api/admin/home', '/api/posts']);
+    return;
+  }
+  if (clean.startsWith('/api/yvy')) {
+    // Yvy actions can mutate todos, calendar, notes, finance, etc.
+    if (clean.includes('/send') || clean.includes('/create-todos') || clean.includes('/export-note')) {
+      getCache.clear();
+    } else {
+      invalidateApiCache(['/api/yvy']);
+    }
+    return;
+  }
+  if (clean.startsWith('/api/projects')) {
+    invalidateApiCache(['/api/projects', '/api/admin/home']);
+    return;
+  }
+  if (clean.startsWith('/api/brands') || clean.startsWith('/api/brand-works')) {
+    invalidateApiCache(['/api/brands', '/api/brand-works', '/api/admin/home']);
+    return;
+  }
+  if (clean.startsWith('/api/posts') || clean.startsWith('/api/blog')) {
+    invalidateApiCache(['/api/posts', '/api/blog', '/api/admin/home']);
+    return;
+  }
+  if (clean.startsWith('/api/admin/notifications') || clean.startsWith('/api/admin/push')) {
+    invalidateApiCache(['/api/admin/notifications', '/api/admin/push']);
+    return;
+  }
+  if (clean.startsWith('/api/admin/whatsapp')) {
+    invalidateApiCache(['/api/admin/whatsapp']);
+    return;
+  }
+  getCache.clear();
+}
+
+export function prefetchApi(path, cacheTtl = 60000) {
+  const hit = getCache.get(path);
+  if (hit && Date.now() < hit.exp) return Promise.resolve(hit.data);
+  return api(path, { silent: true, cache: true, cacheTtl }).catch(() => null);
 }
 
 export function renderSkeleton(kind = 'list') {
@@ -83,10 +145,10 @@ function setTopProgress(visible) {
   bar.classList.toggle('active', visible);
 }
 
+const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 export function esc(str) {
-  const d = document.createElement('div');
-  d.textContent = str == null ? '' : String(str);
-  return d.innerHTML;
+  if (str == null) return '';
+  return String(str).replace(/[&<>"']/g, (ch) => ESC_MAP[ch]);
 }
 
 export function toast(msg, type = 'ok') {
@@ -154,6 +216,11 @@ export async function api(path, options = {}) {
     getCache.delete(path);
   }
 
+  // Deduplicate concurrent identical GET requests
+  if (useCache && inflightGets.has(path)) {
+    return inflightGets.get(path);
+  }
+
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     const err = new Error('Sin conexión a internet');
     err.isOffline = true;
@@ -168,47 +235,54 @@ export async function api(path, options = {}) {
   const controller = new AbortController();
   const timeoutMs = typeof customTimeoutMs === 'number' ? customTimeoutMs : 15000;
   const timerId = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const opts = {
-      credentials: 'same-origin',
-      ...fetchOptions,
-      signal: fetchOptions.signal || controller.signal,
-      headers: {
-        ...(fetchOptions.body && !(fetchOptions.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
-        ...(fetchOptions.headers || {}),
-      },
-    };
-    if (opts.body && typeof opts.body === 'object' && !(opts.body instanceof FormData)) {
-      opts.body = JSON.stringify(opts.body);
-    }
-    const res = await fetch(path, opts);
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const err = new Error(data.error || `Error ${res.status}`);
-      err.status = res.status;
-      err.data = data;
+
+  const runFetch = (async () => {
+    try {
+      const opts = {
+        credentials: 'same-origin',
+        ...fetchOptions,
+        signal: fetchOptions.signal || controller.signal,
+        headers: {
+          ...(fetchOptions.body && !(fetchOptions.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
+          ...(fetchOptions.headers || {}),
+        },
+      };
+      if (opts.body && typeof opts.body === 'object' && !(opts.body instanceof FormData)) {
+        opts.body = JSON.stringify(opts.body);
+      }
+      const res = await fetch(path, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const err = new Error(data.error || `Error ${res.status}`);
+        err.status = res.status;
+        err.data = data;
+        throw err;
+      }
+      if (method === 'GET') {
+        const ttl = typeof cacheTtl === 'number' ? cacheTtl : DEFAULT_CACHE_TTL_MS;
+        getCache.set(path, { data, exp: Date.now() + ttl });
+      } else {
+        // Selectively invalidate only affected cache prefixes so other tabs stay warm & instant
+        invalidateRelatedCache(path);
+      }
+      return data;
+    } catch (err) {
+      if (err && (err.name === 'AbortError' || err.name === 'TypeError')) {
+        err.isOffline = true;
+      }
       throw err;
+    } finally {
+      clearTimeout(timerId);
+      if (useCache) inflightGets.delete(path);
+      if (!isSilent) {
+        activeRequests = Math.max(0, activeRequests - 1);
+        if (activeRequests === 0) setTopProgress(false);
+      }
     }
-    if (method === 'GET') {
-      const ttl = typeof cacheTtl === 'number' ? cacheTtl : DEFAULT_CACHE_TTL_MS;
-      getCache.set(path, { data, exp: Date.now() + ttl });
-    } else {
-      // Any mutation clears cached GET responses so fresh state is always loaded
-      getCache.clear();
-    }
-    return data;
-  } catch (err) {
-    if (err && (err.name === 'AbortError' || err.name === 'TypeError')) {
-      err.isOffline = true;
-    }
-    throw err;
-  } finally {
-    clearTimeout(timerId);
-    if (!isSilent) {
-      activeRequests = Math.max(0, activeRequests - 1);
-      if (activeRequests === 0) setTopProgress(false);
-    }
-  }
+  })();
+
+  if (useCache) inflightGets.set(path, runFetch);
+  return runFetch;
 }
 
 export async function uploadImageR2(file) {
@@ -313,17 +387,40 @@ export function getArgentinaNow() {
   };
 }
 
+let activeViewToken = 0;
 const activeViewCleanups = new Set();
 
-export function registerViewCleanup(fn) {
-  if (typeof fn === 'function') activeViewCleanups.add(fn);
+export function getViewToken() {
+  return activeViewToken;
+}
+
+export function isViewActive(token) {
+  return token === activeViewToken;
+}
+
+export function registerViewCleanup(fn, token = null) {
+  if (typeof fn !== 'function') return;
+  if (token !== null && token !== activeViewToken) {
+    try {
+      fn();
+    } catch {}
+    return;
+  }
+  activeViewCleanups.add(fn);
 }
 
 export function runViewCleanups() {
+  activeViewToken += 1;
   for (const fn of activeViewCleanups) {
     try {
       fn();
     } catch {}
   }
   activeViewCleanups.clear();
+  if (getCache.size > 120) {
+    const now = Date.now();
+    for (const [k, v] of getCache.entries()) {
+      if (now >= v.exp || getCache.size > 100) getCache.delete(k);
+    }
+  }
 }

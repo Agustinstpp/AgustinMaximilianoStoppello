@@ -2,6 +2,15 @@
 
 import { signToken, verifyToken } from './auth.js';
 import { handleOAuthIdentityCallback } from './blog-auth.js';
+import {
+  CF_EMAIL_ACCOUNT_ID,
+  getCloudflareEmailAccount,
+  sendCloudflareEmail,
+  listCloudflareSentMessages,
+  getCloudflareSentMessage,
+  modifyCloudflareSentMessages,
+  getCloudflareUnreadSummary,
+} from './cf-email.js';
 
 const GOOGLE_SCOPES = [
   'openid',
@@ -204,6 +213,7 @@ export async function listGoogleAccounts(url, env) {
     configured: Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
     redirectUri: getRedirectUri(url, env),
     accounts: results || [],
+    cloudflareEmail: getCloudflareEmailAccount(env),
   });
 }
 
@@ -362,12 +372,34 @@ export async function listMailMessages(url, env) {
   const accountId = url.searchParams.get('account_id') || 'all';
   const folder = url.searchParams.get('folder') || 'INBOX';
   const q = (url.searchParams.get('q') || '').trim();
+  const sector = (url.searchParams.get('sector') || '').trim().toLowerCase();
   const max = Math.max(10, Math.min(50, parseInt(url.searchParams.get('max'), 10) || 25));
 
   let pageTokensMap = {};
   const rawTokens = url.searchParams.get('page_tokens');
   if (rawTokens) {
     try { pageTokensMap = JSON.parse(rawTokens); } catch { pageTokensMap = {}; }
+  }
+
+  if (accountId === CF_EMAIL_ACCOUNT_ID || sector) {
+    try {
+      const cfMessages = await listCloudflareSentMessages(env, { folder, q, sector, max });
+      return json({
+        messages: cfMessages,
+        errors: [],
+        nextPageTokens: {},
+        hasMore: false,
+        accountsCount: 1,
+      });
+    } catch (err) {
+      return json({
+        messages: [],
+        errors: [{ email: getCloudflareEmailAccount(env).domain, label: 'Cloudflare', error: err.message }],
+        nextPageTokens: {},
+        hasMore: false,
+        accountsCount: 1,
+      });
+    }
   }
 
   const { results: accounts } = await env.DB.prepare(
@@ -378,38 +410,52 @@ export async function listMailMessages(url, env) {
     .bind(...(accountId === 'all' ? [] : [accountId]))
     .all();
 
-  if (!accounts || !accounts.length) {
+  const isLoadingMore = Boolean(rawTokens);
+  const googleAccounts = accounts || [];
+
+  if (!googleAccounts.length && accountId !== 'all') {
     return json({ messages: [], errors: [], nextPageTokens: {}, hasMore: false, accountsCount: 0 });
   }
 
-  const isLoadingMore = Boolean(rawTokens);
   // Keep total outbound subrequests safely under Worker limits (max 50/request)
-  const safeMax = accountId === 'all' && accounts.length > 1 ? Math.min(12, Math.ceil(max / accounts.length)) : Math.min(24, max);
+  const safeMax = accountId === 'all' && googleAccounts.length > 1 ? Math.min(12, Math.ceil(max / googleAccounts.length)) : Math.min(24, max);
   const perAccountMax = safeMax;
   const messages = [];
   const errors = [];
   const nextPageTokens = {};
 
-  await Promise.all(
-    accounts.map(async (acc) => {
-      // When paginating, skip accounts that already reached the end
-      if (isLoadingMore && !pageTokensMap[acc.id]) return;
-      try {
-        const res = await fetchAccountMessages(env, acc, {
-          folder,
-          q,
-          max: perAccountMax,
-          pageToken: pageTokensMap[acc.id] || null,
-        });
-        messages.push(...res.items);
-        if (res.nextPageToken) {
-          nextPageTokens[acc.id] = res.nextPageToken;
-        }
-      } catch (err) {
-        errors.push({ email: acc.email, label: acc.label, error: err.message });
+  const tasks = googleAccounts.map(async (acc) => {
+    // When paginating, skip accounts that already reached the end
+    if (isLoadingMore && !pageTokensMap[acc.id]) return;
+    try {
+      const res = await fetchAccountMessages(env, acc, {
+        folder,
+        q,
+        max: perAccountMax,
+        pageToken: pageTokensMap[acc.id] || null,
+      });
+      messages.push(...res.items);
+      if (res.nextPageToken) {
+        nextPageTokens[acc.id] = res.nextPageToken;
       }
-    })
-  );
+    } catch (err) {
+      errors.push({ email: acc.email, label: acc.label, error: err.message });
+    }
+  });
+
+  if (accountId === 'all' && !isLoadingMore) {
+    tasks.push(
+      listCloudflareSentMessages(env, { folder, q, max })
+        .then((cfItems) => {
+          messages.push(...cfItems);
+        })
+        .catch((err) => {
+          errors.push({ email: getCloudflareEmailAccount(env).domain, label: 'Cloudflare', error: err.message });
+        })
+    );
+  }
+
+  await Promise.all(tasks);
 
   messages.sort((a, b) => b.internalDate - a.internalDate);
 
@@ -418,7 +464,7 @@ export async function listMailMessages(url, env) {
     errors,
     nextPageTokens,
     hasMore: Object.keys(nextPageTokens).length > 0,
-    accountsCount: accounts.length,
+    accountsCount: googleAccounts.length + (accountId === 'all' ? 1 : 0),
   });
 }
 
@@ -427,6 +473,16 @@ export async function getMailMessage(url, env) {
   const messageId = url.searchParams.get('id');
   if (!accountId || !messageId) {
     return json({ error: 'account_id e id son obligatorios' }, 400);
+  }
+
+  if (accountId === CF_EMAIL_ACCOUNT_ID) {
+    try {
+      const message = await getCloudflareSentMessage(env, messageId);
+      if (!message) return json({ error: 'Correo enviado no encontrado' }, 404);
+      return json({ message });
+    } catch (err) {
+      return json({ error: err.message }, 502);
+    }
   }
 
   try {
@@ -487,10 +543,20 @@ export async function getMailMessage(url, env) {
 
 export async function sendMailMessage(request, env) {
   const body = await readJson(request);
-  const { account_id, to, subject, text, threadId, inReplyTo } = body;
+  const { account_id, to, cc, bcc, subject, text, html, attachments, threadId, inReplyTo } = body;
 
   if (!account_id || !to || !subject) {
     return json({ error: 'Cuenta, destinatario y asunto son obligatorios.' }, 400);
+  }
+
+  if (account_id === CF_EMAIL_ACCOUNT_ID) {
+    try {
+      const result = await sendCloudflareEmail(env, body);
+      return json(result, 201);
+    } catch (err) {
+      const msg = err?.code ? `${err.message} (${err.code})` : err?.message || 'Error enviando correo con Cloudflare';
+      return json({ error: msg }, 502);
+    }
   }
 
   try {
@@ -500,16 +566,78 @@ export async function sendMailMessage(request, env) {
     const headerLines = [
       `From: ${account.name ? `${encodeMimeHeader(account.name)} <${account.email}>` : account.email}`,
       `To: ${to}`,
+      ...(cc ? [`Cc: ${cc}`] : []),
+      ...(bcc ? [`Bcc: ${bcc}`] : []),
       `Subject: ${encodeMimeHeader(subject)}`,
       'MIME-Version: 1.0',
-      'Content-Type: text/plain; charset="UTF-8"',
     ];
     if (inReplyTo) {
       headerLines.push(`In-Reply-To: ${inReplyTo}`);
       headerLines.push(`References: ${inReplyTo}`);
     }
 
-    const rawMime = `${headerLines.join('\r\n')}\r\n\r\n${text || ''}`;
+    const validAtts = (Array.isArray(attachments) ? attachments.slice(0, 6) : [])
+      .filter((a) => a && a.filename && a.content)
+      .map((a) => ({
+        filename: String(a.filename).replace(/[\r\n"]/g, '_').slice(0, 140),
+        type: String(a.type || 'application/octet-stream').slice(0, 100),
+        content: String(a.content).replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, ''),
+      }));
+
+    const plainText = String(text || '');
+    const htmlContent = String(html || '').trim();
+    const wrapBase64 = (b64) => b64.replace(/(.{76})/g, '$1\r\n');
+    const encodeUtf8Base64 = (str) => {
+      const bytes = new TextEncoder().encode(str);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return wrapBase64(btoa(bin));
+    };
+
+    let rawMime = '';
+    if (validAtts.length) {
+      const mixedBoundary = `mix_${crypto.randomUUID().replace(/-/g, '')}`;
+      const altBoundary = `alt_${crypto.randomUUID().replace(/-/g, '')}`;
+      headerLines.push(`Content-Type: multipart/mixed; boundary="${mixedBoundary}"`);
+
+      const bodyParts = [];
+      if (htmlContent) {
+        bodyParts.push(
+          `--${mixedBoundary}\r\n` +
+            `Content-Type: multipart/alternative; boundary="${altBoundary}"\r\n\r\n` +
+            `--${altBoundary}\r\nContent-Type: text/plain; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${encodeUtf8Base64(plainText)}\r\n` +
+            `--${altBoundary}\r\nContent-Type: text/html; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${encodeUtf8Base64(htmlContent)}\r\n` +
+            `--${altBoundary}--`
+        );
+      } else {
+        bodyParts.push(
+          `--${mixedBoundary}\r\nContent-Type: text/plain; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${encodeUtf8Base64(plainText)}`
+        );
+      }
+
+      for (const att of validAtts) {
+        bodyParts.push(
+          `--${mixedBoundary}\r\n` +
+            `Content-Type: ${att.type}; name="${att.filename}"\r\n` +
+            `Content-Disposition: attachment; filename="${att.filename}"\r\n` +
+            `Content-Transfer-Encoding: base64\r\n\r\n` +
+            wrapBase64(att.content)
+        );
+      }
+      rawMime = `${headerLines.join('\r\n')}\r\n\r\n${bodyParts.join('\r\n')}\r\n--${mixedBoundary}--`;
+    } else if (htmlContent) {
+      const altBoundary = `alt_${crypto.randomUUID().replace(/-/g, '')}`;
+      headerLines.push(`Content-Type: multipart/alternative; boundary="${altBoundary}"`);
+      rawMime =
+        `${headerLines.join('\r\n')}\r\n\r\n` +
+        `--${altBoundary}\r\nContent-Type: text/plain; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${encodeUtf8Base64(plainText)}\r\n` +
+        `--${altBoundary}\r\nContent-Type: text/html; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${encodeUtf8Base64(htmlContent)}\r\n` +
+        `--${altBoundary}--`;
+    } else {
+      headerLines.push('Content-Type: text/plain; charset="UTF-8"');
+      rawMime = `${headerLines.join('\r\n')}\r\n\r\n${plainText}`;
+    }
+
     const payload = { raw: base64UrlEncodeUtf8(rawMime) };
     if (threadId) payload.threadId = threadId;
 
@@ -556,7 +684,7 @@ export async function modifyMailMessage(request, env) {
   else if (action === 'spam') {
     mod.addLabelIds.push('SPAM');
     mod.removeLabelIds.push('INBOX');
-  } else if (action !== 'trash') {
+  } else if (action !== 'trash' && action !== 'untrash') {
     return json({ error: 'Acción no soportada' }, 400);
   }
 
@@ -570,17 +698,22 @@ export async function modifyMailMessage(request, env) {
 
   try {
     for (const [accId, ids] of byAccount.entries()) {
+      if (accId === CF_EMAIL_ACCOUNT_ID) {
+        await modifyCloudflareSentMessages(env, ids, action);
+        continue;
+      }
       const account = await getAccountById(env, accId);
       const token = await getValidAccessToken(env, account);
 
-      if (action === 'trash') {
+      if (action === 'trash' || action === 'untrash') {
+        const endpoint = action === 'untrash' ? 'untrash' : 'trash';
         await Promise.all(
           ids.map(async (msgId) => {
             const res = await fetch(
-              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(msgId)}/trash`,
+              `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(msgId)}/${endpoint}`,
               { method: 'POST', headers: { Authorization: `Bearer ${token}` } }
             );
-            if (!res.ok) throw new Error('Error moviendo a papelera');
+            if (!res.ok) throw new Error(action === 'untrash' ? 'Error restaurando correo' : 'Error moviendo a papelera');
           })
         );
       } else if (ids.length > 1) {
@@ -616,13 +749,17 @@ export async function modifyMailMessage(request, env) {
 }
 
 export async function getMailLiveStatus(env) {
-  const { results: accounts } = await env.DB.prepare('SELECT * FROM google_accounts ORDER BY id ASC').all();
-  if (!accounts || !accounts.length) {
-    return { unreadCount: 0, latest: null };
-  }
+  const [{ results: accounts }, cfSummary] = await Promise.all([
+    env.DB.prepare('SELECT * FROM google_accounts ORDER BY id ASC').all(),
+    getCloudflareUnreadSummary(env),
+  ]);
 
-  let unreadCount = 0;
-  let latest = null;
+  let unreadCount = Number(cfSummary?.unreadCount || 0);
+  let latest = cfSummary?.latest || null;
+
+  if (!accounts || !accounts.length) {
+    return { unreadCount, latest };
+  }
 
   await Promise.all(
     accounts.map(async (acc) => {

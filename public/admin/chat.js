@@ -1,6 +1,6 @@
 // Gemini-style Yvy IA Chat View (Smart Techs Official AI via yvyspace Worker)
 
-import { api, esc, toast, fmtDateTime, invalidateApiCache, registerViewCleanup } from './api.js';
+import { api, esc, toast, fmtDateTime, invalidateApiCache, registerViewCleanup, getViewToken, isViewActive } from './api.js';
 import { icon } from './icons.js';
 import {
   CODE_SUGGESTIONS,
@@ -10,6 +10,14 @@ import {
   renderCodeStudioHtml,
   wireCodeStudioEvents,
 } from './code-studio.js';
+import {
+  createMeetState,
+  loadMeetList,
+  stopMeetAudioEngine,
+  renderMeetWorkspaceHtml,
+  wireMeetWorkspaceEvents,
+} from './meet-notes.js';
+import { openSuperbotModal } from './superbot-panel.js';
 
 const MODELS = [
   { id: '@cf/meta/llama-3.1-8b-instruct-fast', label: 'Yvy Flash', group: 'Yvy · Smart Techs' },
@@ -25,26 +33,76 @@ const MODELS = [
 
 const SUGGESTIONS = [
   {
-    icon: 'checkSquare',
-    title: 'Resumir mis tareas y agenda',
-    prompt: 'Haceme un resumen de mis tareas e issues más urgentes, próximos eventos de agenda y últimos comentarios de lectores en mi blog.',
+    icon: 'sparkles',
+    title: 'Resumen ejecutivo del día',
+    prompt: 'Haceme un resumen ejecutivo de hoy: tareas urgentes, próximos eventos de agenda, correos importantes y estado de mis finanzas.',
   },
   {
-    icon: 'penTool',
-    title: 'Crear borrador para el Blog',
-    prompt: 'Redactá un artículo interesante para mi blog agustinst.code sobre automatización y desarrollo moderno, y guardalo como borrador en el Blog.',
+    icon: 'barChart',
+    title: 'Auditoría de finanzas',
+    prompt: 'Analizá mis ingresos, gastos, tarjetas y vencimientos del mes actual y decime 3 acciones concretas para ahorrar más.',
+  },
+  {
+    icon: 'mail',
+    title: 'Redactar correo Smart Techs',
+    prompt: 'Ayudame a redactar un correo empresarial profesional para un cliente desde @smartechs.dev.',
   },
   {
     icon: 'calendar',
-    title: 'Crear tarea o agendar evento',
-    prompt: 'Creame una tarea de prioridad alta para revisar los pendientes de Smart Techs esta semana.',
-  },
-  {
-    icon: 'code',
-    title: 'Asistencia en código o correos',
-    prompt: 'Ayudame a redactar un correo profesional para un cliente o analizar un bloque de código que te voy a pasar.',
+    title: 'Organizar semana y tareas',
+    prompt: 'Revisá mis pendientes de Smart Techs S.A.S. y armame un plan priorizado para esta semana.',
   },
 ];
+
+const QUICK_CHIPS = [
+  { label: 'Finanzas', icon: 'barChart', text: '¿Cómo vienen mis finanzas y gastos este mes?' },
+  { label: 'Agenda hoy', icon: 'calendar', text: '¿Qué eventos y vencimientos tengo hoy y esta semana?' },
+  { label: 'Correos', icon: 'mail', text: 'Resumime mis últimos correos importantes.' },
+  { label: 'Tareas', icon: 'checkSquare', text: '¿Cuáles son mis tareas más urgentes pendientes?' },
+  { label: 'Nota rápida', icon: 'fileText', text: 'Creame una nota estructurada en Mis Notas sobre: ' },
+];
+
+function chatMarkdownToNotionBlocks(md) {
+  const lines = String(md || '').split(/\r?\n/);
+  const blocks = [];
+  let inCode = false;
+  let codeBuf = [];
+  const mkId = () => Math.random().toString(36).slice(2, 10);
+
+  for (const raw of lines) {
+    if (raw.trim().startsWith('```')) {
+      if (inCode) {
+        blocks.push({ id: mkId(), type: 'code', content: codeBuf.join('\n') });
+        codeBuf = [];
+        inCode = false;
+      } else {
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) {
+      codeBuf.push(raw);
+      continue;
+    }
+    const line = raw.trim();
+    if (!line) continue;
+    if (/^###\s+/.test(line)) blocks.push({ id: mkId(), type: 'h3', content: line.replace(/^###\s+/, '') });
+    else if (/^##\s+/.test(line)) blocks.push({ id: mkId(), type: 'h2', content: line.replace(/^##\s+/, '') });
+    else if (/^#\s+/.test(line)) blocks.push({ id: mkId(), type: 'h1', content: line.replace(/^#\s+/, '') });
+    else if (/^[-*]\s+\[( |x|X)\]\s+/.test(line)) {
+      blocks.push({
+        id: mkId(),
+        type: 'todo',
+        checked: /^[-*]\s+\[[xX]\]/.test(line),
+        content: line.replace(/^[-*]\s+\[( |x|X)\]\s+/, ''),
+      });
+    } else if (/^[-*•]\s+/.test(line)) blocks.push({ id: mkId(), type: 'bullet', content: line.replace(/^[-*•]\s+/, '') });
+    else if (/^\d+\.\s+/.test(line)) blocks.push({ id: mkId(), type: 'numbered', content: line.replace(/^\d+\.\s+/, '') });
+    else if (/^>\s+/.test(line)) blocks.push({ id: mkId(), type: 'quote', content: line.replace(/^>\s+/, '') });
+    else blocks.push({ id: mkId(), type: 'paragraph', content: line.replace(/\*\*([^*]+)\*\*/g, '$1') });
+  }
+  return blocks.length ? blocks : [{ id: mkId(), type: 'paragraph', content: String(md || '').slice(0, 6000) }];
+}
 
 function renderChatMarkdown(raw) {
   const text = String(raw || '').replace(/\r\n/g, '\n').trim();
@@ -80,14 +138,46 @@ function renderChatMarkdown(raw) {
   const html = [];
   let inUl = false;
   let inOl = false;
+  let tableBuf = [];
+
+  const flushTable = () => {
+    if (tableBuf.length < 2) {
+      for (const r of tableBuf) html.push(`<p>${formatInline(r)}</p>`);
+      tableBuf = [];
+      return;
+    }
+    const splitRow = (r) =>
+      r
+        .replace(/^\|/, '')
+        .replace(/\|$/, '')
+        .split('|')
+        .map((c) => c.trim());
+    const headerCells = splitRow(tableBuf[0]);
+    const isSep = /^[\s|:-]+$/.test(tableBuf[1]);
+    const bodyRows = (isSep ? tableBuf.slice(2) : tableBuf.slice(1)).map(splitRow);
+    html.push(
+      `<table><thead><tr>${headerCells.map((c) => `<th>${formatInline(c)}</th>`).join('')}</tr></thead><tbody>${bodyRows
+        .map((r) => `<tr>${r.map((c) => `<td>${formatInline(c)}</td>`).join('')}</tr>`)
+        .join('')}</tbody></table>`
+    );
+    tableBuf = [];
+  };
 
   const closeLists = () => {
+    if (tableBuf.length) flushTable();
     if (inUl) { html.push('</ul>'); inUl = false; }
     if (inOl) { html.push('</ol>'); inOl = false; }
   };
 
   for (const line of lines) {
     const trimmed = line.trim();
+    if (/^\|.+\|$/.test(trimmed)) {
+      if (inUl) { html.push('</ul>'); inUl = false; }
+      if (inOl) { html.push('</ol>'); inOl = false; }
+      tableBuf.push(trimmed);
+      continue;
+    }
+    if (tableBuf.length) flushTable();
     const cb = trimmed.match(/^@@YVYCODE_(\d+)@@$/);
     if (cb) {
       closeLists();
@@ -134,6 +224,7 @@ function renderChatMarkdown(raw) {
 }
 
 export async function renderYvyChatView(container, topbarRight, { onOpenPage, onNavigate } = {}) {
+  const viewToken = getViewToken();
   container.classList.add('os-content--flush');
 
   let chats = [];
@@ -175,10 +266,14 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
   };
 
   let mobileHistoryOpen = false;
+  let chatSearchQuery = '';
   let usageData = null;
-  let chatMode = 'chat'; // 'chat' | 'code'
+  let chatMode = 'chat'; // 'chat' | 'code' | 'meet'
+  let selectedBotId = localStorage.getItem('yvy_active_bot') || 'yvy';
+  let superBots = [];
   let mobileCodePane = 'chat'; // 'chat' | 'studio'
   const studio = createCodeStudioState();
+  const meetState = createMeetState();
 
   if (window.__yvyPreviewLogHandler) {
     window.removeEventListener('message', window.__yvyPreviewLogHandler);
@@ -383,7 +478,16 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     <div class="yvy-mode-switch" role="tablist" aria-label="Modo de Chat IA">
       <button type="button" class="yvy-mode-btn active" data-yvy-mode="chat" title="Chat normal">${icon('messageSquare', 13)} <span>Chat</span></button>
       <button type="button" class="yvy-mode-btn" data-yvy-mode="code" title="Modo Código (Preview, Files, Review y GitHub)">${icon('code', 13)} <span>Código</span></button>
+      <button type="button" class="yvy-mode-btn" data-yvy-mode="meet" title="Notas de reunión presencial con IA">${icon('mic', 13)} <span>Reunión</span></button>
     </div>
+    <select class="gtask-filter-select" id="yvy-bot-select" title="Bot activo (SuperBot)">
+      <option value="yvy">🤖 Yvy (Principal)</option>
+      <option value="dev">⚙️ Yvy Dev</option>
+      <option value="researcher">🔎 Yvy Researcher</option>
+      <option value="finance">💳 Yvy Finanzas</option>
+      <option value="inbox">📥 Yvy Inbox</option>
+    </select>
+    <button type="button" class="os-btn os-btn-sm os-btn-pill" id="yvy-open-superbot" title="Equipo de Bots, Memoria USER.md, Rutinas y GitHub @Yvy">${icon('sparkles', 13)} SuperBot</button>
     <select class="gtask-filter-select" id="yvy-model-select" title="Motor de IA">
       <optgroup label="Yvy · Smart Techs">
         ${MODELS.filter((m) => m.group === 'Yvy · Smart Techs')
@@ -398,6 +502,58 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     </select>
     <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="yvy-new-chat-top">${icon('plus', 14)} Nuevo chat</button>
   `;
+
+  function syncBotSelectUi(botsList = superBots) {
+    const sel = document.getElementById('yvy-bot-select');
+    if (!sel) return;
+    if (Array.isArray(botsList) && botsList.length) {
+      superBots = botsList;
+      sel.innerHTML = botsList
+        .map((b) => `<option value="${esc(b.id)}">${esc(b.name)} · ${esc(b.role)}</option>`)
+        .join('');
+    }
+    if ([...sel.options].some((o) => o.value === selectedBotId)) {
+      sel.value = selectedBotId;
+    } else {
+      selectedBotId = sel.options[0]?.value || 'yvy';
+      sel.value = selectedBotId;
+    }
+  }
+
+  document.getElementById('yvy-bot-select')?.addEventListener('change', (e) => {
+    selectedBotId = e.target.value || 'yvy';
+    localStorage.setItem('yvy_active_bot', selectedBotId);
+    const botObj = superBots.find((b) => b.id === selectedBotId);
+    if (botObj?.model && MODELS.some((m) => m.id === botObj.model)) {
+      selectedModel = botObj.model;
+      const mSel = document.getElementById('yvy-model-select');
+      if (mSel) mSel.value = selectedModel;
+    }
+    toast(`Bot activo: ${botObj?.name || selectedBotId}`);
+  });
+
+  document.getElementById('yvy-open-superbot')?.addEventListener('click', () => {
+    openSuperbotModal({
+      activeBotId: selectedBotId,
+      onSelectBot: (bid, botObj) => {
+        selectedBotId = bid;
+        localStorage.setItem('yvy_active_bot', bid);
+        syncBotSelectUi();
+        if (botObj?.model && MODELS.some((m) => m.id === botObj.model)) {
+          selectedModel = botObj.model;
+          const mSel = document.getElementById('yvy-model-select');
+          if (mSel) mSel.value = selectedModel;
+        }
+      },
+      onBotsChanged: (list) => syncBotSelectUi(list),
+    });
+  });
+
+  api('/api/yvy/bots', { silent: true })
+    .then((r) => {
+      if (r?.bots?.length) syncBotSelectUi(r.bots);
+    })
+    .catch(() => {});
 
   function stopCurrentAudio() {
     if (currentTtsAudio) {
@@ -588,6 +744,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
         body: {
           content: text,
           model: selectedModel,
+          botId: selectedBotId,
           mode: chatMode,
           voiceMode,
           plugins: studio.plugins,
@@ -1269,6 +1426,8 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     stopDictation(true);
     closeVoiceCall();
     stopCurrentAudio();
+    meetState.stopIntent = 'cleanup';
+    stopMeetAudioEngine(meetState);
   });
 
   function fmtFileSize(bytes) {
@@ -1381,6 +1540,26 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
   }
 
   function render() {
+    if (!isViewActive(viewToken)) return;
+    if (chatMode === 'meet') {
+      container.innerHTML = renderMeetWorkspaceHtml(meetState, {
+        selectedModel,
+        renderMarkdown: renderChatMarkdown,
+      });
+      if (mobileHistoryOpen) {
+        container.querySelector('.yvy-layout')?.classList.add('history-open');
+      }
+      wireMeetWorkspaceEvents(container, meetState, {
+        selectedModel,
+        render,
+        onOpenPage,
+        onUsageUpdate: (u) => {
+          usageData = u;
+        },
+      });
+      return;
+    }
+
     const isGemini = getActiveProviderKey() === 'gemini';
     const activeBrandName = isGemini ? 'Gemini' : 'Yvy';
     const activeBrandBadge = isGemini ? 'Google Gemini' : 'Smart Techs IA';
@@ -1432,6 +1611,8 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
               <button type="button" class="os-btn os-btn-ghost os-btn-sm" data-yvy-copy="${idx}">Copiar</button>
               <button type="button" class="os-btn os-btn-ghost os-btn-sm" data-yvy-speak="${idx}">${icon('volume', 13)} Escuchar</button>
               <button type="button" class="os-btn os-btn-ghost os-btn-sm" data-yvy-note="${idx}">${icon('fileText', 13)} Guardar en Notas</button>
+              <button type="button" class="os-btn os-btn-ghost os-btn-sm" data-yvy-task="${idx}">${icon('checkSquare', 13)} Tarea</button>
+              ${idx === messages.length - 1 ? `<button type="button" class="os-btn os-btn-ghost os-btn-sm" data-yvy-regen="${idx}">${icon('refresh', 13)} Regenerar</button>` : ''}
             </div>
           </div>
         </div>`;
@@ -1439,17 +1620,26 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
 
     const activeSuggestions = chatMode === 'code' ? CODE_SUGGESTIONS : SUGGESTIONS;
 
+    const filteredChats = chatSearchQuery
+      ? chats.filter((c) => String(c.title || '').toLowerCase().includes(chatSearchQuery.toLowerCase()))
+      : chats;
+    const activeChatObj = chats.find((c) => c.id === activeChatId) || null;
+
     container.innerHTML = `
       <div class="yvy-layout ${mobileHistoryOpen ? 'history-open' : ''} ${chatMode === 'code' ? 'is-code-mode' : ''} ${chatMode === 'code' && mobileCodePane === 'studio' ? 'mobile-studio-active' : ''}">
         <aside class="yvy-sidebar">
-          <button type="button" class="os-btn os-btn-accent os-btn-pill" id="yvy-new-chat-side" style="width:100%;margin-bottom:12px;">
+          <button type="button" class="os-btn os-btn-accent os-btn-pill" id="yvy-new-chat-side" style="width:100%;margin-bottom:10px;">
             ${icon('plus', 14)} Nuevo chat
           </button>
-          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--os-text-3);margin:4px 6px 8px;">Conversaciones (${chats.length})</div>
+          <div class="yvy-side-search-wrap">
+            <span class="yvy-side-search-ico">${icon('search', 12)}</span>
+            <input type="search" class="yvy-side-search" id="yvy-side-search" value="${esc(chatSearchQuery)}" placeholder="Buscar chat…">
+          </div>
+          <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--os-text-3);margin:4px 6px 8px;">Conversaciones (${filteredChats.length})</div>
           <div class="yvy-chat-list">
             ${
-              chats.length
-                ? chats
+              filteredChats.length
+                ? filteredChats
                     .map(
                       (c) => `
                     <div class="yvy-chat-item ${c.id === activeChatId ? 'active' : ''}" data-yvy-open="${esc(c.id)}">
@@ -1458,7 +1648,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
                     </div>`
                     )
                     .join('')
-                : `<div style="padding:10px 8px;font-size:12px;color:var(--os-text-3);">Empezá tu primer chat.</div>`
+                : `<div style="padding:10px 8px;font-size:12px;color:var(--os-text-3);">${chatSearchQuery ? 'Sin coincidencias.' : 'Empezá tu primer chat.'}</div>`
             }
           </div>
           ${renderSidebarUsageHtml()}
@@ -1474,6 +1664,17 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
         }
 
         <section class="yvy-main">
+          ${
+            messages.length
+              ? `<div class="yvy-thread-topbar">
+                   <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                     <span class="yvy-thread-title">${esc(activeChatObj?.title || 'Conversación actual')}</span>
+                     <span class="os-pill" style="font-size:10px;">${esc(getModelLabel(selectedModel))}</span>
+                   </div>
+                   <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="yvy-export-chat" title="Exportar conversación en Markdown">${icon('download', 13)} .md</button>
+                 </div>`
+              : ''
+          }
           <div id="yvy-messages-scroll" class="yvy-messages-scroll">
             ${
               messages.length
@@ -1515,6 +1716,15 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
           </div>
 
           <div class="yvy-composer-wrap">
+            ${
+              chatMode === 'chat'
+                ? `<div class="yvy-quick-prompts">
+                     ${QUICK_CHIPS.map(
+                       (q, i) => `<button type="button" class="yvy-quick-pill" data-yvy-quick="${i}">${icon(q.icon, 11)} ${esc(q.label)}</button>`
+                     ).join('')}
+                   </div>`
+                : ''
+            }
             <div class="yvy-composer">
               <div id="yvy-dictation-bar" style="display:none;align-items:center;gap:6px;padding:0 4px 8px;"></div>
               <div id="yvy-att-bar" style="display:none;align-items:center;gap:6px;padding:0 4px 8px;"></div>
@@ -1531,6 +1741,9 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
                   <button type="button" class="os-icon-action ${isListening ? 'is-recording' : ''}" id="yvy-btn-mic" title="Dictado de voz con Whisper (Alt+V)">${icon('mic', 16)}</button>
                   <button type="button" class="os-btn os-btn-ghost os-btn-sm os-btn-pill yvy-voice-call-btn" id="yvy-btn-voice-call" title="Conversación verbal manos libres con Yvy">
                     ${icon('volume', 14)} <span>Hablar</span>
+                  </button>
+                  <button type="button" class="os-btn os-btn-ghost os-btn-sm os-btn-pill yvy-voice-call-btn" id="yvy-btn-open-meet" title="Tomar notas de una reunión presencial con IA">
+                    ${icon('mic', 14)} <span>Reunión</span>
                   </button>
                 </div>
                 <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="yvy-btn-send" ${isSending ? 'disabled' : ''}>
@@ -1550,6 +1763,49 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
 
     // Wire events
     document.getElementById('yvy-new-chat-side').onclick = () => openChat(null);
+    const sideSearchEl = document.getElementById('yvy-side-search');
+    if (sideSearchEl) {
+      sideSearchEl.oninput = () => {
+        chatSearchQuery = sideSearchEl.value;
+        const pos = sideSearchEl.selectionStart;
+        render();
+        const nextInp = document.getElementById('yvy-side-search');
+        if (nextInp) {
+          nextInp.focus();
+          if (typeof pos === 'number') nextInp.setSelectionRange(pos, pos);
+        }
+      };
+    }
+    document.getElementById('yvy-export-chat')?.addEventListener('click', () => {
+      if (!messages.length) return;
+      const title = activeChatObj?.title || 'Conversación Yvy IA';
+      const md = `# ${title}\n\n${messages
+        .map((m) => `### ${m.role === 'user' ? 'Agustín' : 'Yvy IA'}\n\n${m.content}`)
+        .join('\n\n---\n\n')}`;
+      const blob = new Blob([md], { type: 'text/markdown;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 50)}.md`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast('Conversación exportada en .md');
+    });
+    container.querySelectorAll('[data-yvy-quick]').forEach((btn) => {
+      btn.onclick = () => {
+        const q = QUICK_CHIPS[Number(btn.dataset.yvyQuick)];
+        if (!q) return;
+        if (q.text.endsWith(': ')) {
+          const inpEl = document.getElementById('yvy-input');
+          if (inpEl) {
+            inpEl.value = q.text;
+            inpEl.focus();
+          }
+        } else {
+          handleSend(q.text);
+        }
+      };
+    });
     container.querySelectorAll('[data-yvy-open]').forEach((el) => {
       el.onclick = (e) => {
         if (e.target.closest('[data-yvy-del]')) return;
@@ -1606,11 +1862,41 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
           body: {
             title: `Yvy IA · ${chats.find((c) => c.id === activeChatId)?.title || 'Nota'}`,
             icon: 'sparkles',
-            blocks: [{ id: 'y1', type: 'paragraph', content: m.content.slice(0, 6000) }],
+            tags: ['Yvy IA'],
+            blocks: chatMarkdownToNotionBlocks(m.content),
           },
         });
-        toast('Guardado en Mis Notas');
+        toast('Guardado como bloques estructurados en Mis Notas');
         if (onOpenPage && page?.id) onOpenPage(page.id);
+      };
+    });
+
+    container.querySelectorAll('[data-yvy-task]').forEach((btn) => {
+      btn.onclick = async () => {
+        const m = messages[Number(btn.dataset.yvyTask)];
+        if (!m) return;
+        const firstLine = String(m.content || '')
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^[#>*•\-\d.\s]+/, '').trim())
+          .find((l) => l.length > 4) || 'Revisar respuesta de Yvy IA';
+        await api('/api/todos', {
+          method: 'POST',
+          body: {
+            task: firstLine.slice(0, 140),
+            priority: 'medium',
+            category: 'Yvy IA',
+            notes: String(m.content || '').slice(0, 600),
+          },
+        });
+        toast('Tarea creada en tu Tablero');
+      };
+    });
+
+    container.querySelectorAll('[data-yvy-regen]').forEach((btn) => {
+      btn.onclick = () => {
+        if (isSending) return;
+        const lastUser = [...messages].reverse().find((x) => x.role === 'user');
+        if (lastUser?.content) handleSend(lastUser.content);
       };
     });
 
@@ -1686,6 +1972,7 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     document.getElementById('yvy-btn-attach').onclick = pickAttachment;
     document.getElementById('yvy-btn-mic').onclick = toggleVoiceInput;
     document.getElementById('yvy-btn-voice-call')?.addEventListener('click', openVoiceCallModal);
+    document.getElementById('yvy-btn-open-meet')?.addEventListener('click', () => switchYvyMode('meet'));
     const sideUsage = document.getElementById('yvy-side-usage');
     if (sideUsage) sideUsage.onclick = openUsageModal;
 
@@ -1701,19 +1988,36 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
     }
   }
 
-  document.getElementById('yvy-new-chat-top').onclick = () => openChat(null);
+  async function switchYvyMode(nextMode) {
+    const next = nextMode === 'code' ? 'code' : nextMode === 'meet' ? 'meet' : 'chat';
+    if (chatMode === next) return;
+    chatMode = next;
+    topbarRight.querySelectorAll('[data-yvy-mode]').forEach((b) => b.classList.toggle('active', b.dataset.yvyMode === chatMode));
+    if (chatMode === 'meet' && !meetState.loaded) {
+      await loadMeetList(meetState);
+    }
+    render();
+  }
+
+  document.getElementById('yvy-new-chat-top').onclick = () => {
+    if (chatMode === 'meet') {
+      if (meetState.isRecording) {
+        toast('Pausá o finalizá la reunión en curso antes de iniciar otra.', 'err');
+        return;
+      }
+      meetState.activeMeeting = null;
+      meetState.askHistory = [];
+      render();
+      return;
+    }
+    openChat(null);
+  };
   document.getElementById('yvy-toggle-hist').onclick = () => {
     mobileHistoryOpen = !mobileHistoryOpen;
     document.querySelector('.yvy-layout')?.classList.toggle('history-open', mobileHistoryOpen);
   };
   topbarRight.querySelectorAll('[data-yvy-mode]').forEach((btn) => {
-    btn.onclick = () => {
-      const next = btn.dataset.yvyMode === 'code' ? 'code' : 'chat';
-      if (chatMode === next) return;
-      chatMode = next;
-      topbarRight.querySelectorAll('[data-yvy-mode]').forEach((b) => b.classList.toggle('active', b.dataset.yvyMode === chatMode));
-      render();
-    };
+    btn.onclick = () => switchYvyMode(btn.dataset.yvyMode);
   });
   document.getElementById('yvy-model-select').onchange = (e) => {
     selectedModel = e.target.value;
@@ -1721,14 +2025,25 @@ export async function renderYvyChatView(container, topbarRight, { onOpenPage, on
   };
 
   const onVoiceHotkey = (e) => {
+    if (!isViewActive(viewToken)) return;
     if (e.altKey && (e.key === 'v' || e.key === 'V')) {
       e.preventDefault();
       toggleVoiceInput();
     }
   };
   window.addEventListener('keydown', onVoiceHotkey);
-  registerViewCleanup(() => window.removeEventListener('keydown', onVoiceHotkey));
+  registerViewCleanup(() => {
+    window.removeEventListener('keydown', onVoiceHotkey);
+    if (window.__yvyPreviewLogHandler) {
+      window.removeEventListener('message', window.__yvyPreviewLogHandler);
+      window.__yvyPreviewLogHandler = null;
+    }
+    try {
+      stopMeetAudioEngine(meetState);
+    } catch {}
+  }, viewToken);
 
   await loadChats();
+  if (!isViewActive(viewToken)) return;
   render();
 }
