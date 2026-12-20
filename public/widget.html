@@ -1,0 +1,745 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Admin OS · Widgets para iPhone</title>
+  <meta name="theme-color" content="#0c0c0e" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Admin Widget" />
+  <link rel="apple-touch-icon" href="/imag/IMG_0259.PNG" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #0c0c0e;
+      --surface: #16161a;
+      --surface-2: #1d1d22;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #f3f3f5;
+      --text-2: #a1a1aa;
+      --text-3: #6c6c75;
+      --accent: #c8f31d;
+      --accent-ink: #0a0a0c;
+      --blue: #60a5fa;
+      --purple: #a78bfa;
+      --danger: #ff5c5c;
+      --ok: #4ade80;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: max(20px, env(safe-area-inset-top)) 16px max(32px, env(safe-area-inset-bottom));
+      background:
+        radial-gradient(circle at 12% 0%, rgba(200, 243, 29, 0.07), transparent 36%),
+        radial-gradient(circle at 90% 10%, rgba(96, 165, 250, 0.06), transparent 36%),
+        var(--bg);
+      color: var(--text);
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      min-height: 100dvh;
+    }
+
+    .wrap {
+      max-width: 920px;
+      margin: 0 auto;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 24px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 12px rgba(200, 243, 29, 0.6);
+    }
+
+    h1 {
+      font-size: 18px;
+      font-weight: 700;
+      margin: 0;
+      letter-spacing: -0.02em;
+    }
+
+    .sub {
+      color: var(--text-2);
+      font-size: 12px;
+      margin: 2px 0 0;
+    }
+
+    .actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: 9px;
+      font-size: 13px;
+      font-weight: 600;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-2);
+      color: var(--text);
+      cursor: pointer;
+      text-decoration: none;
+      transition: transform 0.12s ease, opacity 0.15s ease, border-color 0.15s ease;
+    }
+    .btn:hover { border-color: rgba(255, 255, 255, 0.28); }
+    .btn:active { transform: scale(0.98); }
+    .btn.primary {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+    .btn.danger {
+      color: var(--danger);
+      border-color: rgba(255, 92, 92, 0.35);
+      background: rgba(255, 92, 92, 0.08);
+    }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+      margin-bottom: 16px;
+    }
+
+    .card h2 {
+      font-size: 13px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-2);
+      margin: 0 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: none;
+      letter-spacing: 0;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(200, 243, 29, 0.12);
+      color: var(--accent);
+      border: 1px solid rgba(200, 243, 29, 0.25);
+    }
+    .status-pill.off {
+      background: rgba(255, 92, 92, 0.12);
+      color: var(--danger);
+      border-color: rgba(255, 92, 92, 0.25);
+    }
+
+    .url-box {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+    }
+    .url-box code {
+      flex: 1;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11.5px;
+      color: var(--text-2);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* ─── iPhone Widget Previews ─── */
+    .preview-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+      align-items: start;
+    }
+
+    .ios-widget {
+      background: #0c0c0e;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 24px;
+      padding: 15px;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+    }
+
+    .ios-widget.small {
+      max-width: 190px;
+      aspect-ratio: 1 / 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .w-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--text-2);
+      margin-bottom: 10px;
+    }
+    .w-head .w-live {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .w-head .w-live i {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+      display: inline-block;
+    }
+    .w-head span.time {
+      color: var(--text-3);
+      font-weight: 500;
+      letter-spacing: 0;
+    }
+
+    .kpi-grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 7px;
+    }
+    .kpi-grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 7px;
+    }
+
+    .kpi-tile {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 9px 10px;
+    }
+    .kpi-val {
+      font-size: 20px;
+      font-weight: 700;
+      line-height: 1.1;
+      letter-spacing: -0.02em;
+    }
+    .kpi-lbl {
+      font-size: 10px;
+      color: var(--text-2);
+      margin-top: 2px;
+    }
+
+    .w-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 12px;
+      margin-top: 8px;
+    }
+    .w-box-title {
+      font-size: 9.5px;
+      font-weight: 700;
+      color: var(--text-3);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 4px;
+    }
+    .w-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .w-muted {
+      color: var(--text-2);
+      font-size: 11px;
+      margin-top: 3px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .c-accent { color: var(--accent); }
+    .c-blue { color: var(--blue); }
+    .c-purple { color: var(--purple); }
+    .c-danger { color: var(--danger); }
+    .c-ok { color: var(--ok); }
+
+    .steps {
+      margin: 0;
+      padding-left: 18px;
+      color: var(--text-2);
+      font-size: 13px;
+    }
+    .steps li { margin-bottom: 6px; }
+    .steps code {
+      background: var(--surface-2);
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11.5px;
+      color: var(--accent);
+    }
+
+    .toast {
+      position: fixed;
+      bottom: max(20px, env(safe-area-inset-bottom));
+      left: 50%;
+      transform: translateX(-50%) translateY(16px);
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      padding: 9px 16px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 600;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      z-index: 50;
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    .hidden { display: none !important; }
+    .banner {
+      padding: 14px 16px;
+      border-radius: 12px;
+      border: 1px solid rgba(255, 92, 92, 0.3);
+      background: rgba(255, 92, 92, 0.08);
+      color: #ffb3b3;
+      font-size: 13px;
+      margin-bottom: 16px;
+    }
+    .banner a { color: var(--accent); font-weight: 600; }
+
+    @media (max-width: 520px) {
+      .kpi-grid-4 { grid-template-columns: repeat(2, 1fr); }
+      .ios-widget.small { max-width: 100%; aspect-ratio: auto; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand">
+        <div class="dot"></div>
+        <div>
+          <h1>Admin OS · Widgets iPhone</h1>
+          <p class="sub" id="subtitle">Datos en tiempo real para Scriptable, Widgy y Atajos</p>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn" id="btnRefresh">↻ Actualizar</button>
+        <a class="btn" href="/admin.html">← Volver a Admin OS</a>
+      </div>
+    </div>
+
+    <div class="banner hidden" id="authBanner">
+      Iniciá sesión en <a href="/admin.html">Admin OS</a> para generar tu token privado y copiar el script de Scriptable, o abrí esta página con <code>?token=TU_TOKEN</code>.
+    </div>
+
+    <!-- Live Preview -->
+    <div class="card" id="previewCard">
+      <h2>
+        Vista previa en vivo
+        <span class="status-pill" id="liveStatus">Cargando…</span>
+      </h2>
+      <div class="preview-grid">
+        <!-- Medium Widget Preview -->
+        <div>
+          <div class="ios-widget" id="previewMedium">
+            <div class="w-head">
+              <span class="w-live"><i></i> Admin OS · En vivo</span>
+              <span class="time" data-bind="updatedTime">--:--</span>
+            </div>
+            <div class="kpi-grid-4">
+              <div class="kpi-tile"><div class="kpi-val c-accent" data-bind="tasks.openCount">-</div><div class="kpi-lbl">Tareas</div></div>
+              <div class="kpi-tile"><div class="kpi-val c-blue" data-bind="mail.unreadCount">-</div><div class="kpi-lbl">Mail</div></div>
+              <div class="kpi-tile"><div class="kpi-val c-purple" data-bind="calendar.todayCount">-</div><div class="kpi-lbl">Agenda</div></div>
+              <div class="kpi-tile"><div class="kpi-val" data-bind="notifications.unreadCount">-</div><div class="kpi-lbl">Alertas</div></div>
+            </div>
+            <div class="w-box">
+              <div class="w-row">
+                <span id="medNextEvent">📅 Cargando agenda…</span>
+                <span class="w-muted" style="margin:0" id="medViews">👁 -</span>
+              </div>
+              <div class="w-muted" id="medTopTask">✓ Cargando tareas…</div>
+            </div>
+          </div>
+          <p class="sub" style="margin-top:8px">Widget Mediano · Parámetro: <code>overview</code></p>
+        </div>
+
+        <!-- Finance Preview -->
+        <div>
+          <div class="ios-widget" id="previewFinance">
+            <div class="w-head">
+              <span class="w-live"><i></i> Finanzas del mes</span>
+              <span class="time" data-bind="month">----</span>
+            </div>
+            <div class="kpi-grid-2">
+              <div class="kpi-tile">
+                <div class="kpi-lbl">Neto ARS</div>
+                <div class="kpi-val c-accent" id="finArsNet">-</div>
+              </div>
+              <div class="kpi-tile">
+                <div class="kpi-lbl">Neto USD</div>
+                <div class="kpi-val" id="finUsdNet">-</div>
+              </div>
+            </div>
+            <div class="w-box">
+              <div class="w-box-title">Próximo vencimiento</div>
+              <div class="w-row">
+                <span id="finNextRem">Sin vencimientos</span>
+                <span class="c-purple" id="finNextRemAmt"></span>
+              </div>
+            </div>
+          </div>
+          <p class="sub" style="margin-top:8px">Widget Chico/Mediano · Parámetro: <code>finance</code></p>
+        </div>
+      </div>
+
+      <!-- Large Detail Card -->
+      <div class="ios-widget" style="margin-top:16px">
+        <div class="w-head">
+          <span class="w-live"><i></i> <span id="largeDate">Hoy</span></span>
+          <span class="time" data-bind="updatedTime">--:--</span>
+        </div>
+        <div class="preview-grid" style="grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px;">
+          <div class="w-box" style="margin:0">
+            <div class="w-box-title">Tareas pendientes</div>
+            <div id="largeTasks" class="w-muted" style="white-space:normal">Cargando…</div>
+          </div>
+          <div class="w-box" style="margin:0">
+            <div class="w-box-title">Próximos eventos</div>
+            <div id="largeEvents" class="w-muted" style="white-space:normal">Cargando…</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Admin Token & Scriptable Setup (only when authenticated as admin) -->
+    <div class="card hidden" id="setupCard">
+      <h2>
+        Conexión para iPhone (Token Privado)
+        <span class="status-pill off" id="tokenStatus">Sin token</span>
+      </h2>
+      <p class="sub" style="margin-bottom:12px">
+        El token permite que tu widget en iPhone lea este resumen en tiempo real sin guardar tu contraseña ni tu sesión. Podés rotarlo o revocarlo cuando quieras.
+      </p>
+
+      <div id="tokenDetails" class="hidden">
+        <div class="url-box">
+          <code id="apiUrlText"></code>
+          <button class="btn" id="btnCopyUrl">Copiar URL API</button>
+        </div>
+        <div class="url-box">
+          <code id="viewUrlText"></code>
+          <button class="btn" id="btnCopyView">Copiar vista móvil</button>
+        </div>
+      </div>
+
+      <div class="actions" style="margin-top:12px">
+        <button class="btn primary" id="btnRotate">Generar / Rotar token</button>
+        <button class="btn" id="btnCopyScript" disabled>Copiar script Scriptable</button>
+        <button class="btn" id="btnDownloadScript" disabled>Descargar .js</button>
+        <button class="btn danger hidden" id="btnRevoke">Revocar</button>
+      </div>
+    </div>
+
+    <!-- Instructions -->
+    <div class="card hidden" id="guideCard">
+      <h2>Cómo agregarlo a tu iPhone en 2 minutos</h2>
+      <ol class="steps">
+        <li>Instalá <strong>Scriptable</strong> (gratis) desde la App Store.</li>
+        <li>Tocá <strong>“Generar / Rotar token”</strong> arriba y después <strong>“Copiar script Scriptable”</strong>.</li>
+        <li>Abrí Scriptable → tocá <strong>+</strong> → pegá el script → poné de nombre <code>Admin OS</code>.</li>
+        <li>En la pantalla de inicio de tu iPhone: mantené presionado → <strong>+</strong> → buscá <strong>Scriptable</strong> → elegí tamaño <strong>Pequeño, Mediano o Grande</strong>.</li>
+        <li>Mantené presionado el widget → <strong>Editar widget</strong> → elegí Script <code>Admin OS</code>.</li>
+        <li>(Opcional) En <strong>Parameter</strong> escribí <code>overview</code>, <code>finance</code>, <code>tasks</code> o <code>calendar</code> para tener varios widgets distintos.</li>
+      </ol>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const qs = new URLSearchParams(location.search);
+    const urlToken = (qs.get('token') || '').trim();
+    let currentTokenInfo = null;
+    let scriptTemplate = '';
+
+    const $ = (id) => document.getElementById(id);
+
+    function showToast(msg) {
+      const el = $('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      setTimeout(() => el.classList.remove('show'), 2200);
+    }
+
+    function fmtMoney(val, currency = 'ARS') {
+      const n = Number(val || 0);
+      const abs = Math.abs(n);
+      const sign = n < 0 ? '-' : '';
+      const prefix = currency === 'USD' ? 'US$' : '$';
+      if (abs >= 1_000_000) return `${sign}${prefix}${(abs / 1_000_000).toFixed(1)}M`;
+      if (abs >= 1_000) return `${sign}${prefix}${Math.round(abs / 1_000)}k`;
+      return `${sign}${prefix}${Math.round(abs)}`;
+    }
+
+    function fmtEventTime(ev) {
+      if (!ev) return '';
+      if (ev.allDay) return 'Todo el día';
+      const s = String(ev.startAt || '');
+      return s.includes('T') ? s.split('T')[1].slice(0, 5) : s.slice(5, 10);
+    }
+
+    function escapeHtml(s) {
+      return String(s || '').replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    function getByPath(obj, path) {
+      return path.split('.').reduce((acc, k) => (acc && acc[k] !== undefined ? acc[k] : undefined), obj);
+    }
+
+    function renderSummary(d) {
+      document.querySelectorAll('[data-bind]').forEach((el) => {
+        const v = getByPath(d, el.dataset.bind);
+        el.textContent = v !== undefined && v !== null ? String(v) : '-';
+      });
+
+      const nxt = d.calendar?.next;
+      $('medNextEvent').textContent = nxt
+        ? `📅 ${fmtEventTime(nxt)} · ${nxt.title}`
+        : '📅 Sin eventos próximos';
+      $('medViews').textContent = `👁 ${d.analytics?.todayViews ?? 0}`;
+
+      const topTask = d.tasks?.items?.[0];
+      $('medTopTask').textContent = topTask
+        ? `✓ ${topTask.title}`
+        : '✓ Todas las tareas al día';
+
+      const arsNet = Number(d.finance?.ARS?.net || 0);
+      const usdNet = Number(d.finance?.USD?.net || 0);
+      const arsEl = $('finArsNet');
+      arsEl.textContent = fmtMoney(arsNet, 'ARS');
+      arsEl.className = 'kpi-val ' + (arsNet >= 0 ? 'c-accent' : 'c-danger');
+      $('finUsdNet').textContent = fmtMoney(usdNet, 'USD');
+
+      const rem = d.finance?.nextReminder;
+      $('finNextRem').textContent = rem ? `${rem.title} (${rem.dueDate || ''})` : 'Sin vencimientos pendientes';
+      $('finNextRemAmt').textContent = rem ? fmtMoney(rem.amount, rem.currency) : '';
+
+      $('largeDate').textContent = `Admin OS · ${d.dateLabel || d.todayIso}`;
+
+      const tasks = d.tasks?.items || [];
+      $('largeTasks').innerHTML = tasks.length
+        ? tasks.slice(0, 4).map((t) => {
+            const dotColor = t.priority === 'urgent' || t.priority === 'high' ? 'var(--danger)' : 'var(--accent)';
+            return `<div style="margin:4px 0;color:var(--text)"><span style="color:${dotColor};margin-right:6px">●</span>${escapeHtml(t.title)}</div>`;
+          }).join('')
+        : '<span class="c-ok">Todo al día ✓</span>';
+
+      const evs = d.calendar?.upcoming || [];
+      $('largeEvents').innerHTML = evs.length
+        ? evs.slice(0, 3).map((ev) =>
+            `<div style="margin:4px 0;color:var(--text)"><span style="color:var(--blue);margin-right:6px">${escapeHtml(fmtEventTime(ev))}</span>${escapeHtml(ev.title)}</div>`
+          ).join('')
+        : 'Agenda despejada';
+
+      const pill = $('liveStatus');
+      pill.className = 'status-pill';
+      pill.textContent = `En vivo · ${d.updatedTime || ''}`;
+    }
+
+    function renderTokenState(info) {
+      currentTokenInfo = info;
+      const has = Boolean(info && info.configured && info.apiUrl);
+      const pill = $('tokenStatus');
+      pill.textContent = has ? `Activo (${info.hint || 'ok'})` : 'Sin token';
+      pill.className = has ? 'status-pill' : 'status-pill off';
+      $('tokenDetails').classList.toggle('hidden', !has);
+      $('btnRevoke').classList.toggle('hidden', !has);
+      $('btnCopyScript').disabled = !has;
+      $('btnDownloadScript').disabled = !has;
+      if (has) {
+        $('apiUrlText').textContent = info.apiUrl;
+        $('viewUrlText').textContent = info.viewUrl;
+      }
+    }
+
+    async function loadScriptTemplate() {
+      if (scriptTemplate) return scriptTemplate;
+      const res = await fetch('/widget/admin-os-widget.js', { cache: 'no-store' });
+      scriptTemplate = await res.text();
+      return scriptTemplate;
+    }
+
+    async function buildFilledScript() {
+      if (!currentTokenInfo?.apiUrl) throw new Error('Generá un token primero');
+      const tpl = await loadScriptTemplate();
+      return tpl
+        .replace('__WIDGET_API_URL__', currentTokenInfo.apiUrl)
+        .replace('__ADMIN_URL__', `${location.origin}/admin.html`);
+    }
+
+    async function copyText(text, okMsg) {
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast(okMsg);
+      } catch {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+        showToast(okMsg);
+      }
+    }
+
+    async function refreshLive() {
+      try {
+        if (urlToken) {
+          const res = await fetch(`/api/widget/summary?token=${encodeURIComponent(urlToken)}`, { cache: 'no-store' });
+          if (!res.ok) throw new Error('Token inválido');
+          const data = await res.json();
+          renderSummary(data);
+          return true;
+        }
+        const res = await fetch('/api/admin/widget/preview', { cache: 'no-store' });
+        if (!res.ok) throw new Error('No autorizado');
+        const data = await res.json();
+        renderSummary(data);
+        return true;
+      } catch (err) {
+        const pill = $('liveStatus');
+        pill.className = 'status-pill off';
+        pill.textContent = err.message || 'Sin acceso';
+        return false;
+      }
+    }
+
+    async function init() {
+      if (urlToken) {
+        await refreshLive();
+        setInterval(refreshLive, 60000);
+        return;
+      }
+
+      const [tokenRes, liveOk] = await Promise.all([
+        fetch('/api/admin/widget/token', { cache: 'no-store' }).catch(() => null),
+        refreshLive(),
+      ]);
+
+      if (!tokenRes || tokenRes.status === 401) {
+        $('authBanner').classList.remove('hidden');
+        if (!liveOk) $('previewCard').classList.add('hidden');
+        return;
+      }
+
+      const tokenData = await tokenRes.json();
+      renderTokenState(tokenData);
+      $('setupCard').classList.remove('hidden');
+      $('guideCard').classList.remove('hidden');
+      setInterval(refreshLive, 60000);
+    }
+
+    $('btnRefresh').addEventListener('click', () => refreshLive().then((ok) => ok && showToast('Datos actualizados')));
+
+    $('btnRotate').addEventListener('click', async () => {
+      const had = currentTokenInfo?.configured;
+      if (had && !confirm('¿Rotar el token? Tendrás que actualizar el script en tu iPhone.')) return;
+      const res = await fetch('/api/admin/widget/token/rotate', { method: 'POST' });
+      if (!res.ok) return showToast('Error al generar token');
+      const data = await res.json();
+      renderTokenState(data);
+      showToast('Token generado');
+    });
+
+    $('btnRevoke').addEventListener('click', async () => {
+      if (!confirm('¿Revocar el token? Los widgets en tu iPhone dejarán de actualizarse.')) return;
+      const res = await fetch('/api/admin/widget/token', { method: 'DELETE' });
+      if (!res.ok) return showToast('Error al revocar');
+      renderTokenState({ configured: false });
+      showToast('Token revocado');
+    });
+
+    $('btnCopyUrl').addEventListener('click', () => {
+      if (currentTokenInfo?.apiUrl) copyText(currentTokenInfo.apiUrl, 'URL API copiada');
+    });
+
+    $('btnCopyView').addEventListener('click', () => {
+      if (currentTokenInfo?.viewUrl) copyText(currentTokenInfo.viewUrl, 'URL de vista móvil copiada');
+    });
+
+    $('btnCopyScript').addEventListener('click', async () => {
+      try {
+        const script = await buildFilledScript();
+        await copyText(script, 'Script Scriptable copiado');
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $('btnDownloadScript').addEventListener('click', async () => {
+      try {
+        const script = await buildFilledScript();
+        const blob = new Blob([script], { type: 'application/javascript;charset=utf-8' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'Admin OS Widget.js';
+        a.click();
+        URL.revokeObjectURL(a.href);
+        showToast('Archivo .js descargado');
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    init();
+  </script>
+</body>
+</html>

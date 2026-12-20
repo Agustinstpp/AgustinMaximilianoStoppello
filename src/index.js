@@ -85,6 +85,13 @@ import {
   handleUpdateNotifPrefs,
   handleDeletePushDevice,
 } from './push.js';
+import {
+  handleWidgetGetToken,
+  handleWidgetRotateToken,
+  handleWidgetRevokeToken,
+  handleWidgetSummary,
+  buildWidgetSummary,
+} from './widget.js';
 
 import {
   listYvyChats,
@@ -1396,6 +1403,35 @@ async function handleApi(request, url, env, ctx) {
     const authErr = await requireAdmin(request, env);
     if (authErr) return authErr;
     return method === 'GET' ? handleAdminLiveSummary(env) : methodNotAllowed();
+  }
+  // ─── iPhone Widget API Routes ─────────────────────────────────────────────
+  if (route === 'widget/summary') {
+    return method === 'GET' ? handleWidgetSummary(request, env, url) : methodNotAllowed();
+  }
+  if (route === 'admin/widget/token') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    if (method === 'GET') return handleWidgetGetToken(env, url);
+    if (method === 'DELETE') return handleWidgetRevokeToken(env);
+    return methodNotAllowed();
+  }
+  if (route === 'admin/widget/token/rotate') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    return method === 'POST' ? handleWidgetRotateToken(env, url) : methodNotAllowed();
+  }
+  if (route === 'admin/widget/preview') {
+    const authErr = await requireAdmin(request, env);
+    if (authErr) return authErr;
+    if (method !== 'GET') return methodNotAllowed();
+    const summary = await buildWidgetSummary(env);
+    return new Response(JSON.stringify(summary), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store, max-age=0',
+      },
+    });
   }
   if (route === 'admin/notifications') {
     const authErr = await requireAdmin(request, env);
