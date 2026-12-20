@@ -159,6 +159,20 @@ async function reserveMonthlyQuota(env) {
   };
 }
 
+async function releaseMonthlyQuota(env, monthKey) {
+  const key = monthKey || getArgentinaYearMonth();
+  const kvKey = `wa_monthly_usage:${key}`;
+  await env.DB.prepare(
+    `UPDATE system_kv
+     SET value = CAST(CASE WHEN CAST(value AS INTEGER) > 0 THEN CAST(value AS INTEGER) - 1 ELSE 0 END AS TEXT),
+         updated_at = datetime('now')
+     WHERE key = ?`
+  )
+    .bind(kvKey)
+    .run()
+    .catch(() => {});
+}
+
 async function markMessageSeenOnce(env, messageId) {
   if (!messageId) return true;
   const key = `wa_msg_seen:${messageId}`;
@@ -210,10 +224,42 @@ async function waApiCall(env, phoneNumberId, payload) {
 
   if (!res.ok) {
     const errData = await res.json().catch(() => ({}));
-    const msg = errData?.error?.message || `Meta Graph HTTP ${res.status}`;
-    throw new Error(msg);
+    const metaErr = errData?.error || {};
+    const code = Number(metaErr.code || 0);
+    const subcode = Number(metaErr.error_subcode || 0);
+    const details = metaErr?.error_data?.details ? ` — ${metaErr.error_data.details}` : '';
+    const rawMsg = metaErr.message || `Meta Graph HTTP ${res.status}`;
+    const err = new Error(`${rawMsg}${details}${code ? ` (code ${code})` : ''}`);
+    err.metaCode = code;
+    err.metaSubcode = subcode;
+    err.httpStatus = res.status;
+    throw err;
   }
   return res.json().catch(() => ({}));
+}
+
+function formatMetaSendError(err) {
+  const code = Number(err?.metaCode || 0);
+  if (code === 190) {
+    return 'El token de WhatsApp (WHATSAPP_ACCESS_TOKEN) expiró o es inválido. Generá un System User Token permanente en Meta y actualizá el secret.';
+  }
+  if (code === 131030) {
+    return 'El número destino no está autorizado en la lista de pruebas de Meta WhatsApp Cloud API.';
+  }
+  if (code === 131047) {
+    return 'Pasaron más de 24 horas desde el último mensaje de este usuario. Meta solo permite responder texto libre dentro de la ventana de 24 h (fuera de esa ventana requiere una plantilla aprobada).';
+  }
+  if (code === 131026) {
+    return 'WhatsApp no pudo entregar el mensaje (verificá que el número tenga WhatsApp activo y no haya bloqueado al bot).';
+  }
+  return err?.message || 'No se pudo enviar el mensaje';
+}
+
+function getArgentinaAlternatePhone(phone) {
+  const p = String(phone || '').replace(/\D+/g, '');
+  if (/^549\d{10}$/.test(p)) return `54${p.slice(3)}`;
+  if (/^54\d{10}$/.test(p)) return `549${p.slice(2)}`;
+  return null;
 }
 
 async function waMarkAsRead(env, phoneNumberId, messageId) {
@@ -227,15 +273,16 @@ async function waMarkAsRead(env, phoneNumberId, messageId) {
 
 async function waSendText(env, phoneNumberId, target, text, { replyToMessageId = null, isGroup = false } = {}) {
   const str = String(text || '').trim();
-  if (!str) return;
+  if (!str) return null;
 
   const chunks = [];
   for (let i = 0; i < str.length; i += 3900) {
     chunks.push(str.slice(i, i + 3900));
   }
 
+  let lastRes = null;
   for (let i = 0; i < chunks.length; i++) {
-    await waApiCall(env, phoneNumberId, {
+    lastRes = await waApiCall(env, phoneNumberId, {
       messaging_product: 'whatsapp',
       recipient_type: isGroup ? 'group' : 'individual',
       to: target,
@@ -247,6 +294,7 @@ async function waSendText(env, phoneNumberId, target, text, { replyToMessageId =
       },
     });
   }
+  return lastRes;
 }
 
 // ─── Group Mention Parsing & Formatting ───────────────────────────────────────
@@ -1252,43 +1300,58 @@ export async function handleAdminWhatsAppSend(request, env) {
   }
 
   try {
-    await waSendText(env, null, cleanPhone, message, { isGroup: false });
+    let sentPhone = cleanPhone;
+    let sendRes = null;
+    try {
+      sendRes = await waSendText(env, null, cleanPhone, message, { isGroup: false });
+    } catch (firstErr) {
+      const altPhone = Number(firstErr?.metaCode) === 131030 ? getArgentinaAlternatePhone(cleanPhone) : null;
+      if (!altPhone) throw firstErr;
+      sendRes = await waSendText(env, null, altPhone, message, { isGroup: false });
+      sentPhone = altPhone;
+    }
 
     let chatKey = String(body.chatKey || '').trim();
     if (!chatKey) {
       const existing = await env.DB.prepare(
-        `SELECT chat_key FROM whatsapp_messages WHERE phone = ? AND is_group = 0 ORDER BY id DESC LIMIT 1`
+        `SELECT chat_key FROM whatsapp_messages WHERE phone IN (?, ?) AND is_group = 0 ORDER BY id DESC LIMIT 1`
       )
-        .bind(cleanPhone)
+        .bind(cleanPhone, sentPhone)
         .first()
         .catch(() => null);
-      chatKey = existing?.chat_key || cleanPhone;
+      chatKey = existing?.chat_key || `user:${sentPhone}`;
     }
+
+    const waMessageId = sendRes?.messages?.[0]?.id || null;
 
     await logWhatsAppMessage(env, {
       chatKey,
-      phone: cleanPhone,
+      phone: sentPhone,
       senderName: 'Yvy Bot',
       direction: 'out',
       body: message,
       command: '/admin',
       intentCategory: 'envio_manual',
       isGroup: false,
+      waMessageId,
     });
 
     return json(
       {
         ok: true,
-        phone: cleanPhone,
+        phone: sentPhone,
         chatKey,
+        waMessageId,
         quota,
       },
       201
     );
   } catch (err) {
+    await releaseMonthlyQuota(env, quota.monthKey);
     return json(
       {
-        error: `Meta WhatsApp API: ${err?.message || 'No se pudo enviar el mensaje'}`,
+        error: `Meta WhatsApp API: ${formatMetaSendError(err)}`,
+        metaCode: Number(err?.metaCode || 0) || undefined,
       },
       502
     );

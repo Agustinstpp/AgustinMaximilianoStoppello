@@ -304,13 +304,17 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
           withLoading(
             sendBtn,
             async () => {
-              await api('/api/admin/whatsapp/send', {
-                method: 'POST',
-                body: { phone: chatMeta.phone, chatKey: chatMeta.chat_key, message: text },
-              });
-              inp.value = '';
-              toast(`Enviado a ${chatMeta.sender_name}`);
-              await refreshAll({ silent: true });
+              try {
+                await api('/api/admin/whatsapp/send', {
+                  method: 'POST',
+                  body: { phone: chatMeta.phone, chatKey: chatMeta.chat_key, message: text },
+                });
+                inp.value = '';
+                toast(`Enviado a ${chatMeta.sender_name}`);
+                await refreshAll({ silent: true });
+              } catch (err) {
+                toast(err?.message || 'No se pudo enviar el mensaje por WhatsApp', 'err');
+              }
             },
             'Enviando…'
           );
@@ -590,17 +594,21 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
       withLoading(
         directBtn,
         async () => {
-          const res = await api('/api/admin/whatsapp/send', {
-            method: 'POST',
-            body: { phone, message },
-          });
-          directTextInp.value = '';
-          if (res?.chatKey) {
-            selectedChatKey = res.chatKey;
-            mobileReading = true;
+          try {
+            const res = await api('/api/admin/whatsapp/send', {
+              method: 'POST',
+              body: { phone, message },
+            });
+            directTextInp.value = '';
+            if (res?.chatKey) {
+              selectedChatKey = res.chatKey;
+              mobileReading = true;
+            }
+            toast(`Mensaje enviado por WhatsApp a +${res?.phone || phone}`);
+            await refreshAll({ silent: true });
+          } catch (err) {
+            toast(err?.message || 'No se pudo enviar el mensaje por WhatsApp', 'err');
           }
-          toast(`Mensaje enviado por WhatsApp a +${res?.phone || phone}`);
-          await refreshAll({ silent: true });
         },
         'Enviando…'
       );
