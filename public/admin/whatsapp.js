@@ -10,6 +10,7 @@ let chatSearchQuery = '';
 let chatTypeFilter = 'all'; // all | direct | group
 let msgSearchQuery = '';
 let mobileReading = false;
+let mobileTab = 'chats'; // chats | send | stats (only active on <= 860px)
 let activeMessagesCache = [];
 
 function normalizeIso(iso) {
@@ -126,6 +127,13 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
     });
     document.getElementById('btn-wa-refresh')?.addEventListener('click', () => refreshAll({ silent: false }));
     document.getElementById('btn-wa-focus-send')?.addEventListener('click', () => {
+      if (window.matchMedia('(max-width: 860px)').matches) {
+        mobileTab = 'send';
+        mobileReading = false;
+        renderLayout(currentOverview);
+        setTimeout(() => document.getElementById('wa-send-phone')?.focus(), 60);
+        return;
+      }
       const card = document.getElementById('wa-direct-send-card');
       card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       document.getElementById('wa-send-phone')?.focus();
@@ -226,23 +234,23 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
     }
 
     headEl.innerHTML = `
-      <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
-        <button type="button" class="os-btn os-btn-sm os-btn-pill wa-mobile-back" id="btn-wa-mobile-back">← Chats</button>
+      <div class="wa-head-main">
+        <button type="button" class="os-btn os-btn-sm os-btn-pill wa-mobile-back" id="btn-wa-mobile-back" aria-label="Volver a chats">←</button>
         <div class="wa-avatar">${esc(initialsFrom(chatMeta.sender_name))}</div>
-        <div style="min-width:0;">
-          <div style="font-weight:700;font-size:14px;display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(chatMeta.sender_name)}</span>
-            <span style="font-size:10.5px;font-weight:600;padding:1px 7px;border-radius:99px;background:rgba(37,211,102,0.14);color:#4ade80;">${chatMeta.is_group ? 'Grupo' : '1 a 1'}</span>
+        <div class="wa-head-meta">
+          <div class="wa-head-title">
+            <span class="wa-head-name">${esc(chatMeta.sender_name)}</span>
+            <span class="wa-head-badge">${chatMeta.is_group ? 'Grupo' : '1 a 1'}</span>
           </div>
-          <div style="display:flex;align-items:center;gap:6px;margin-top:2px;flex-wrap:wrap;">
-            <button type="button" class="mail-copy-email" id="btn-wa-copy-phone" style="font-family:JetBrains Mono,monospace;font-size:11px;padding:1px 7px;" title="Copiar teléfono">+${esc(chatMeta.phone)}</button>
-            <span style="font-size:11.5px;color:var(--os-text-3);">${chatMeta.total_messages} mensajes</span>
+          <div class="wa-head-sub">
+            <button type="button" class="mail-copy-email wa-copy-phone" id="btn-wa-copy-phone" title="Copiar teléfono">+${esc(chatMeta.phone)}</button>
+            <span class="wa-head-count">${chatMeta.total_messages} msg</span>
           </div>
         </div>
       </div>
-      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-        <input type="search" class="os-input" id="wa-msg-search" value="${esc(msgSearchQuery)}" placeholder="Buscar en chat…" style="width:140px;padding:4px 9px;font-size:12px;">
-        <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="btn-wa-export-chat" title="Exportar conversación en Markdown">${icon('download', 13)} .md</button>
+      <div class="wa-head-tools">
+        <input type="search" class="os-input wa-msg-search" id="wa-msg-search" value="${esc(msgSearchQuery)}" placeholder="Buscar en chat…">
+        <button type="button" class="os-btn os-btn-ghost os-btn-sm" id="btn-wa-export-chat" title="Exportar conversación en Markdown">${icon('download', 13)} <span class="wa-export-label">.md</span></button>
       </div>
     `;
 
@@ -360,8 +368,20 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
     }
 
     container.innerHTML = `
-      <div style="max-width:1240px;margin:0 auto;display:flex;flex-direction:column;gap:18px;">
-        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
+      <div class="wa-shell" data-wa-mobile-tab="${esc(mobileTab)}">
+        <div class="wa-mobile-tabs" role="tablist" aria-label="Secciones de WhatsApp">
+          <button type="button" class="wa-mobile-tab ${mobileTab === 'chats' ? 'active' : ''}" data-wa-mtab="chats">
+            ${icon('messageSquare', 14)}<span>Chats (${allChats.length})</span>
+          </button>
+          <button type="button" class="wa-mobile-tab ${mobileTab === 'send' ? 'active' : ''}" data-wa-mtab="send">
+            ${icon('send', 14)}<span>Nuevo</span>
+          </button>
+          <button type="button" class="wa-mobile-tab ${mobileTab === 'stats' ? 'active' : ''}" data-wa-mtab="stats">
+            ${icon('barChart', 14)}<span>Resumen</span>
+          </button>
+        </div>
+
+        <div class="wa-header-block" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;">
           <div>
             <h2 style="margin:0;font-size:21px;font-weight:800;display:flex;align-items:center;gap:9px;">
               ${icon('messageSquare', 20)}
@@ -374,7 +394,7 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
           </div>
         </div>
 
-        <div class="os-grid-4">
+        <div class="os-grid-4 wa-kpi-block">
           <div class="os-card" style="padding:16px;">
             <div style="font-size:12px;color:var(--os-text-3);margin-bottom:6px;display:flex;align-items:center;gap:6px;">
               ${icon('barChart', 13)}
@@ -422,7 +442,7 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
           </div>
         </div>
 
-        <div class="os-card" id="wa-direct-send-card" style="padding:16px 18px;border-color:rgba(37,211,102,0.28);background:linear-gradient(135deg, rgba(37,211,102,0.06), rgba(16,16,22,0.92));">
+        <div class="os-card wa-send-block" id="wa-direct-send-card" style="padding:16px 18px;border-color:rgba(37,211,102,0.28);background:linear-gradient(135deg, rgba(37,211,102,0.06), rgba(16,16,22,0.92));">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
             <strong style="font-size:14.5px;display:inline-flex;align-items:center;gap:7px;color:#4ade80;">
               ${icon('send', 15)} Enviar mensaje por WhatsApp con Yvy
@@ -443,7 +463,7 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
           </div>
         </div>
 
-        <div class="os-card" style="padding:0;overflow:hidden;">
+        <div class="os-card wa-chats-card" style="padding:0;overflow:hidden;">
           <div class="wa-spectator-grid ${mobileReading ? 'mobile-reading' : ''}" id="wa-spectator-grid">
             <div class="wa-chats-pane">
               <div class="wa-chats-toolbar">
@@ -490,12 +510,12 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
             <div class="wa-messages-pane">
               <div id="wa-chat-head" class="wa-chat-head"></div>
               <div id="wa-chat-messages" style="flex:1;overflow-y:auto;padding:14px 16px;"></div>
-              <div id="wa-inline-reply-bar" style="padding:10px 14px;border-top:1px solid rgba(255,255,255,0.08);background:rgba(16,16,22,0.92);"></div>
+              <div id="wa-inline-reply-bar" class="wa-reply-bar"></div>
             </div>
           </div>
         </div>
 
-        <div class="os-grid-2">
+        <div class="os-grid-2 wa-stats-block">
           <div style="display:flex;flex-direction:column;gap:18px;">
             <div class="os-card" style="padding:16px;">
               <h3 style="margin:0 0 12px;font-size:15px;font-weight:700;display:flex;align-items:center;gap:7px;">
@@ -602,6 +622,7 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
             directTextInp.value = '';
             if (res?.chatKey) {
               selectedChatKey = res.chatKey;
+              mobileTab = 'chats';
               mobileReading = true;
             }
             toast(`Mensaje enviado por WhatsApp a +${res?.phone || phone}`);
@@ -636,6 +657,14 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
       };
     }
 
+    container.querySelectorAll('[data-wa-mtab]').forEach((btn) => {
+      btn.onclick = () => {
+        mobileTab = btn.dataset.waMtab;
+        mobileReading = false;
+        renderLayout(currentOverview);
+      };
+    });
+
     container.querySelectorAll('[data-wa-type]').forEach((btn) => {
       btn.onclick = () => {
         chatTypeFilter = btn.dataset.waType;
@@ -659,6 +688,7 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
         if (found) {
           selectedChatKey = found.chat_key;
           msgSearchQuery = '';
+          mobileTab = 'chats';
           mobileReading = true;
           renderLayout(currentOverview);
           document.getElementById('wa-spectator-grid')?.scrollIntoView({ behavior: 'smooth', block: 'center' });

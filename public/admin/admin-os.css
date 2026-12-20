@@ -9620,6 +9620,98 @@ a { color: var(--os-accent); text-decoration: none; }
 
 /* ─── WhatsApp Bot Pro (Spectator Monitor & Executive Analytics) ────────────── */
 
+.wa-shell {
+  max-width: 1240px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.wa-mobile-tabs {
+  display: none;
+}
+
+.wa-head-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.wa-head-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.wa-head-title {
+  font-weight: 700;
+  font-size: 14px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.wa-head-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wa-head-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: rgba(37, 211, 102, 0.14);
+  color: #4ade80;
+  flex-shrink: 0;
+}
+
+.wa-head-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.wa-copy-phone {
+  font-family: JetBrains Mono, monospace;
+  font-size: 11px;
+  padding: 1px 7px;
+  white-space: nowrap;
+}
+
+.wa-head-count {
+  font-size: 11.5px;
+  color: var(--os-text-3);
+  white-space: nowrap;
+}
+
+.wa-head-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.wa-msg-search {
+  width: 140px;
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+.wa-reply-bar {
+  padding: 10px 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(16, 16, 22, 0.96);
+  flex-shrink: 0;
+}
+
 .wa-spectator-grid {
   display: grid;
   grid-template-columns: minmax(260px, 320px) minmax(0, 1fr);
@@ -9790,25 +9882,167 @@ a { color: var(--os-accent); text-decoration: none; }
 }
 
 @media (max-width: 860px) {
+  .wa-shell {
+    gap: 12px;
+  }
+
+  .wa-mobile-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    padding: 5px;
+    background: rgba(18, 18, 24, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    position: sticky;
+    top: 0;
+    z-index: 12;
+    backdrop-filter: blur(12px);
+  }
+
+  .wa-mobile-tab {
+    border: 0;
+    background: transparent;
+    color: var(--os-text-2);
+    font-size: 12.5px;
+    font-weight: 600;
+    padding: 8px 6px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .wa-mobile-tab.active {
+    background: rgba(37, 211, 102, 0.16);
+    color: #4ade80;
+  }
+
+  .wa-header-block {
+    display: none !important;
+  }
+
+  /* Show only the selected tab's content on mobile */
+  .wa-shell[data-wa-mobile-tab="chats"] .wa-kpi-block,
+  .wa-shell[data-wa-mobile-tab="chats"] .wa-send-block,
+  .wa-shell[data-wa-mobile-tab="chats"] .wa-stats-block {
+    display: none !important;
+  }
+
+  .wa-shell[data-wa-mobile-tab="send"] .wa-kpi-block,
+  .wa-shell[data-wa-mobile-tab="send"] .wa-chats-card,
+  .wa-shell[data-wa-mobile-tab="send"] .wa-stats-block {
+    display: none !important;
+  }
+
+  .wa-shell[data-wa-mobile-tab="stats"] .wa-send-block,
+  .wa-shell[data-wa-mobile-tab="stats"] .wa-chats-card {
+    display: none !important;
+  }
+
   .wa-spectator-grid {
     grid-template-columns: 1fr;
-    height: 70dvh;
-    min-height: 440px;
+    height: calc(100dvh - var(--os-topbar-h) - 102px - env(safe-area-inset-bottom));
+    min-height: 360px;
   }
+
+  .wa-chats-pane {
+    border-right: 0;
+  }
+
+  .wa-chat-row {
+    padding: 13px 14px;
+  }
+
+  .wa-avatar {
+    width: 42px;
+    height: 42px;
+    border-radius: 50%;
+    font-size: 13.5px;
+  }
+
   .wa-messages-pane {
     display: none;
   }
+
   .wa-spectator-grid.mobile-reading .wa-chats-pane {
     display: none;
   }
+
+  /* Full-screen WhatsApp-style conversation view on mobile */
   .wa-spectator-grid.mobile-reading .wa-messages-pane {
     display: flex;
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    width: 100vw;
+    height: 100dvh;
+    background: #0b0e10;
   }
+
+  .wa-chat-head {
+    padding: calc(10px + env(safe-area-inset-top)) 10px 10px 10px;
+    flex-wrap: nowrap;
+    min-height: calc(58px + env(safe-area-inset-top));
+    background: rgba(18, 22, 26, 0.96);
+    backdrop-filter: blur(14px);
+    gap: 8px;
+  }
+
   .wa-mobile-back {
     display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 36px;
+    height: 36px;
+    padding: 0 10px;
+    font-size: 17px;
+    font-weight: 700;
   }
+
+  .wa-msg-search,
+  .wa-export-label,
+  .wa-head-badge {
+    display: none;
+  }
+
+  #wa-chat-messages {
+    padding: 12px 12px !important;
+    -webkit-overflow-scrolling: touch;
+  }
+
   .wa-bubble {
-    max-width: 92%;
+    max-width: 86%;
+    padding: 9px 12px;
+    font-size: 14.5px;
+    line-height: 1.42;
+  }
+
+  .wa-reply-bar {
+    padding: 8px 10px calc(10px + env(safe-area-inset-bottom)) 10px;
+    background: rgba(18, 22, 26, 0.98);
+  }
+
+  /* Prevent iOS Safari zoom when focusing inputs */
+  #wa-inline-reply-inp,
+  #wa-send-phone,
+  #wa-send-text,
+  #wa-chat-search {
+    font-size: 16px !important;
+  }
+
+  #wa-inline-reply-inp {
+    border-radius: 999px !important;
+    padding: 10px 14px !important;
+  }
+
+  #btn-wa-inline-send {
+    border-radius: 999px !important;
+    padding: 10px 15px !important;
+    flex-shrink: 0;
   }
 }
 
