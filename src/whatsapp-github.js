@@ -1246,24 +1246,104 @@ export async function handleAdminWhatsAppOverview(env) {
   }
 }
 
+async function saveMessageStatus(env, statusObj) {
+  const id = String(statusObj?.id || '').trim();
+  const status = String(statusObj?.status || '').trim().toLowerCase();
+  if (!id || !status) return;
+  const firstErr = Array.isArray(statusObj?.errors) ? statusObj.errors[0] : null;
+  const record = {
+    status,
+    timestamp: statusObj?.timestamp || null,
+    errorCode: firstErr ? Number(firstErr.code || 0) : null,
+    errorTitle: firstErr ? String(firstErr.title || firstErr.message || '') : null,
+    errorDetails: firstErr?.error_data?.details ? String(firstErr.error_data.details) : null,
+  };
+  if (status === 'failed') {
+    console.error('WhatsApp delivery failed:', id, JSON.stringify(record));
+  }
+  await setKv(env, `wa_status:${id}`, JSON.stringify(record)).catch(() => {});
+}
+
+async function getMessageStatusesMap(env, waIds) {
+  const cleanIds = [...new Set((waIds || []).filter(Boolean))].slice(0, 100);
+  if (!cleanIds.length) return {};
+  try {
+    const keys = cleanIds.map((id) => `wa_status:${id}`);
+    const placeholders = keys.map(() => '?').join(',');
+    const res = await env.DB.prepare(
+      `SELECT key, value FROM system_kv WHERE key IN (${placeholders})`
+    )
+      .bind(...keys)
+      .all();
+    const map = {};
+    for (const row of res?.results || []) {
+      const id = String(row.key || '').replace(/^wa_status:/, '');
+      try {
+        map[id] = JSON.parse(row.value);
+      } catch {}
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+function getWindowInfoFromTimestamp(lastInIso) {
+  if (!lastInIso) return { windowOpen: false, hoursSinceLastIn: null, remainingHours: 0 };
+  const normalized = String(lastInIso).includes('T') ? String(lastInIso) : `${String(lastInIso).replace(' ', 'T')}Z`;
+  const ts = Date.parse(normalized);
+  if (!Number.isFinite(ts)) return { windowOpen: false, hoursSinceLastIn: null, remainingHours: 0 };
+  const diffHours = (Date.now() - ts) / 3600000;
+  const windowOpen = diffHours < 24;
+  return {
+    windowOpen,
+    hoursSinceLastIn: Math.max(0, Math.round(diffHours * 10) / 10),
+    remainingHours: windowOpen ? Math.max(0, Math.round((24 - diffHours) * 10) / 10) : 0,
+  };
+}
+
 export async function handleAdminWhatsAppMessages(url, env) {
   const chatKey = String(url.searchParams.get('chat_key') || '').trim();
   const limit = Math.max(10, Math.min(200, Number(url.searchParams.get('limit') || 100)));
   if (!chatKey) return json({ error: 'chat_key requerido', messages: [] }, 400);
 
   try {
-    const res = await env.DB.prepare(
-      `SELECT id, chat_key, phone, sender_name, direction, body, command, intent_category, is_group, created_at
-       FROM whatsapp_messages
-       WHERE chat_key = ?
-       ORDER BY id DESC
-       LIMIT ?`
-    )
-      .bind(chatKey, limit)
-      .all();
+    const [res, lastInRow] = await Promise.all([
+      env.DB.prepare(
+        `SELECT id, chat_key, phone, sender_name, direction, body, command, intent_category, is_group, wa_message_id, created_at
+         FROM whatsapp_messages
+         WHERE chat_key = ?
+         ORDER BY id DESC
+         LIMIT ?`
+      )
+        .bind(chatKey, limit)
+        .all(),
+      env.DB.prepare(
+        `SELECT created_at FROM whatsapp_messages WHERE chat_key = ? AND direction = 'in' ORDER BY id DESC LIMIT 1`
+      )
+        .bind(chatKey)
+        .first()
+        .catch(() => null),
+    ]);
 
-    const rows = (res?.results || []).reverse();
-    return json({ chat_key: chatKey, messages: rows });
+    const rawRows = (res?.results || []).reverse();
+    const waIds = rawRows.filter((r) => r.direction === 'out' && r.wa_message_id).map((r) => r.wa_message_id);
+    const statusMap = await getMessageStatusesMap(env, waIds);
+
+    const rows = rawRows.map((r) => {
+      const st = r.wa_message_id ? statusMap[r.wa_message_id] : null;
+      return {
+        ...r,
+        delivery_status: st?.status || null,
+        delivery_error_code: st?.errorCode || null,
+        delivery_error: st?.errorTitle
+          ? `${st.errorTitle}${st.errorDetails ? ` — ${st.errorDetails}` : ''}`
+          : null,
+      };
+    });
+
+    const windowInfo = getWindowInfoFromTimestamp(lastInRow?.created_at || null);
+    return json({ chat_key: chatKey, messages: rows, window: windowInfo });
   } catch (err) {
     return json({ error: err.message, messages: [] }, 500);
   }
@@ -1324,6 +1404,15 @@ export async function handleAdminWhatsAppSend(request, env) {
 
     const waMessageId = sendRes?.messages?.[0]?.id || null;
 
+    // Check Meta 24-hour customer service window so Admin OS can warn if Meta may drop free-form text asynchronously
+    const lastInRow = await env.DB.prepare(
+      `SELECT created_at FROM whatsapp_messages WHERE (chat_key = ? OR phone IN (?, ?)) AND direction = 'in' ORDER BY id DESC LIMIT 1`
+    )
+      .bind(chatKey, cleanPhone, sentPhone)
+      .first()
+      .catch(() => null);
+    const windowInfo = getWindowInfoFromTimestamp(lastInRow?.created_at || null);
+
     await logWhatsAppMessage(env, {
       chatKey,
       phone: sentPhone,
@@ -1336,6 +1425,16 @@ export async function handleAdminWhatsAppSend(request, env) {
       waMessageId,
     });
 
+    if (waMessageId) {
+      await setKv(env, `wa_status:${waMessageId}`, JSON.stringify({ status: 'accepted', timestamp: Math.floor(Date.now() / 1000) })).catch(() => {});
+    }
+
+    const warning = !windowInfo.windowOpen
+      ? windowInfo.hoursSinceLastIn === null
+        ? 'Meta aceptó el envío, pero este contacto nunca escribió primero: WhatsApp Cloud API suele bloquear mensajes de texto libre fuera de la ventana de 24 h (código 131047). Pedile que te mande un mensaje primero o usá una plantilla aprobada.'
+        : `Meta aceptó el envío, pero pasaron ${windowInfo.hoursSinceLastIn} h desde su último mensaje (> 24 h). WhatsApp Cloud API puede rechazar la entrega (código 131047) hasta que la persona te vuelva a escribir.`
+      : null;
+
     return json(
       {
         ok: true,
@@ -1343,6 +1442,8 @@ export async function handleAdminWhatsAppSend(request, env) {
         chatKey,
         waMessageId,
         quota,
+        window: windowInfo,
+        warning,
       },
       201
     );
@@ -1413,6 +1514,11 @@ export async function handleWhatsAppWebhook(request, env, ctx) {
       const displayPhoneNumber = value?.metadata?.display_phone_number || '';
       const contacts = Array.isArray(value?.contacts) ? value.contacts : [];
       const messages = Array.isArray(value?.messages) ? value.messages : [];
+      const statuses = Array.isArray(value?.statuses) ? value.statuses : [];
+
+      for (const st of statuses) {
+        jobs.push(saveMessageStatus(env, st));
+      }
 
       for (const msg of messages) {
         const from = msg?.from;

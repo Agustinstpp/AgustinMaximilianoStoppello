@@ -12,6 +12,32 @@ let msgSearchQuery = '';
 let mobileReading = false;
 let mobileTab = 'chats'; // chats | send | stats (only active on <= 860px)
 let activeMessagesCache = [];
+let activeWindowInfo = null;
+
+function syncFullscreenBodyClass() {
+  const isMobile = window.matchMedia('(max-width: 860px)').matches;
+  const shouldHide = Boolean(isMobile && mobileReading && mobileTab === 'chats');
+  document.body.classList.toggle('wa-fullscreen-chat', shouldHide);
+}
+
+function renderDeliveryBadge(m) {
+  if (m.direction !== 'out') return '';
+  const st = String(m.delivery_status || '').toLowerCase();
+  if (st === 'read') {
+    return `<span style="color:#60a5fa;font-weight:700;" title="Leído">✓✓</span>`;
+  }
+  if (st === 'delivered') {
+    return `<span style="color:#a1a1aa;font-weight:700;" title="Entregado">✓✓</span>`;
+  }
+  if (st === 'sent' || st === 'accepted') {
+    return `<span style="color:#a1a1aa;" title="Aceptado por Meta (${st})">✓</span>`;
+  }
+  if (st === 'failed') {
+    const tip = m.delivery_error || 'Meta no pudo entregar este mensaje';
+    return `<span style="color:#f87171;font-weight:700;" title="${esc(tip)}">⚠ No entregado</span>`;
+  }
+  return '';
+}
 
 function normalizeIso(iso) {
   if (!iso) return '';
@@ -178,9 +204,10 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
               <strong style="display:inline-flex;align-items:center;gap:5px;color:${isOut ? '#86efac' : '#e2e8f0'};">
                 ${isOut ? `${icon('sparkles', 12)} Yvy Bot` : esc(m.sender_name || m.phone)}
               </strong>
-              <span>${esc(formatWaClock(m.created_at))}</span>
+              <span style="display:inline-flex;align-items:center;gap:4px;">${esc(formatWaClock(m.created_at))} ${renderDeliveryBadge(m)}</span>
             </div>
             <div style="font-size:13px;line-height:1.5;color:var(--os-text-1);word-break:break-word;">${formatWaBubbleText(m.body)}</div>
+            ${isOut && m.delivery_status === 'failed' ? `<div style="margin-top:6px;font-size:11px;color:#fca5a5;background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.3);border-radius:8px;padding:4px 8px;">⚠ Meta rechazó la entrega: ${esc(m.delivery_error || 'Ventana de 24h cerrada o número inválido')}</div>` : ''}
             <div class="wa-bubble-actions">
               <button type="button" class="os-btn os-btn-ghost os-btn-sm" data-wa-copy-msg="${idx}" style="padding:1px 7px;font-size:10.5px;">Copiar</button>
               <button type="button" class="os-btn os-btn-ghost os-btn-sm" data-wa-task-msg="${idx}" style="padding:1px 7px;font-size:10.5px;">${icon('checkSquare', 11)} Tarea</button>
@@ -256,6 +283,7 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
 
     document.getElementById('btn-wa-mobile-back')?.addEventListener('click', () => {
       mobileReading = false;
+      syncFullscreenBodyClass();
       document.getElementById('wa-spectator-grid')?.classList.remove('mobile-reading');
     });
     document.getElementById('btn-wa-copy-phone')?.addEventListener('click', () => {
@@ -287,6 +315,7 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
       });
       if (!isViewActive(viewToken)) return;
       activeMessagesCache = data?.messages || [];
+      activeWindowInfo = data?.window || null;
       renderMessagesListOnly(chatMeta);
     } catch (err) {
       if (!isViewActive(viewToken)) return;
@@ -298,9 +327,16 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
       if (chatMeta.is_group) {
         replyHost.innerHTML = `<div style="font-size:11.5px;color:var(--os-text-3);padding:4px 2px;">Chat grupal · Modo espectador</div>`;
       } else {
+        const windowBanner =
+          activeWindowInfo && !activeWindowInfo.windowOpen
+            ? `<div style="font-size:11px;color:#fcd34d;background:rgba(251,191,36,0.12);border:1px solid rgba(251,191,36,0.28);border-radius:9px;padding:5px 9px;margin-bottom:7px;line-height:1.35;">
+                 ⏳ Ventana de 24 h de Meta cerrada${activeWindowInfo.hoursSinceLastIn != null ? ` (último msg hace ${activeWindowInfo.hoursSinceLastIn} h)` : ''}. Para que llegue texto libre, la persona debe escribir primero al bot.
+               </div>`
+            : '';
         replyHost.innerHTML = `
+          ${windowBanner}
           <div style="display:flex;align-items:center;gap:8px;width:100%;">
-            <input type="text" class="os-input" id="wa-inline-reply-inp" placeholder="Responder por WhatsApp a ${esc(chatMeta.sender_name)} (+${esc(chatMeta.phone)})… (Enter para enviar)" style="flex:1;min-width:0;padding:8px 11px;font-size:13px;">
+            <input type="text" class="os-input" id="wa-inline-reply-inp" placeholder="Mensaje…" style="flex:1;min-width:0;padding:8px 11px;font-size:13px;">
             <button type="button" class="os-btn os-btn-accent os-btn-sm os-btn-pill" id="btn-wa-inline-send">${icon('send', 13)} Enviar</button>
           </div>
         `;
@@ -313,12 +349,16 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
             sendBtn,
             async () => {
               try {
-                await api('/api/admin/whatsapp/send', {
+                const res = await api('/api/admin/whatsapp/send', {
                   method: 'POST',
                   body: { phone: chatMeta.phone, chatKey: chatMeta.chat_key, message: text },
                 });
                 inp.value = '';
-                toast(`Enviado a ${chatMeta.sender_name}`);
+                if (res?.warning) {
+                  toast(res.warning, 'err');
+                } else {
+                  toast(`Enviado a ${chatMeta.sender_name}`);
+                }
                 await refreshAll({ silent: true });
               } catch (err) {
                 toast(err?.message || 'No se pudo enviar el mensaje por WhatsApp', 'err');
@@ -625,7 +665,11 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
               mobileTab = 'chats';
               mobileReading = true;
             }
-            toast(`Mensaje enviado por WhatsApp a +${res?.phone || phone}`);
+            if (res?.warning) {
+              toast(res.warning, 'err');
+            } else {
+              toast(`Mensaje enviado por WhatsApp a +${res?.phone || phone}`);
+            }
             await refreshAll({ silent: true });
           } catch (err) {
             toast(err?.message || 'No se pudo enviar el mensaje por WhatsApp', 'err');
@@ -699,6 +743,7 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
     if (selectedChatKey) {
       loadMessages(selectedChatKey);
     }
+    syncFullscreenBodyClass();
   }
 
   async function refreshAll({ silent = false } = {}) {
@@ -724,6 +769,7 @@ export async function renderWhatsAppMonitorView(container, topbarRight) {
   registerViewCleanup(() => {
     clearInterval(autoRefreshTimer);
     autoRefreshTimer = null;
+    document.body.classList.remove('wa-fullscreen-chat');
   }, viewToken);
 
   await refreshAll({ silent: false });

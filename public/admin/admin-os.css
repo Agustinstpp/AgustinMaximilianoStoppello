@@ -9943,10 +9943,19 @@ a { color: var(--os-accent); text-decoration: none; }
     display: none !important;
   }
 
+  /* Hide floating mobile bottom nav while inside a full-screen WhatsApp chat */
+  body.wa-fullscreen-chat .os-bottom-nav {
+    display: none !important;
+  }
+
   .wa-spectator-grid {
     grid-template-columns: 1fr;
     height: calc(100dvh - var(--os-topbar-h) - 102px - env(safe-area-inset-bottom));
     min-height: 360px;
+  }
+
+  #wa-chats-list {
+    padding-bottom: calc(92px + env(safe-area-inset-bottom));
   }
 
   .wa-chats-pane {
@@ -9977,7 +9986,7 @@ a { color: var(--os-accent); text-decoration: none; }
     display: flex;
     position: fixed;
     inset: 0;
-    z-index: 120;
+    z-index: 1100;
     width: 100vw;
     height: 100dvh;
     background: #0b0e10;
