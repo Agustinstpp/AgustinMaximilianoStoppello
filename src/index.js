@@ -178,7 +178,7 @@ import {
   handleListGithubMentions,
   runDueYvyRoutines,
 } from './yvy-superbot.js';
-import { handleGithubYvyMention } from './github-yvy.js';
+import { handleGithubYvyMention, runStalePrAutoReviewBackup } from './github-yvy.js';
 
 const APP_VERSION = '3.7.0';
 
@@ -2011,6 +2011,7 @@ export default {
         syncSubscriptionPrices(env, { force: false }).catch((err) => console.error('Cron Subs Sync error:', err)),
         dispatchQueuedTelegramNotice(env).catch((err) => console.error('Cron TG notice error:', err)),
         runDueYvyRoutines(env).catch((err) => console.error('Cron Yvy Routines error:', err)),
+        runStalePrAutoReviewBackup(env).catch((err) => console.error('Cron PR Auto-Review backup error:', err)),
       ])
     );
   },

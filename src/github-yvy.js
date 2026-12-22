@@ -22,6 +22,239 @@ import { sendTelegramReport } from './telegram.js';
 
 export const YVY_MENTION_REGEX = /(^|[\s(>,;:])@(yvy|ivi|yvyia|yvy-bot|yvy_bot)\b/i;
 const YVY_REPLY_MARKER = '<!-- yvy-autonomous-reply -->';
+const PR_BACKUP_SWEEP_KV_KEY = 'yvy_pr_backup_last_sweep_at';
+const PR_BACKUP_SWEEP_INTERVAL_MS = 60 * 60 * 1000; // 1 hour (never every 5 min)
+const PR_MAX_AUTO_ATTEMPTS = 3;
+
+let prAutoSchemaReadyPromise = null;
+
+function isSelfYvyWorkflowName(name = '') {
+  return /^(yvy pr gatekeeper|yvy autonomous reply)/i.test(String(name).trim());
+}
+
+async function ensurePrAutoReviewSchema(env) {
+  if (!env?.DB) return;
+  if (!prAutoSchemaReadyPromise) {
+    prAutoSchemaReadyPromise = env.DB.batch([
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS yvy_pr_auto_reviews (
+        repo TEXT NOT NULL,
+        pr_number INTEGER NOT NULL,
+        head_sha TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'ci_auto',
+        status TEXT NOT NULL DEFAULT 'pending',
+        result_status TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL DEFAULT '',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (repo, pr_number, head_sha)
+      )`),
+      env.DB.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_yvy_pr_auto_reviews_status ON yvy_pr_auto_reviews (status, updated_at)`
+      ),
+    ]).catch((err) => {
+      prAutoSchemaReadyPromise = null;
+      throw err;
+    });
+  }
+  await prAutoSchemaReadyPromise;
+}
+
+async function recordManualMentionClaim(env, repo, prNumber, headSha, { status = 'manual_skipped', resultStatus = '', summary = '' } = {}) {
+  if (!env?.DB || !repo || !prNumber || !headSha) return;
+  try {
+    await ensurePrAutoReviewSchema(env);
+    await env.DB.prepare(
+      `INSERT INTO yvy_pr_auto_reviews (repo, pr_number, head_sha, source, status, result_status, summary, updated_at)
+       VALUES (?, ?, ?, 'manual_mention', ?, ?, ?, datetime('now'))
+       ON CONFLICT(repo, pr_number, head_sha) DO UPDATE SET
+         source = 'manual_mention',
+         status = excluded.status,
+         result_status = CASE WHEN excluded.result_status <> '' THEN excluded.result_status ELSE yvy_pr_auto_reviews.result_status END,
+         summary = CASE WHEN excluded.summary <> '' THEN excluded.summary ELSE yvy_pr_auto_reviews.summary END,
+         updated_at = datetime('now')`
+    )
+      .bind(repo, Number(prNumber), String(headSha), status, String(resultStatus || ''), String(summary || '').slice(0, 500))
+      .run();
+  } catch (err) {
+    console.error('recordManualMentionClaim error:', err);
+  }
+}
+
+async function hasManualMentionInDb(env, repo, prNumber) {
+  if (!env?.DB || !repo || !prNumber) return false;
+  try {
+    const row = await env.DB.prepare(
+      `SELECT 1 AS found FROM yvy_github_mentions
+       WHERE repo = ? AND issue_number = ?
+         AND created_at >= datetime('now', '-24 hours')
+       LIMIT 1`
+    )
+      .bind(repo, Number(prNumber))
+      .first();
+    return Boolean(row?.found);
+  } catch {
+    return false;
+  }
+}
+
+async function upsertPendingPrEvent(env, repo, prNumber, headSha) {
+  if (!env?.DB || !repo || !prNumber || !headSha) return;
+  try {
+    await ensurePrAutoReviewSchema(env);
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO yvy_pr_auto_reviews (repo, pr_number, head_sha, source, status)
+       VALUES (?, ?, ?, 'pr_event', 'pending')`
+    )
+      .bind(repo, Number(prNumber), String(headSha))
+      .run();
+  } catch (err) {
+    console.error('upsertPendingPrEvent error:', err);
+  }
+}
+
+async function claimAutoPrReviewSlot(env, repo, prNumber, headSha) {
+  if (!env?.DB || !repo || !prNumber || !headSha) return false;
+  await ensurePrAutoReviewSchema(env);
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO yvy_pr_auto_reviews (repo, pr_number, head_sha, source, status)
+     VALUES (?, ?, ?, 'ci_auto', 'pending')`
+  )
+    .bind(repo, Number(prNumber), String(headSha))
+    .run();
+
+  const res = await env.DB.prepare(
+    `UPDATE yvy_pr_auto_reviews
+     SET status = 'processing',
+         source = 'ci_auto',
+         attempts = attempts + 1,
+         updated_at = datetime('now')
+     WHERE repo = ? AND pr_number = ? AND head_sha = ?
+       AND attempts < ?
+       AND (
+         status IN ('pending', 'failed')
+         OR (status = 'processing' AND updated_at <= datetime('now', '-10 minutes'))
+       )`
+  )
+    .bind(repo, Number(prNumber), String(headSha), PR_MAX_AUTO_ATTEMPTS)
+    .run();
+
+  return Number(res?.meta?.changes || 0) === 1;
+}
+
+async function finishAutoPrReviewSlot(env, repo, prNumber, headSha, { status = 'done', resultStatus = '', summary = '', lastError = '' } = {}) {
+  if (!env?.DB || !repo || !prNumber || !headSha) return;
+  try {
+    await ensurePrAutoReviewSchema(env);
+    await env.DB.prepare(
+      `UPDATE yvy_pr_auto_reviews
+       SET status = ?,
+           result_status = ?,
+           summary = ?,
+           last_error = ?,
+           updated_at = datetime('now')
+       WHERE repo = ? AND pr_number = ? AND head_sha = ?`
+    )
+      .bind(
+        status,
+        String(resultStatus || ''),
+        String(summary || '').slice(0, 500),
+        String(lastError || '').slice(0, 500),
+        repo,
+        Number(prNumber),
+        String(headSha)
+      )
+      .run();
+  } catch (err) {
+    console.error('finishAutoPrReviewSlot error:', err);
+  }
+}
+
+function extractCiWebhookContext(ghEvent, payload) {
+  const repo = String(payload?.repository?.full_name || '').trim();
+  const action = String(payload?.action || '').trim();
+  if (!repo) return null;
+
+  if (ghEvent === 'workflow_run' && action === 'completed') {
+    const wr = payload?.workflow_run || {};
+    if (isSelfYvyWorkflowName(wr.name)) return null;
+    const prNumbers = (Array.isArray(wr.pull_requests) ? wr.pull_requests : [])
+      .map((p) => Number(p?.number || 0))
+      .filter(Boolean);
+    return {
+      type: 'ci_completed',
+      event: 'workflow_run',
+      repo,
+      headSha: String(wr.head_sha || '').trim(),
+      prNumbers,
+    };
+  }
+
+  if (ghEvent === 'check_suite' && action === 'completed') {
+    const cs = payload?.check_suite || {};
+    const prNumbers = (Array.isArray(cs.pull_requests) ? cs.pull_requests : [])
+      .map((p) => Number(p?.number || 0))
+      .filter(Boolean);
+    return {
+      type: 'ci_completed',
+      event: 'check_suite',
+      repo,
+      headSha: String(cs.head_sha || '').trim(),
+      prNumbers,
+    };
+  }
+
+  if (ghEvent === 'check_run' && action === 'completed') {
+    const cr = payload?.check_run || {};
+    if (isSelfYvyWorkflowName(cr.name)) return null;
+    const prNumbers = (Array.isArray(cr.pull_requests) ? cr.pull_requests : [])
+      .map((p) => Number(p?.number || 0))
+      .filter(Boolean);
+    return {
+      type: 'ci_completed',
+      event: 'check_run',
+      repo,
+      headSha: String(cr.head_sha || '').trim(),
+      prNumbers,
+    };
+  }
+
+  if (ghEvent === 'pull_request' && ['opened', 'synchronize', 'reopened', 'ready_for_review'].includes(action)) {
+    const pr = payload?.pull_request || {};
+    const prNumber = Number(pr.number || 0);
+    const headSha = String(pr.head?.sha || '').trim();
+    if (!prNumber || !headSha || pr.draft) return null;
+    return {
+      type: 'pr_lifecycle',
+      event: `pull_request.${action}`,
+      repo,
+      headSha,
+      prNumbers: [prNumber],
+      body: String(pr.body || ''),
+    };
+  }
+
+  return null;
+}
+
+async function resolvePrNumbersForSha(env, repo, headSha) {
+  if (!repo || !headSha) return [];
+  const scopedEnv = withGithubAccount(env, 'bot');
+  const tokens = getTokens(scopedEnv);
+  if (!tokens.length) return [];
+  try {
+    const prs = await ghFetchWithToken(tokens[0], `/repos/${repo}/commits/${encodeURIComponent(headSha)}/pulls`);
+    if (Array.isArray(prs)) {
+      return prs
+        .filter((p) => p && p.state === 'open' && Number(p.number || 0) > 0)
+        .map((p) => Number(p.number));
+    }
+  } catch {
+    // Non-fatal
+  }
+  return [];
+}
 
 function isExplicitNoMergeRequest(text) {
   const s = String(text || '');
@@ -229,6 +462,389 @@ async function postCommentToGithub(env, repo, issueNumber, bodyMarkdown) {
   }
 }
 
+export async function maybeRunAutoPrReview(env, repo, prNumber, { expectedHeadSha = '', triggerEvent = 'ci_auto' } = {}) {
+  if (!env?.DB || !repo || !prNumber) return { ok: true, skipped: true, reason: 'missing_params' };
+  await ensureSuperbotSchema(env);
+  await ensurePrAutoReviewSchema(env);
+
+  // 1. Check existing tracking row for this SHA if we already know it
+  if (expectedHeadSha) {
+    const existing = await env.DB.prepare(
+      `SELECT status, source, updated_at, attempts FROM yvy_pr_auto_reviews
+       WHERE repo = ? AND pr_number = ? AND head_sha = ?`
+    )
+      .bind(repo, Number(prNumber), String(expectedHeadSha))
+      .first();
+
+    if (existing) {
+      if (existing.status === 'manual_skipped' || existing.source === 'manual_mention') {
+        return { ok: true, skipped: true, reason: 'manual_request_exists' };
+      }
+      if (existing.status === 'done') {
+        return { ok: true, skipped: true, reason: 'already_processed' };
+      }
+      if (Number(existing.attempts || 0) >= PR_MAX_AUTO_ATTEMPTS) {
+        return { ok: true, skipped: true, reason: 'max_attempts_reached' };
+      }
+    }
+  }
+
+  // 2. If anyone already requested a manual @Yvy review on this PR recently, do NOT run automatically
+  if (await hasManualMentionInDb(env, repo, prNumber)) {
+    if (expectedHeadSha) {
+      await recordManualMentionClaim(env, repo, prNumber, expectedHeadSha, {
+        status: 'manual_skipped',
+        summary: 'Omitido: ya existe solicitud manual (@Yvy)',
+      });
+    }
+    return { ok: true, skipped: true, reason: 'manual_request_exists' };
+  }
+
+  const scopedEnv = withGithubAccount(env, 'bot');
+  let prReviewCtx = null;
+  try {
+    prReviewCtx = await getPullRequestReviewContext(scopedEnv, repo, prNumber);
+  } catch (err) {
+    console.error('maybeRunAutoPrReview context error:', err);
+    return { ok: false, skipped: true, reason: 'context_fetch_error', error: err.message };
+  }
+
+  if (!prReviewCtx?.pr) {
+    return { ok: true, skipped: true, reason: 'pr_not_found' };
+  }
+
+  const { pr, files, ciStatus, passedChecks, failedChecks, failedCheckDetails, pendingChecks, hasConflicts, mergeableUnknown, isBehind, awaitingChecks, alreadyReviewedSha, hasManualYvyMention, policyIssues } = prReviewCtx;
+  const headSha = String(pr.headSha || expectedHeadSha || '').trim();
+  if (!headSha) return { ok: true, skipped: true, reason: 'missing_head_sha' };
+
+  // Ignore outdated commits
+  if (expectedHeadSha && pr.headSha && pr.headSha !== expectedHeadSha) {
+    return { ok: true, skipped: true, reason: 'outdated_sha' };
+  }
+
+  // If manual @Yvy mention is present in GitHub PR comments/body, defer to manual flow
+  if (hasManualYvyMention || YVY_MENTION_REGEX.test(pr.body || '')) {
+    await recordManualMentionClaim(env, repo, pr.number, headSha, {
+      status: 'manual_skipped',
+      summary: 'Omitido: ya existe mención manual @Yvy en el PR',
+    });
+    return { ok: true, skipped: true, reason: 'manual_request_exists' };
+  }
+
+  // Silent skip for merged, closed, or draft PRs (no comments, no Telegram spam)
+  if (pr.merged || (pr.state && pr.state !== 'open')) {
+    await upsertPendingPrEvent(env, repo, pr.number, headSha);
+    await finishAutoPrReviewSlot(env, repo, pr.number, headSha, {
+      status: 'done',
+      resultStatus: pr.merged ? 'already_merged' : 'closed',
+      summary: pr.merged ? 'PR ya mergeado' : 'PR cerrado',
+    });
+    return { ok: true, skipped: true, reason: pr.merged ? 'already_merged' : 'closed' };
+  }
+
+  if (pr.draft) {
+    return { ok: true, skipped: true, reason: 'draft' };
+  }
+
+  // Never overwrite an already-posted review for this exact commit SHA
+  if (alreadyReviewedSha) {
+    await upsertPendingPrEvent(env, repo, pr.number, headSha);
+    await finishAutoPrReviewSlot(env, repo, pr.number, headSha, {
+      status: 'done',
+      resultStatus: 'already_reviewed',
+      summary: 'Ya revisado para este SHA',
+    });
+    return { ok: true, skipped: true, reason: 'already_reviewed_sha' };
+  }
+
+  // Strict CI gate: if CI is still pending/none or mergeability unknown, stay silent and keep pending row
+  if (awaitingChecks) {
+    await upsertPendingPrEvent(env, repo, pr.number, headSha);
+    return { ok: true, skipped: true, reason: 'awaiting_ci', ciStatus, mergeableUnknown };
+  }
+
+  // Atomic lock claim in D1 so concurrent CI webhooks never send duplicate comments/reports
+  const claimed = await claimAutoPrReviewSlot(env, repo, pr.number, headSha);
+  if (!claimed) {
+    return { ok: true, skipped: true, reason: 'already_claimed_or_done' };
+  }
+
+  try {
+    const bot = await getYvyBot(env, 'dev');
+    const superbotOverlay = await buildSuperbotPromptOverlay(env, bot.id);
+    const threadCtx = await fetchExtraGithubThreadContext(env, repo, pr.number, true);
+    const preferredModel =
+      bot.model && !String(bot.model).startsWith('gemini:')
+        ? bot.model
+        : '@cf/qwen/qwen2.5-coder-32b-instruct';
+
+    const hardBlockers = [];
+    if (hasConflicts) hardBlockers.push('El PR tiene conflictos de merge con la rama base.');
+    if (isBehind) hardBlockers.push(`La rama está desactualizada respecto de \`${pr.baseRef}\` (estado: behind).`);
+    if (mergeableUnknown) hardBlockers.push('GitHub todavía no confirmó el estado de mergeabilidad del PR.');
+    if (ciStatus === 'fail') {
+      hardBlockers.push(
+        failedChecks.length
+          ? `Checks obligatorios fallidos: ${failedChecks.join(', ')}.`
+          : 'Hay checks de CI fallidos.'
+      );
+    } else if (ciStatus !== 'pass') {
+      hardBlockers.push(`Los checks de CI/deploy no finalizaron en verde (estado: ${ciStatus}).`);
+    }
+    for (const issue of policyIssues) hardBlockers.push(issue);
+
+    let diffBudget = 10000;
+    const fileSnippets = [];
+    for (const f of files) {
+      if (diffBudget <= 0) break;
+      const header = `### ${f.filename} (${f.status}, +${f.additions}/-${f.deletions})`;
+      const patch = f.patch ? f.patch.slice(0, Math.min(2200, diffBudget)) : '[sin diff textual / binario]';
+      diffBudget -= patch.length;
+      fileSnippets.push(`${header}\n\`\`\`diff\n${patch}\n\`\`\``);
+    }
+
+    const ciDetailsBlock = failedCheckDetails?.length
+      ? `\n--- DETALLE DE ERRORES DE CI ---\n${failedCheckDetails.join('\n\n')}`
+      : '';
+
+    const reviewSystemPrompt = [
+      superbotOverlay,
+      `=== MODO REVISIÓN AUTOMÁTICA AL FINALIZAR CI ===`,
+      `Acaba de finalizar el CI del Pull Request #${pr.number} de **${repo}** (sin solicitud manual previa).`,
+      `Hacé el control técnico real y **si está bien sin bloqueantes, aprobá, mergealo vos misma y eliminá la rama**.`,
+      `Respondé usando EXACTAMENTE estas 2 etiquetas:`,
+      `<DECISION>APPROVE_AND_MERGE | REQUEST_CHANGES</DECISION>`,
+      `<COMMENT>`,
+      `(Tu comentario final en Markdown listo para GitHub)`,
+      `</COMMENT>`,
+      `Reglas obligatorias:`,
+      `1. Arrancá <COMMENT> saludando directamente a @${pr.author} de forma clara, técnica y concisa en español.`,
+      `2. NO inventes archivos ni resultados de tests que no viste. Revisá el diff real y el estado de CI.`,
+      `3. Si existe CUALQUIER bloqueante duro listado abajo, <DECISION> DEBE ser \`REQUEST_CHANGES\`.`,
+      `4. Si NO hay bloqueantes duros y el código está bien sin necesitar ajustes, <DECISION> DEBE ser \`APPROVE_AND_MERGE\`.`,
+      `5. **PROHIBIDO** escribir frases como "puedes proceder a mergear el PR", "podés mergear", "acción sugerida: mergear" o pedirle al usuario que haga el merge. VOS ejecutás el merge y borrás la rama automáticamente si aprobás.`,
+      `6. Si es \`APPROVE_AND_MERGE\`, cerrá el comentario con: "¡Aprobado y mergeado! La rama \`${pr.headRef}\` será eliminada para mantener el repo limpio. 🚀"`,
+      `7. Si es \`REQUEST_CHANGES\`, detallá los puntos concretos que faltan ajustar y cerrá indicando que todavía NO se mergeó hasta resolverlos.`,
+    ].join('\n\n');
+
+    const reviewUserPrompt = [
+      `Repositorio: ${repo}`,
+      `PR #${pr.number}: ${pr.title}`,
+      `Autor del PR: @${pr.author}`,
+      `Ramas: ${pr.headRef} -> ${pr.baseRef}`,
+      `Cambios: ${pr.changedFiles} archivos (+${pr.additions} / -${pr.deletions})`,
+      `Estado CI: ${ciStatus} (pasados: ${passedChecks.join(', ') || 'ninguno'} | fallidos: ${failedChecks.join(', ') || 'ninguno'} | pendientes: ${pendingChecks.join(', ') || 'ninguno'})`,
+      `Conflictos de merge: ${hasConflicts ? 'SÍ' : 'No'} | Desactualizada (behind): ${isBehind ? 'SÍ' : 'No'} | Draft: ${pr.draft ? 'SÍ' : 'No'}`,
+      `Bloqueantes duros detectados: ${hardBlockers.length ? hardBlockers.join(' | ') : 'Ninguno'}${ciDetailsBlock}`,
+      pr.body ? `Descripción del PR:\n${pr.body.slice(0, 2000)}` : '',
+      threadCtx ? `Contexto del hilo:\n${threadCtx.slice(0, 2000)}` : '',
+      `--- ARCHIVOS Y DIFF (${files.length} archivos) ---\n${fileSnippets.join('\n\n') || '(sin archivos)'}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    let completion = await runYvyCompletion(env, {
+      model: preferredModel,
+      systemPrompt: reviewSystemPrompt,
+      messages: [{ role: 'user', content: reviewUserPrompt }],
+      maxTokens: 2048,
+      forceDirectAi: true,
+      fallbackToWorkersAi: true,
+    });
+
+    if (!String(completion?.reply || '').trim() && preferredModel !== '@cf/meta/llama-3.3-70b-instruct-fp8-fast') {
+      completion = await runYvyCompletion(env, {
+        model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+        systemPrompt: reviewSystemPrompt,
+        messages: [{ role: 'user', content: reviewUserPrompt }],
+        maxTokens: 2048,
+        forceDirectAi: true,
+        fallbackToWorkersAi: true,
+      });
+    }
+
+    const { cleanReply } = await executeSuperbotActions(completion?.reply || '', env, { activeBotId: bot.id });
+    const parsed = parseTaggedPrReview(cleanReply);
+    let decision = parsed.decision === 'COMMENT_ONLY' ? 'REQUEST_CHANGES' : parsed.decision;
+    if (hardBlockers.length > 0) {
+      decision = 'REQUEST_CHANGES';
+    }
+
+    let coreReply = stripSuggestedMergeLines(parsed.comment);
+    if (!coreReply) {
+      coreReply =
+        decision === 'APPROVE_AND_MERGE'
+          ? `Hola @${pr.author}, finalizó el CI en verde y revisé el PR #${pr.number} (${pr.changedFiles} archivos, +${pr.additions}/-${pr.deletions}). No hay conflictos ni bloqueantes pendientes.\n\n¡Aprobado y mergeado! La rama \`${pr.headRef}\` será eliminada para mantener el repo limpio. 🚀`
+          : `Hola @${pr.author}, finalizó el CI y revisé el PR #${pr.number}, pero todavía no puedo mergearlo por los siguientes puntos:\n\n${hardBlockers.map((b, i) => `${i + 1}. ${b}`).join('\n') || '1. Revisar los ajustes señalados.'}\n\nApenas se resuelvan y vuelva a correr el CI, lo reviso nuevamente.`;
+    }
+
+    const reviewMarker = `\n<!-- yvy-pr-review:${headSha} -->`;
+    const formattedReview = `${coreReply}\n\n---\n<sub>🤖 Revisión automática al finalizar CI por **Yvy** (Smart Techs)</sub>${reviewMarker}\n${YVY_REPLY_MARKER}`;
+
+    let prActionStatus = 'none';
+    let prActionSummary = '';
+    let merged = false;
+    let branchDeleted = false;
+    let commentUrl = pr.htmlUrl;
+
+    if (decision === 'APPROVE_AND_MERGE' && hardBlockers.length === 0) {
+      try {
+        await submitPullRequestReview(scopedEnv, repo, pr.number, {
+          event: 'APPROVE',
+          body: formattedReview,
+        });
+      } catch (revErr) {
+        console.error('auto submitPullRequestReview (APPROVE) error:', revErr);
+        const ghRes = await postCommentToGithub(env, repo, pr.number, formattedReview);
+        if (ghRes.commentUrl) commentUrl = ghRes.commentUrl;
+      }
+
+      try {
+        await mergePullRequest(scopedEnv, repo, pr.number, {
+          commitTitle: `${pr.title} (#${pr.number})`,
+          mergeMethod: 'squash',
+          sha: headSha,
+        });
+        merged = true;
+        const isSameRepo = !pr.headRepoFullName || pr.headRepoFullName.toLowerCase() === repo.toLowerCase();
+        if (isSameRepo && pr.headRef && pr.headRef !== pr.baseRef) {
+          const delRes = await deleteGithubBranch(scopedEnv, repo, pr.headRef);
+          branchDeleted = Boolean(delRes?.deleted);
+          prActionSummary = branchDeleted
+            ? `Mergeado y rama \`${pr.headRef}\` eliminada`
+            : `Mergeado (no se pudo borrar rama \`${pr.headRef}\`: ${delRes?.error || delRes?.reason || 'error'})`;
+        } else {
+          prActionSummary = 'Mergeado';
+        }
+        prActionStatus = 'merged';
+      } catch (mergeErr) {
+        const errMsg = mergeErr?.message || 'error al ejecutar merge';
+        prActionStatus = 'merge_failed';
+        prActionSummary = `Aprobado pero falló el merge: ${errMsg}`;
+        await postCommentToGithub(
+          env,
+          repo,
+          pr.number,
+          `Hola @${pr.author}, aprobé la revisión automática del PR pero GitHub rechazó el merge:\n\n> \`${errMsg}\`\n\nRevisá conflictos o reglas de protección de rama para completar el cierre.\n\n---\n<sub>🤖 Revisión automática por **Yvy** (Smart Techs)</sub>\n${YVY_REPLY_MARKER}`
+        );
+      }
+    } else {
+      prActionStatus = 'changes_requested';
+      prActionSummary = hardBlockers[0] || 'Cambios solicitados (no mergeado)';
+      try {
+        await submitPullRequestReview(scopedEnv, repo, pr.number, {
+          event: 'REQUEST_CHANGES',
+          body: formattedReview,
+        });
+      } catch (revErr) {
+        console.error('auto submitPullRequestReview (REQUEST_CHANGES) error:', revErr);
+        const ghRes = await postCommentToGithub(env, repo, pr.number, formattedReview);
+        if (ghRes.commentUrl) commentUrl = ghRes.commentUrl;
+      }
+    }
+
+    await finishAutoPrReviewSlot(env, repo, pr.number, headSha, {
+      status: 'done',
+      resultStatus: prActionStatus,
+      summary: prActionSummary,
+    });
+
+    const replySnippet = coreReply.replace(/\s+/g, ' ').trim().slice(0, 500);
+    const tgReport = [
+      `🤖 **Reporte Yvy · CI Finalizado (Auto-PR)**`,
+      `📦 **Repo:** \`${repo}\``,
+      `🔖 **PR #${pr.number}:** ${pr.title}`,
+      `👤 **Autor:** @${pr.author}`,
+      `⚙️ **Disparador:** \`${triggerEvent}\``,
+      `⚡ **Acción PR:** ${prActionSummary}`,
+      ``,
+      `✅ **Resumen:**`,
+      replySnippet,
+      commentUrl ? `\n🔗 ${commentUrl}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    await sendTelegramReport(env, tgReport).catch((err) => {
+      console.error('Auto PR TG report error:', err);
+    });
+
+    return {
+      ok: true,
+      repo,
+      prNumber: pr.number,
+      headSha,
+      merged,
+      branchDeleted,
+      prActionStatus,
+      prActionSummary,
+      triggerEvent,
+    };
+  } catch (err) {
+    console.error('maybeRunAutoPrReview execution error:', err);
+    await finishAutoPrReviewSlot(env, repo, pr.number, headSha, {
+      status: 'failed',
+      lastError: err?.message || 'error',
+    });
+    return { ok: false, error: err?.message || 'error' };
+  }
+}
+
+export async function runStalePrAutoReviewBackup(env) {
+  if (!env?.DB) return { ok: true, skipped: true, reason: 'no_db' };
+  try {
+    await ensurePrAutoReviewSchema(env);
+    const kvRow = await env.DB.prepare(`SELECT value FROM system_kv WHERE key = ?`)
+      .bind(PR_BACKUP_SWEEP_KV_KEY)
+      .first()
+      .catch(() => null);
+    const lastMs = kvRow?.value ? Number(kvRow.value) || 0 : 0;
+    const nowMs = Date.now();
+
+    // Backup runs infrequently (at most once per hour), never every 5 minutes
+    if (lastMs && nowMs - lastMs < PR_BACKUP_SWEEP_INTERVAL_MS) {
+      return { ok: true, skipped: true, reason: 'throttled' };
+    }
+
+    await env.DB.prepare(
+      `INSERT INTO system_kv (key, value, updated_at)
+       VALUES (?, ?, datetime('now'))
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+    )
+      .bind(PR_BACKUP_SWEEP_KV_KEY, String(nowMs))
+      .run();
+
+    const rowsRes = await env.DB.prepare(
+      `SELECT repo, pr_number, head_sha, status
+       FROM yvy_pr_auto_reviews
+       WHERE attempts < ?
+         AND (
+           (status = 'pending' AND updated_at <= datetime('now', '-10 minutes'))
+           OR (status = 'processing' AND updated_at <= datetime('now', '-15 minutes'))
+           OR (status = 'failed' AND updated_at <= datetime('now', '-30 minutes'))
+         )
+       ORDER BY updated_at ASC
+       LIMIT 5`
+    )
+      .bind(PR_MAX_AUTO_ATTEMPTS)
+      .all();
+
+    const rows = Array.isArray(rowsRes?.results) ? rowsRes.results : [];
+    const results = [];
+    for (const row of rows) {
+      const res = await maybeRunAutoPrReview(env, row.repo, row.pr_number, {
+        expectedHeadSha: row.head_sha,
+        triggerEvent: 'backup_sweep',
+      });
+      results.push({ repo: row.repo, prNumber: row.pr_number, headSha: row.head_sha, ...res });
+    }
+    return { ok: true, checked: rows.length, results };
+  } catch (err) {
+    console.error('runStalePrAutoReviewBackup error:', err);
+    return { ok: false, error: err?.message || 'error' };
+  }
+}
+
 export async function handleGithubYvyMention(request, env, ctx) {
   const rawBody = await request.text();
   let payload = {};
@@ -255,6 +871,46 @@ export async function handleGithubYvyMention(request, env, ctx) {
   // Handle GitHub webhook ping
   if (ghEvent === 'ping') {
     return json({ ok: true, pong: true });
+  }
+
+  // Handle CI-completion & PR lifecycle events (auto-review only when NO manual @Yvy request exists)
+  if (ghEvent) {
+    const ciCtx = extractCiWebhookContext(ghEvent, payload);
+    if (ciCtx) {
+      const isManualMentionInPrBody =
+        ciCtx.type === 'pr_lifecycle' && YVY_MENTION_REGEX.test(ciCtx.body || '');
+
+      if (!isManualMentionInPrBody) {
+        const processCiEvent = async () => {
+          let prNumbers = ciCtx.prNumbers;
+          if (!prNumbers.length && ciCtx.headSha) {
+            prNumbers = await resolvePrNumbersForSha(env, ciCtx.repo, ciCtx.headSha);
+          }
+          if (!prNumbers.length) {
+            return { ok: true, skipped: true, reason: 'no_open_pr_for_event', event: ciCtx.event };
+          }
+          const results = [];
+          for (const prNum of prNumbers) {
+            if (ciCtx.type === 'pr_lifecycle' && ciCtx.headSha) {
+              await upsertPendingPrEvent(env, ciCtx.repo, prNum, ciCtx.headSha);
+            }
+            const res = await maybeRunAutoPrReview(env, ciCtx.repo, prNum, {
+              expectedHeadSha: ciCtx.headSha,
+              triggerEvent: ciCtx.event,
+            });
+            results.push({ prNumber: prNum, ...res });
+          }
+          return { ok: true, event: ciCtx.event, results };
+        };
+
+        if (ctx?.waitUntil) {
+          ctx.waitUntil(processCiEvent());
+          return json({ ok: true, accepted: true, async: true, event: ciCtx.event });
+        }
+        const ciResult = await processCiEvent();
+        return json(ciResult);
+      }
+    }
   }
 
   let mentionCtx = null;
@@ -350,6 +1006,14 @@ export async function handleGithubYvyMention(request, env, ctx) {
       } = prReviewCtx;
 
       reviewMarker = pr.headSha ? `\n<!-- yvy-pr-review:${pr.headSha} -->` : '';
+
+      // Mark this PR/SHA as handled by a manual @Yvy mention so CI auto-review will NOT duplicate it
+      if (pr.headSha) {
+        await recordManualMentionClaim(env, mentionCtx.repo, pr.number, pr.headSha, {
+          status: 'manual_skipped',
+          summary: `Solicitud manual de @${mentionCtx.author}`,
+        });
+      }
 
       if (pr.merged) {
         coreReply = `Hola @${mentionCtx.author}, este PR (#${pr.number}) **ya estaba mergeado** en \`${pr.baseRef}\`, así que no hace falta volver a fusionarlo.`;

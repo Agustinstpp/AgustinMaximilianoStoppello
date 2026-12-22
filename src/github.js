@@ -1985,6 +1985,14 @@ export async function getPullRequestReviewContext(env, repo, prNumber) {
   ];
   const alreadyReviewedSha = Boolean(marker && allBodies.some((b) => b.includes(marker)));
 
+  const manualMentionRe = /(^|[\s(>,;:])@(yvy|ivi|yvyia|yvy-bot|yvy_bot)\b/i;
+  const hasManualYvyMention = (Array.isArray(commentsRaw) ? commentsRaw : []).some((c) => {
+    const type = String(c?.user?.type || '');
+    const body = String(c?.body || '');
+    if (type === 'Bot' || body.includes('<!-- yvy-autonomous-reply -->')) return false;
+    return manualMentionRe.test(body);
+  });
+
   // Deterministic policy checks (especially for PeakSocial)
   const policyIssues = [];
   for (const f of files) {
@@ -2039,6 +2047,7 @@ export async function getPullRequestReviewContext(env, repo, prNumber) {
     isBehind,
     awaitingChecks,
     alreadyReviewedSha,
+    hasManualYvyMention,
     policyIssues,
   };
 }
