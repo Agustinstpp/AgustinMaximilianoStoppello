@@ -2014,6 +2014,8 @@ export async function getPullRequestReviewContext(env, repo, prNumber) {
       body: String(pr.body || ''),
       author: pr.user?.login || 'autor',
       htmlUrl: pr.html_url || '',
+      state: pr.state || 'open',
+      merged: Boolean(pr.merged),
       draft: Boolean(pr.draft),
       baseRef: pr.base?.ref || 'main',
       headRef: pr.head?.ref || '',
