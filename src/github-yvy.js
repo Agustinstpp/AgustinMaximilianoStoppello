@@ -299,9 +299,129 @@ function stripSuggestedMergeLines(markdown) {
     ) {
       return false;
     }
+    // Remove premature/unverified claims that merge or branch deletion already happened or will happen
+    if (
+      /(¡?\s*aprobado\s+y\s+mergeado|ya\s+(lo\s+)?(merge[eé]|fusion[eé]|elimin[eé]|borr[eé])|la\s+rama\b.*\b(ser[aá]|fue)\s+eliminada|elimin(ar[eé]|o)\s+la\s+rama|borr(ar[eé]|o)\s+la\s+rama)/i.test(
+        trimmed
+      )
+    ) {
+      return false;
+    }
     return true;
   });
   return filtered.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+async function executeVerifiedPrApproveAndMerge(
+  env,
+  scopedEnv,
+  repo,
+  pr,
+  { coreReply, reviewFooter, reviewMarker, fallbackAuthor }
+) {
+  let merged = false;
+  let branchDeleted = false;
+  let branchError = '';
+  let mergeErrMsg = '';
+  let approvedReviewPosted = false;
+  let posted = false;
+  let commentUrl = pr.htmlUrl || '';
+
+  const attemptMerge = () =>
+    mergePullRequest(scopedEnv, repo, pr.number, {
+      commitTitle: `${pr.title} (#${pr.number})`,
+      mergeMethod: 'squash',
+      sha: pr.headSha,
+    });
+
+  // 1. Try merging FIRST so we never post a fake "aprobado y mergeado" comment when merge fails
+  try {
+    await attemptMerge();
+    merged = true;
+  } catch (firstErr) {
+    const firstMsg = String(firstErr?.message || 'error al ejecutar merge');
+    const needsApproval =
+      firstErr?.status === 405 || /\b(review|approv|protected|required)\b/i.test(firstMsg);
+
+    if (needsApproval) {
+      // Submit a neutral technical approval (NO merge/branch-deletion claims!) then retry merge once
+      try {
+        await submitPullRequestReview(scopedEnv, repo, pr.number, {
+          event: 'APPROVE',
+          body: `${coreReply}\n\n**Estado:** Aprobado por control técnico.\n\n---\n<sub>🤖 ${reviewFooter}</sub>${reviewMarker}\n${YVY_REPLY_MARKER}`,
+        });
+        approvedReviewPosted = true;
+        posted = true;
+      } catch (revErr) {
+        console.error('submitPullRequestReview (APPROVE) error:', revErr);
+      }
+
+      try {
+        await attemptMerge();
+        merged = true;
+      } catch (retryErr) {
+        mergeErrMsg = String(retryErr?.message || firstMsg);
+      }
+    } else {
+      mergeErrMsg = firstMsg;
+    }
+  }
+
+  // 2. Only delete branch if merge ACTUALLY succeeded
+  const isSameRepo = !pr.headRepoFullName || pr.headRepoFullName.toLowerCase() === repo.toLowerCase();
+  if (merged && isSameRepo && pr.headRef && pr.headRef !== pr.baseRef) {
+    const delRes = await deleteGithubBranch(scopedEnv, repo, pr.headRef);
+    branchDeleted = Boolean(delRes?.deleted);
+    if (!branchDeleted) {
+      branchError = String(delRes?.error || delRes?.reason || 'error');
+    }
+  }
+
+  // 3. Build 100% factual outcome status line
+  let prActionStatus = 'merge_failed';
+  let prActionSummary = '';
+  let verifiedLine = '';
+
+  if (merged) {
+    prActionStatus = 'merged';
+    if (isSameRepo && pr.headRef && pr.headRef !== pr.baseRef) {
+      if (branchDeleted) {
+        prActionSummary = `Mergeado y rama \`${pr.headRef}\` eliminada`;
+        verifiedLine = `**Acción verificada:** ✅ PR mergeado en \`${pr.baseRef}\` y rama \`${pr.headRef}\` eliminada.`;
+      } else {
+        prActionSummary = `Mergeado (no se pudo borrar rama \`${pr.headRef}\`: ${branchError})`;
+        verifiedLine = `**Acción verificada:** ✅ PR mergeado en \`${pr.baseRef}\`. ⚠️ No se pudo eliminar la rama \`${pr.headRef}\` (\`${branchError}\`).`;
+      }
+    } else {
+      prActionSummary = `Mergeado en \`${pr.baseRef}\``;
+      verifiedLine = `**Acción verificada:** ✅ PR mergeado en \`${pr.baseRef}\`.`;
+    }
+  } else {
+    prActionStatus = 'merge_failed';
+    prActionSummary = approvedReviewPosted
+      ? `Aprobado pero NO mergeado: ${mergeErrMsg}`
+      : `NO se pudo mergear: ${mergeErrMsg}`;
+    verifiedLine = `**Acción verificada:** ❌ NO se mergeó el PR (\`${mergeErrMsg}\`). La rama \`${pr.headRef}\` no fue eliminada.`;
+  }
+
+  // 4. Post the verified result (single comment in the normal path)
+  const finalBody = approvedReviewPosted
+    ? `Hola @${fallbackAuthor || pr.author}, actualización real sobre el merge:\n\n${verifiedLine}\n\n---\n<sub>🤖 ${reviewFooter}</sub>\n${YVY_REPLY_MARKER}`
+    : `${coreReply}\n\n${verifiedLine}\n\n---\n<sub>🤖 ${reviewFooter}</sub>${reviewMarker}\n${YVY_REPLY_MARKER}`;
+
+  const ghRes = await postCommentToGithub(env, repo, pr.number, finalBody);
+  if (ghRes.posted) posted = true;
+  if (ghRes.commentUrl) commentUrl = ghRes.commentUrl;
+
+  return {
+    merged,
+    branchDeleted,
+    prActionStatus,
+    prActionSummary,
+    posted,
+    commentUrl,
+    finalBody,
+  };
 }
 
 function json(data, status = 200) {
@@ -622,9 +742,9 @@ export async function maybeRunAutoPrReview(env, repo, prNumber, { expectedHeadSh
       `2. NO inventes archivos ni resultados de tests que no viste. Revisá el diff real y el estado de CI.`,
       `3. Si existe CUALQUIER bloqueante duro listado abajo, <DECISION> DEBE ser \`REQUEST_CHANGES\`.`,
       `4. Si NO hay bloqueantes duros y el código está bien sin necesitar ajustes, <DECISION> DEBE ser \`APPROVE_AND_MERGE\`.`,
-      `5. **PROHIBIDO** escribir frases como "puedes proceder a mergear el PR", "podés mergear", "acción sugerida: mergear" o pedirle al usuario que haga el merge. VOS ejecutás el merge y borrás la rama automáticamente si aprobás.`,
-      `6. Si es \`APPROVE_AND_MERGE\`, cerrá el comentario con: "¡Aprobado y mergeado! La rama \`${pr.headRef}\` será eliminada para mantener el repo limpio. 🚀"`,
-      `7. Si es \`REQUEST_CHANGES\`, detallá los puntos concretos que faltan ajustar y cerrá indicando que todavía NO se mergeó hasta resolverlos.`,
+      `5. **PROHIBIDO** escribir frases como "puedes proceder a mergear el PR", "podés mergear", "acción sugerida: mergear" o pedirle al usuario que haga el merge.`,
+      `6. **PROHIBIDO** afirmar que ya mergeaste, aprobaste, eliminaste la rama, editaste código o ejecutaste tests. Escribí únicamente tu análisis técnico real; el sistema ejecutará la acción y agregará el resultado verificado real al final.`,
+      `7. Si es \`REQUEST_CHANGES\`, detallá los puntos concretos que faltan ajustar.`,
     ].join('\n\n');
 
     const reviewUserPrompt = [
@@ -674,12 +794,13 @@ export async function maybeRunAutoPrReview(env, repo, prNumber, { expectedHeadSh
     if (!coreReply) {
       coreReply =
         decision === 'APPROVE_AND_MERGE'
-          ? `Hola @${pr.author}, finalizó el CI en verde y revisé el PR #${pr.number} (${pr.changedFiles} archivos, +${pr.additions}/-${pr.deletions}). No hay conflictos ni bloqueantes pendientes.\n\n¡Aprobado y mergeado! La rama \`${pr.headRef}\` será eliminada para mantener el repo limpio. 🚀`
+          ? `Hola @${pr.author}, finalizó el CI en verde y revisé el PR #${pr.number} (${pr.changedFiles} archivos, +${pr.additions}/-${pr.deletions}). No hay conflictos ni bloqueantes pendientes.`
           : `Hola @${pr.author}, finalizó el CI y revisé el PR #${pr.number}, pero todavía no puedo mergearlo por los siguientes puntos:\n\n${hardBlockers.map((b, i) => `${i + 1}. ${b}`).join('\n') || '1. Revisar los ajustes señalados.'}\n\nApenas se resuelvan y vuelva a correr el CI, lo reviso nuevamente.`;
     }
 
     const reviewMarker = `\n<!-- yvy-pr-review:${headSha} -->`;
-    const formattedReview = `${coreReply}\n\n---\n<sub>🤖 Revisión automática al finalizar CI por **Yvy** (Smart Techs)</sub>${reviewMarker}\n${YVY_REPLY_MARKER}`;
+    const reviewFooter = 'Revisión automática al finalizar CI por **Yvy** (Smart Techs)';
+    const formattedReview = `${coreReply}\n\n---\n<sub>🤖 ${reviewFooter}</sub>${reviewMarker}\n${YVY_REPLY_MARKER}`;
 
     let prActionStatus = 'none';
     let prActionSummary = '';
@@ -688,46 +809,17 @@ export async function maybeRunAutoPrReview(env, repo, prNumber, { expectedHeadSh
     let commentUrl = pr.htmlUrl;
 
     if (decision === 'APPROVE_AND_MERGE' && hardBlockers.length === 0) {
-      try {
-        await submitPullRequestReview(scopedEnv, repo, pr.number, {
-          event: 'APPROVE',
-          body: formattedReview,
-        });
-      } catch (revErr) {
-        console.error('auto submitPullRequestReview (APPROVE) error:', revErr);
-        const ghRes = await postCommentToGithub(env, repo, pr.number, formattedReview);
-        if (ghRes.commentUrl) commentUrl = ghRes.commentUrl;
-      }
-
-      try {
-        await mergePullRequest(scopedEnv, repo, pr.number, {
-          commitTitle: `${pr.title} (#${pr.number})`,
-          mergeMethod: 'squash',
-          sha: headSha,
-        });
-        merged = true;
-        const isSameRepo = !pr.headRepoFullName || pr.headRepoFullName.toLowerCase() === repo.toLowerCase();
-        if (isSameRepo && pr.headRef && pr.headRef !== pr.baseRef) {
-          const delRes = await deleteGithubBranch(scopedEnv, repo, pr.headRef);
-          branchDeleted = Boolean(delRes?.deleted);
-          prActionSummary = branchDeleted
-            ? `Mergeado y rama \`${pr.headRef}\` eliminada`
-            : `Mergeado (no se pudo borrar rama \`${pr.headRef}\`: ${delRes?.error || delRes?.reason || 'error'})`;
-        } else {
-          prActionSummary = 'Mergeado';
-        }
-        prActionStatus = 'merged';
-      } catch (mergeErr) {
-        const errMsg = mergeErr?.message || 'error al ejecutar merge';
-        prActionStatus = 'merge_failed';
-        prActionSummary = `Aprobado pero falló el merge: ${errMsg}`;
-        await postCommentToGithub(
-          env,
-          repo,
-          pr.number,
-          `Hola @${pr.author}, aprobé la revisión automática del PR pero GitHub rechazó el merge:\n\n> \`${errMsg}\`\n\nRevisá conflictos o reglas de protección de rama para completar el cierre.\n\n---\n<sub>🤖 Revisión automática por **Yvy** (Smart Techs)</sub>\n${YVY_REPLY_MARKER}`
-        );
-      }
+      const mergeOutcome = await executeVerifiedPrApproveAndMerge(env, scopedEnv, repo, pr, {
+        coreReply,
+        reviewFooter,
+        reviewMarker,
+        fallbackAuthor: pr.author,
+      });
+      merged = mergeOutcome.merged;
+      branchDeleted = mergeOutcome.branchDeleted;
+      prActionStatus = mergeOutcome.prActionStatus;
+      prActionSummary = mergeOutcome.prActionSummary;
+      if (mergeOutcome.commentUrl) commentUrl = mergeOutcome.commentUrl;
     } else {
       prActionStatus = 'changes_requested';
       prActionSummary = hardBlockers[0] || 'Cambios solicitados (no mergeado)';
@@ -1083,9 +1175,9 @@ export async function handleGithubYvyMention(request, env, ctx) {
           `3. Si el mensaje pide explícitamente NO mergear o es únicamente una pregunta informativa sin pedir revisión/cierre, usá \`COMMENT_ONLY\`.`,
           `4. Si NO es \`COMMENT_ONLY\` y existe CUALQUIER bloqueante duro listado abajo, <DECISION> DEBE ser \`REQUEST_CHANGES\`.`,
           `5. Si NO es \`COMMENT_ONLY\`, NO hay bloqueantes duros y el código está bien sin necesitar ajustes, <DECISION> DEBE ser \`APPROVE_AND_MERGE\`.`,
-          `6. **PROHIBIDO** escribir frases como "puedes proceder a mergear el PR", "podés mergear", "acción sugerida: mergear" o pedirle al usuario que haga el merge. VOS ejecutás el merge y borrás la rama automáticamente si aprobás.`,
-          `7. Si es \`APPROVE_AND_MERGE\`, cerrá el comentario con: "¡Aprobado y mergeado! La rama \`${pr.headRef}\` será eliminada para mantener el repo limpio. 🚀"`,
-          `8. Si es \`REQUEST_CHANGES\`, detallá los puntos concretos que faltan ajustar y cerrá indicando que todavía NO se mergeó hasta resolverlos.`,
+          `6. **PROHIBIDO** escribir frases como "puedes proceder a mergear el PR", "podés mergear", "acción sugerida: mergear" o pedirle al usuario que haga el merge.`,
+          `7. **PROHIBIDO** afirmar que ya mergeaste, aprobaste, eliminaste la rama, editaste código o ejecutaste tests. Escribí únicamente tu análisis técnico real; el sistema ejecutará la acción y agregará el resultado verificado real al final.`,
+          `8. Si es \`REQUEST_CHANGES\`, detallá los puntos concretos que faltan ajustar.`,
           `9. Si el mensaje pide recordar una regla del proyecto, emití [[ACTION:SAVE_BOT_MEMORY {"bot_id":"dev","fact":"..."}]].`,
         ]
           .filter(Boolean)
@@ -1144,13 +1236,14 @@ export async function handleGithubYvyMention(request, env, ctx) {
         if (!coreReply) {
           coreReply =
             decision === 'APPROVE_AND_MERGE'
-              ? `Hola @${mentionCtx.author}, revisé el PR #${pr.number} (${pr.changedFiles} archivos, +${pr.additions}/-${pr.deletions}). No hay conflictos ni ajustes bloqueantes pendientes.\n\n¡Aprobado y mergeado! La rama \`${pr.headRef}\` será eliminada para mantener el repo limpio. 🚀`
+              ? `Hola @${mentionCtx.author}, revisé el PR #${pr.number} (${pr.changedFiles} archivos, +${pr.additions}/-${pr.deletions}). No hay conflictos ni ajustes bloqueantes pendientes.`
               : decision === 'COMMENT_ONLY'
                 ? `Hola @${mentionCtx.author}, revisé tu consulta en el PR #${pr.number}. Avisame cuando quieras que lo valide y lo mergee.`
                 : `Hola @${mentionCtx.author}, revisé el PR #${pr.number} pero todavía no puedo mergearlo por los siguientes puntos:\n\n${hardBlockers.map((b, i) => `${i + 1}. ${b}`).join('\n') || '1. Revisar los ajustes señalados.'}\n\nApenas estén resueltos volveme a mencionar y lo mergeo.`;
         }
 
-        const formattedReview = `${coreReply}\n\n---\n<sub>🤖 Respondido automáticamente por **Yvy** (Smart Techs)</sub>${decision === 'COMMENT_ONLY' ? '' : reviewMarker}\n${YVY_REPLY_MARKER}`;
+        const reviewFooter = 'Respondido automáticamente por **Yvy** (Smart Techs)';
+        const formattedReview = `${coreReply}\n\n---\n<sub>🤖 ${reviewFooter}</sub>${decision === 'COMMENT_ONLY' ? '' : reviewMarker}\n${YVY_REPLY_MARKER}`;
 
         if (mentionCtx.postToGithub !== false) {
           if (decision === 'COMMENT_ONLY') {
@@ -1160,49 +1253,18 @@ export async function handleGithubYvyMention(request, env, ctx) {
             posted = ghRes.posted;
             if (ghRes.commentUrl) commentUrl = ghRes.commentUrl;
           } else if (decision === 'APPROVE_AND_MERGE' && hardBlockers.length === 0) {
-            try {
-              await submitPullRequestReview(scopedEnv, mentionCtx.repo, pr.number, {
-                event: 'APPROVE',
-                body: formattedReview,
-              });
-              posted = true;
-            } catch (revErr) {
-              console.error('submitPullRequestReview (APPROVE) error:', revErr);
-              const ghRes = await postCommentToGithub(env, mentionCtx.repo, pr.number, formattedReview);
-              posted = ghRes.posted;
-              if (ghRes.commentUrl) commentUrl = ghRes.commentUrl;
-            }
-
-            try {
-              await mergePullRequest(scopedEnv, mentionCtx.repo, pr.number, {
-                commitTitle: `${pr.title} (#${pr.number})`,
-                mergeMethod: 'squash',
-                sha: pr.headSha,
-              });
-              merged = true;
-              const isSameRepo =
-                !pr.headRepoFullName || pr.headRepoFullName.toLowerCase() === mentionCtx.repo.toLowerCase();
-              if (isSameRepo && pr.headRef && pr.headRef !== pr.baseRef) {
-                const delRes = await deleteGithubBranch(scopedEnv, mentionCtx.repo, pr.headRef);
-                branchDeleted = Boolean(delRes?.deleted);
-                prActionSummary = branchDeleted
-                  ? `Mergeado y rama \`${pr.headRef}\` eliminada`
-                  : `Mergeado (no se pudo borrar rama \`${pr.headRef}\`: ${delRes?.error || delRes?.reason || 'error'})`;
-              } else {
-                prActionSummary = 'Mergeado';
-              }
-              prActionStatus = 'merged';
-            } catch (mergeErr) {
-              const errMsg = mergeErr?.message || 'error al ejecutar merge';
-              prActionStatus = 'merge_failed';
-              prActionSummary = `Aprobado pero falló el merge: ${errMsg}`;
-              await postCommentToGithub(
-                env,
-                mentionCtx.repo,
-                pr.number,
-                `Hola @${mentionCtx.author}, aprobé la revisión del PR pero GitHub rechazó el merge automático:\n\n> \`${errMsg}\`\n\nRevisá conflictos o reglas de protección de rama para completar el cierre.\n\n---\n<sub>🤖 Respondido automáticamente por **Yvy** (Smart Techs)</sub>\n${YVY_REPLY_MARKER}`
-              );
-            }
+            const mergeOutcome = await executeVerifiedPrApproveAndMerge(env, scopedEnv, mentionCtx.repo, pr, {
+              coreReply,
+              reviewFooter,
+              reviewMarker,
+              fallbackAuthor: mentionCtx.author,
+            });
+            merged = mergeOutcome.merged;
+            branchDeleted = mergeOutcome.branchDeleted;
+            prActionStatus = mergeOutcome.prActionStatus;
+            prActionSummary = mergeOutcome.prActionSummary;
+            posted = mergeOutcome.posted;
+            if (mergeOutcome.commentUrl) commentUrl = mergeOutcome.commentUrl;
           } else {
             prActionStatus = 'changes_requested';
             prActionSummary = hardBlockers[0] || 'Cambios solicitados (no mergeado)';
