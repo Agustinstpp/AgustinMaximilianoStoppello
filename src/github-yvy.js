@@ -258,27 +258,88 @@ async function resolvePrNumbersForSha(env, repo, headSha) {
 
 function isExplicitNoMergeRequest(text) {
   const s = String(text || '');
-  return /\b(no\s+(lo\s+)?(merge\w*|fusion\w*|aprueb\w*)|sin\s+(merge\w*|fusion\w*)|don'?t\s+merge|do\s+not\s+merge|solo\s+coment\w*|sólo\s+coment\w*|solo\s+explic\w*|sólo\s+explic\w*)\b/i.test(
+  return (
+    /(?:^|[\s.,;:!?(])(?:no|ni)\s+(?:lo\s+)?(?:merge\w*|fusion\w*)/i.test(s) ||
+    /(?:^|[\s.,;:!?(])sin\s+(?:merge\w*|fusion\w*)/i.test(s) ||
+    /(?:^|[\s.,;:!?(])s[oó]lo\s+(?:revisi[oó]n|revis[aá]\w*|review|coment\w*|explic\w*)/i.test(s) ||
+    /\b(?:don'?t\s+merge|do\s+not\s+merge|review\s+only|hold\s+(?:the\s+)?merge|wait\s+for\s+@?\w+'?s?\s+approv\w*)/i.test(s) ||
+    /(?:^|[\s.,;:!?(])(?:esper[aá]\w*|aguard[aá]\w*|pendiente\s+de)\s+(?:la\s+|el\s+)?(?:aprobaci[oó]n|revisi[oó]n|ok|visto\s+bueno|confirmaci[oó]n)\s+de/i.test(s) ||
+    /(?:^|[\s.,;:!?(])(?:esper[aá]\w*|aguard[aá]\w*)\s+(?:a\s+)?que\s+(?:@[a-zA-Z0-9-]+\s+|lo\s+)*(?:revise|vea|apruebe|confirme|valide|d[eé]\s+el\s+ok)/i.test(s)
+  );
+}
+
+function isExplicitNoApproveRequest(text) {
+  const s = String(text || '');
+  return (
+    /(?:^|[\s.,;:!?(])(?:no|ni)\s+(?:lo\s+)?aprueb\w*/i.test(s) ||
+    /(?:^|[\s.,;:!?(])sin\s+aprobar/i.test(s) ||
+    /\b(?:don'?t\s+approve|do\s+not\s+approve)/i.test(s)
+  );
+}
+
+function isReviewOrControlRequest(text) {
+  const s = String(text || '');
+  return /(?:^|[\s.,;:!?(])(?:revis[aáe]\w*|review\w*|control\w*|cheque[aá]\w*|verific[aá]\w*|valid[aá]\w*|confirm[aá]\w*|audit[aá]\w*|aprob[aá]\w*|aprueb\w*|merge\w*|fusion\w*|listo\s+para\s+merge\w*)/i.test(
     s
   );
 }
 
+function extractWaitForApprovalMentions(text) {
+  const s = String(text || '');
+  const match = s.match(
+    /(?:^|[\s.,;:!?(])(?:esper[aá]\w*|aguard[aá]\w*|pendiente\s+de|hasta\s+que|wait\s+for)(?=$|[\s.,;:!?])[\s\S]{0,60}?@([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38}))/gi
+  );
+  if (!match) return [];
+  const ignored = new Set(['yvy', 'ivi', 'yvyia', 'yvy-bot', 'yvy_bot']);
+  const handles = new Set();
+  for (const seg of match) {
+    const m = seg.match(/@([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38}))/);
+    if (m && !ignored.has(m[1].toLowerCase())) {
+      handles.add(`@${m[1]}`);
+    }
+  }
+  return Array.from(handles);
+}
+
 function parseTaggedPrReview(rawText) {
   const s = String(rawText || '').trim();
+  const intMatch = s.match(/<INTENT>([\s\S]*?)<\/INTENT>/i);
   const decMatch = s.match(/<DECISION>([\s\S]*?)<\/DECISION>/i);
   const comMatch = s.match(/<COMMENT>([\s\S]*?)<\/COMMENT>/i);
+  const rawIntent = (intMatch ? intMatch[1] : '').trim().toUpperCase();
   const rawDecision = (decMatch ? decMatch[1] : '').trim().toUpperCase();
+
+  let intent = 'REVIEW_AND_MERGE';
+  if (rawIntent.includes('EXPLAIN') || rawIntent.includes('QUESTION') || rawIntent.includes('ANSWER')) {
+    intent = 'EXPLAIN';
+  } else if (rawIntent.includes('REVIEW_ONLY')) {
+    intent = 'REVIEW_ONLY';
+  } else if (rawIntent.includes('APPROVE_ONLY')) {
+    intent = 'APPROVE_ONLY';
+  } else if (rawIntent.includes('DELETE_BRANCH')) {
+    intent = 'DELETE_BRANCH';
+  }
+
   let decision = 'REQUEST_CHANGES';
   if (rawDecision.includes('COMMENT_ONLY') || rawDecision === 'COMMENT') {
     decision = 'COMMENT_ONLY';
+  } else if (rawDecision.includes('REVIEW_COMMENT')) {
+    decision = 'REVIEW_COMMENT';
+  } else if (rawDecision.includes('APPROVE_ONLY')) {
+    decision = 'APPROVE_ONLY';
   } else if (rawDecision.includes('APPROVE') && !rawDecision.includes('REQUEST_CHANGES')) {
     decision = 'APPROVE_AND_MERGE';
   }
+
   let comment = (comMatch ? comMatch[1] : '').trim();
   if (!comment) {
-    comment = s.replace(/<DECISION>[\s\S]*?<\/DECISION>/gi, '').replace(/<\/?COMMENT>/gi, '').trim();
+    comment = s
+      .replace(/<INTENT>[\s\S]*?<\/INTENT>/gi, '')
+      .replace(/<DECISION>[\s\S]*?<\/DECISION>/gi, '')
+      .replace(/<\/?COMMENT>/gi, '')
+      .trim();
   }
-  return { decision, comment, hasDecisionTag: Boolean(decMatch) };
+  return { intent, decision, comment, hasDecisionTag: Boolean(decMatch), hasIntentTag: Boolean(intMatch) };
 }
 
 function stripSuggestedMergeLines(markdown) {
@@ -286,16 +347,16 @@ function stripSuggestedMergeLines(markdown) {
   const filtered = lines.filter((line) => {
     const trimmed = line.trim();
     if (!trimmed) return true;
-    // Remove trailing "acción sugerida" lines telling the human to merge the PR themselves
+    // Remove trailing "acción sugerida" lines telling the human to merge or approve the PR themselves
     if (
       /\b(acci[oó]n sugerida|pr[oó]ximo paso|sugerencia)\b/i.test(trimmed) &&
-      /\b(merge\w*|fusion\w*|aprobar|cerrar)\b/i.test(trimmed)
+      /\b(merge\w*|fusion\w*|aprobar|aprobaci[oó]n|cerrar)\b/i.test(trimmed)
     ) {
       return false;
     }
     if (
-      /\b(pod[eé]s|puedes|proced[eé]|proceder a|ya est[aá] listo para que)\b/i.test(trimmed) &&
-      /\b(merge\w*|fusion\w*)\b/i.test(trimmed)
+      /\b(pod[eé]s|puedes|proced[eé]|proceder a|procede con|ya est[aá] listo para que)\b/i.test(trimmed) &&
+      /\b(merge\w*|fusion\w*|aprobar|aprobaci[oó]n)\b/i.test(trimmed)
     ) {
       return false;
     }
@@ -346,11 +407,11 @@ async function executeVerifiedPrApproveAndMerge(
     if (needsApproval) {
       // Submit a neutral technical approval (NO merge/branch-deletion claims!) then retry merge once
       try {
-        await submitPullRequestReview(scopedEnv, repo, pr.number, {
+        const revRes = await submitPullRequestReview(scopedEnv, repo, pr.number, {
           event: 'APPROVE',
           body: `${coreReply}\n\n**Estado:** Aprobado por control técnico.\n\n---\n<sub>🤖 ${reviewFooter}</sub>${reviewMarker}\n${YVY_REPLY_MARKER}`,
         });
-        approvedReviewPosted = true;
+        approvedReviewPosted = revRes?.mode === 'review';
         posted = true;
       } catch (revErr) {
         console.error('submitPullRequestReview (APPROVE) error:', revErr);
@@ -530,6 +591,21 @@ function extractWebhookContext(ghEvent, payload) {
       diffHunk: String(payload?.comment?.diff_hunk || ''),
       filePath: String(payload?.comment?.path || ''),
       eventType: 'pull_request_review_comment',
+    };
+  }
+
+  if (ghEvent === 'pull_request_review' && action === 'submitted') {
+    return {
+      repo,
+      issueNumber: Number(payload?.pull_request?.number || 0),
+      isPr: true,
+      title: String(payload?.pull_request?.title || ''),
+      issueBody: String(payload?.pull_request?.body || ''),
+      commentBody: String(payload?.review?.body || ''),
+      author: String(payload?.review?.user?.login || sender),
+      authorType: String(payload?.review?.user?.type || senderType),
+      htmlUrl: String(payload?.review?.html_url || payload?.pull_request?.html_url || ''),
+      eventType: 'pull_request_review',
     };
   }
 
@@ -996,7 +1072,11 @@ export async function handleGithubYvyMention(request, env, ctx) {
         };
 
         if (ctx?.waitUntil) {
-          ctx.waitUntil(processCiEvent());
+          ctx.waitUntil(
+            processCiEvent().catch((err) => {
+              console.error(JSON.stringify({ msg: 'github_yvy_ci_event_failed', event: ciCtx.event, repo: ciCtx.repo, error: err?.message || String(err) }));
+            })
+          );
           return json({ ok: true, accepted: true, async: true, event: ciCtx.event });
         }
         const ciResult = await processCiEvent();
@@ -1050,10 +1130,14 @@ export async function handleGithubYvyMention(request, env, ctx) {
     await ensureSuperbotSchema(env);
     const bot = await getYvyBot(env, 'dev');
     const scopedEnv = withGithubAccount(env, 'bot');
-    // Always engage autonomous PR reasoning & merge flow whenever mentioned on a PR
+    // Always engage autonomous PR reasoning & intent-based action flow whenever mentioned on a PR
     const wantsPrReviewAction = Boolean(mentionCtx.isPr);
     const explicitNoMerge = isExplicitNoMergeRequest(mentionCtx.commentBody);
+    const explicitNoApprove = isExplicitNoApproveRequest(mentionCtx.commentBody);
+    const explicitReviewRequest = isReviewOrControlRequest(mentionCtx.commentBody);
+    const waitForApprovalHandles = extractWaitForApprovalMentions(mentionCtx.commentBody);
 
+    let prContextError = '';
     const [superbotOverlay, threadCtx, prReviewCtx] = await Promise.all([
       buildSuperbotPromptOverlay(env, bot.id),
       mentionCtx.extraContext
@@ -1061,7 +1145,15 @@ export async function handleGithubYvyMention(request, env, ctx) {
         : fetchExtraGithubThreadContext(env, mentionCtx.repo, mentionCtx.issueNumber, mentionCtx.isPr),
       wantsPrReviewAction
         ? getPullRequestReviewContext(scopedEnv, mentionCtx.repo, mentionCtx.issueNumber).catch((err) => {
-            console.error('getPullRequestReviewContext error:', err);
+            prContextError = String(err?.message || 'Error al leer el estado del PR en GitHub');
+            console.error(
+              JSON.stringify({
+                msg: 'getPullRequestReviewContext_failed',
+                repo: mentionCtx.repo,
+                prNumber: mentionCtx.issueNumber,
+                error: prContextError,
+              })
+            );
             return null;
           })
         : Promise.resolve(null),
@@ -1159,23 +1251,32 @@ export async function handleGithubYvyMention(request, env, ctx) {
         const reviewSystemPrompt = [
           superbotOverlay,
           `=== MODO AUTÓNOMO EN PULL REQUESTS DE GITHUB ===`,
-          `Te mencionaron (@Yvy / @Ivi) en el Pull Request #${pr.number} de **${mentionCtx.repo}**.`,
-          `Sos un agente autónomo: cuando te arroban en un PR (p. ej. "mirá el PR", "revisá", "confirmá", "cómo lo ves", o simplemente te etiquetan), interpretá el contexto real, hacé el control técnico y **si está bien sin bloqueantes, mergealo vos misma y eliminá la rama**. No obligues al usuario a ir a Telegram /pr ni a mergear manualmente.`,
+          `Te mencionaron (@Yvy / @Ivi / @yvyia) en el Pull Request #${pr.number} de **${mentionCtx.repo}**.`,
+          `Analizá el mensaje de @${mentionCtx.author} de forma autónoma y elegí la intención + acción exacta según lo que pidió:`,
+          `- \`EXPLAIN\`: Si hace una pregunta, pide explicación, resumen o diagnóstico (ej. "¿qué cambia este archivo?", "¿por qué falló el CI?"). Respondé claro y NO mergees ni cambies el estado del PR.`,
+          `- \`REVIEW_ONLY\`: Si pide revisar/controlar el PR pero explícitamente pide NO mergear o esperar la aprobación de otra persona. Hacé la revisión técnica real contra el diff, CI y políticas; si hay bloqueantes usá \`REQUEST_CHANGES\`, si no hay bloqueantes usá \`REVIEW_COMMENT\` (sin aprobar ni mergear).`,
+          `- \`APPROVE_ONLY\`: Si pide solo aprobar sin mergear. Si no hay bloqueantes usá \`APPROVE_ONLY\`, si los hay usá \`REQUEST_CHANGES\`.`,
+          `- \`REVIEW_AND_MERGE\`: Si pide revisar, controlar, aprobar, mergear o simplemente te etiqueta para control del PR (sin prohibir el merge). Hacé el control técnico real y **si está bien sin bloqueantes, usá \`APPROVE_AND_MERGE\` para aprobar, mergear y eliminar la rama**.`,
+          `- \`DELETE_BRANCH\`: Si pide limpiar/eliminar la rama.`,
           explicitNoMerge
-            ? `ATENCIÓN: El mensaje pide explícitamente NO mergear / solo comentar en este turno. Usá <DECISION>COMMENT_ONLY</DECISION>.`
+            ? `ATENCIÓN: El mensaje pide explícitamente NO mergear${waitForApprovalHandles.length ? ` (esperar aprobación de ${waitForApprovalHandles.join(', ')})` : ''}. PROHIBIDO usar \`APPROVE_AND_MERGE\`.`
             : '',
-          `Respondé usando EXACTAMENTE estas 2 etiquetas:`,
-          `<DECISION>APPROVE_AND_MERGE | REQUEST_CHANGES | COMMENT_ONLY</DECISION>`,
+          explicitNoApprove
+            ? `ATENCIÓN: El mensaje pide explícitamente NO aprobar todavía. PROHIBIDO usar \`APPROVE_ONLY\` o \`APPROVE_AND_MERGE\`.`
+            : '',
+          `Respondé usando EXACTAMENTE estas 3 etiquetas:`,
+          `<INTENT>EXPLAIN | REVIEW_ONLY | APPROVE_ONLY | REVIEW_AND_MERGE | DELETE_BRANCH</INTENT>`,
+          `<DECISION>APPROVE_AND_MERGE | APPROVE_ONLY | REQUEST_CHANGES | REVIEW_COMMENT | COMMENT_ONLY</DECISION>`,
           `<COMMENT>`,
           `(Tu comentario final en Markdown listo para GitHub)`,
           `</COMMENT>`,
           `Reglas obligatorias:`,
           `1. Arrancá <COMMENT> saludando directamente a @${mentionCtx.author} (y mencionando a @${pr.author} si es distinto) de forma clara, técnica y concisa en español.`,
           `2. NO inventes archivos ni resultados de tests que no viste. Revisá el diff real y el estado de CI.`,
-          `3. Si el mensaje pide explícitamente NO mergear o es únicamente una pregunta informativa sin pedir revisión/cierre, usá \`COMMENT_ONLY\`.`,
-          `4. Si NO es \`COMMENT_ONLY\` y existe CUALQUIER bloqueante duro listado abajo, <DECISION> DEBE ser \`REQUEST_CHANGES\`.`,
-          `5. Si NO es \`COMMENT_ONLY\`, NO hay bloqueantes duros y el código está bien sin necesitar ajustes, <DECISION> DEBE ser \`APPROVE_AND_MERGE\`.`,
-          `6. **PROHIBIDO** escribir frases como "puedes proceder a mergear el PR", "podés mergear", "acción sugerida: mergear" o pedirle al usuario que haga el merge.`,
+          `3. Si es \`EXPLAIN\`, usá \`COMMENT_ONLY\` y respondé exactamente la pregunta con evidencia del PR/CI.`,
+          `4. Si NO es \`EXPLAIN\` y existe CUALQUIER bloqueante duro listado abajo, <DECISION> DEBE ser \`REQUEST_CHANGES\`.`,
+          `5. Si es \`REVIEW_AND_MERGE\`, NO hay bloqueantes duros y el código está bien sin necesitar ajustes, <DECISION> DEBE ser \`APPROVE_AND_MERGE\`.`,
+          `6. **PROHIBIDO** escribir frases como "puedes proceder a mergear el PR", "podés mergear", "procede con la aprobación", "acción sugerida: mergear" o pedirle al usuario que haga el merge/aprobación que te corresponde a vos.`,
           `7. **PROHIBIDO** afirmar que ya mergeaste, aprobaste, eliminaste la rama, editaste código o ejecutaste tests. Escribí únicamente tu análisis técnico real; el sistema ejecutará la acción y agregará el resultado verificado real al final.`,
           `8. Si es \`REQUEST_CHANGES\`, detallá los puntos concretos que faltan ajustar.`,
           `9. Si el mensaje pide recordar una regla del proyecto, emití [[ACTION:SAVE_BOT_MEMORY {"bot_id":"dev","fact":"..."}]].`,
@@ -1223,35 +1324,106 @@ export async function handleGithubYvyMention(request, env, ctx) {
         const { cleanReply } = await executeSuperbotActions(completion?.reply || '', env, { activeBotId: bot.id });
         const parsed = parseTaggedPrReview(cleanReply);
         let decision = parsed.decision;
+        const intent = parsed.intent;
+
+        // Deterministic guardrails overriding any LLM drift on explicit user constraints or hard gates
         if (explicitNoMerge) {
+          if (explicitReviewRequest || intent === 'REVIEW_ONLY') {
+            if (hardBlockers.length > 0 || decision === 'REQUEST_CHANGES') {
+              decision = 'REQUEST_CHANGES';
+            } else if (!explicitNoApprove && decision === 'APPROVE_ONLY' && !waitForApprovalHandles.length) {
+              decision = 'APPROVE_ONLY';
+            } else {
+              decision = 'REVIEW_COMMENT';
+            }
+          } else {
+            decision = 'COMMENT_ONLY';
+          }
+        } else if (explicitNoApprove && (decision === 'APPROVE_AND_MERGE' || decision === 'APPROVE_ONLY')) {
+          decision = hardBlockers.length > 0 ? 'REQUEST_CHANGES' : 'REVIEW_COMMENT';
+        } else if (intent === 'EXPLAIN' && !explicitReviewRequest) {
           decision = 'COMMENT_ONLY';
         } else if (hardBlockers.length > 0 && decision !== 'COMMENT_ONLY') {
           decision = 'REQUEST_CHANGES';
         }
 
-        coreReply =
-          decision === 'COMMENT_ONLY'
-            ? parsed.comment
-            : stripSuggestedMergeLines(parsed.comment);
+        coreReply = stripSuggestedMergeLines(parsed.comment);
         if (!coreReply) {
           coreReply =
             decision === 'APPROVE_AND_MERGE'
               ? `Hola @${mentionCtx.author}, revisé el PR #${pr.number} (${pr.changedFiles} archivos, +${pr.additions}/-${pr.deletions}). No hay conflictos ni ajustes bloqueantes pendientes.`
-              : decision === 'COMMENT_ONLY'
-                ? `Hola @${mentionCtx.author}, revisé tu consulta en el PR #${pr.number}. Avisame cuando quieras que lo valide y lo mergee.`
-                : `Hola @${mentionCtx.author}, revisé el PR #${pr.number} pero todavía no puedo mergearlo por los siguientes puntos:\n\n${hardBlockers.map((b, i) => `${i + 1}. ${b}`).join('\n') || '1. Revisar los ajustes señalados.'}\n\nApenas estén resueltos volveme a mencionar y lo mergeo.`;
+              : decision === 'APPROVE_ONLY'
+                ? `Hola @${mentionCtx.author}, revisé el PR #${pr.number} (${pr.changedFiles} archivos, +${pr.additions}/-${pr.deletions}). No detecté bloqueantes.`
+                : decision === 'REVIEW_COMMENT'
+                  ? `Hola @${mentionCtx.author}, revisé el PR #${pr.number} (${pr.changedFiles} archivos, +${pr.additions}/-${pr.deletions}). No detecté bloqueantes duros en el código revisado.`
+                  : decision === 'COMMENT_ONLY'
+                    ? `Hola @${mentionCtx.author}, revisé tu consulta en el PR #${pr.number}. Avisame cuando quieras que lo valide y continúe con la aprobación/merge.`
+                    : `Hola @${mentionCtx.author}, revisé el PR #${pr.number} pero todavía no puedo mergearlo por los siguientes puntos:\n\n${hardBlockers.map((b, i) => `${i + 1}. ${b}`).join('\n') || '1. Revisar los ajustes señalados.'}\n\nApenas estén resueltos volveme a mencionar y lo reviso nuevamente.`;
         }
 
+        const waitNote = waitForApprovalHandles.length
+          ? ` Se aguarda la aprobación de ${waitForApprovalHandles.join(', ')} antes de mergear.`
+          : '';
+        const statusLine =
+          decision === 'REVIEW_COMMENT'
+            ? `\n\n**Acción verificada:** 👀 Revisión completada **sin mergear ni aprobar**${explicitNoMerge ? ', según lo solicitado' : ''}.${waitNote}`
+            : decision === 'COMMENT_ONLY' && explicitNoMerge
+              ? `\n\n**Acción verificada:** ℹ️ Respuesta informativa **sin mergear**.${waitNote}`
+              : '';
+
         const reviewFooter = 'Respondido automáticamente por **Yvy** (Smart Techs)';
-        const formattedReview = `${coreReply}\n\n---\n<sub>🤖 ${reviewFooter}</sub>${decision === 'COMMENT_ONLY' ? '' : reviewMarker}\n${YVY_REPLY_MARKER}`;
+        const includeReviewMarker = decision !== 'COMMENT_ONLY' && decision !== 'REVIEW_COMMENT';
+        const formattedReview = `${coreReply}${statusLine}\n\n---\n<sub>🤖 ${reviewFooter}</sub>${includeReviewMarker ? reviewMarker : ''}\n${YVY_REPLY_MARKER}`;
 
         if (mentionCtx.postToGithub !== false) {
           if (decision === 'COMMENT_ONLY') {
             prActionStatus = 'comment_only';
-            prActionSummary = 'Respuesta informativa (sin merge)';
+            prActionSummary = explicitNoMerge
+              ? `Solo comentario (sin merge${waitForApprovalHandles.length ? `, esperando ${waitForApprovalHandles.join(', ')}` : ''})`
+              : 'Respuesta informativa (sin merge)';
             const ghRes = await postCommentToGithub(env, mentionCtx.repo, pr.number, formattedReview);
             posted = ghRes.posted;
             if (ghRes.commentUrl) commentUrl = ghRes.commentUrl;
+          } else if (decision === 'REVIEW_COMMENT') {
+            prActionStatus = 'reviewed_no_merge';
+            prActionSummary = `Revisión publicada sin mergear${waitForApprovalHandles.length ? ` (esperando ${waitForApprovalHandles.join(', ')})` : ''}`;
+            try {
+              await submitPullRequestReview(scopedEnv, mentionCtx.repo, pr.number, {
+                event: 'COMMENT',
+                body: formattedReview,
+              });
+              posted = true;
+            } catch (revErr) {
+              console.error('submitPullRequestReview (COMMENT) error:', revErr);
+              const ghRes = await postCommentToGithub(env, mentionCtx.repo, pr.number, formattedReview);
+              posted = ghRes.posted;
+              if (ghRes.commentUrl) commentUrl = ghRes.commentUrl;
+            }
+          } else if (decision === 'APPROVE_ONLY' && hardBlockers.length === 0) {
+            try {
+              const revRes = await submitPullRequestReview(scopedEnv, mentionCtx.repo, pr.number, {
+                event: 'APPROVE',
+                body: `${coreReply}\n\n**Acción verificada:** ✅ PR aprobado (sin mergear, según lo solicitado).\n\n---\n<sub>🤖 ${reviewFooter}</sub>${reviewMarker}\n${YVY_REPLY_MARKER}`,
+              });
+              posted = true;
+              prActionStatus = revRes?.mode === 'review' ? 'approved_only' : 'comment_fallback';
+              prActionSummary =
+                revRes?.mode === 'review'
+                  ? 'Aprobado (sin mergear)'
+                  : 'Revisión publicada como comentario (GitHub impidió auto-aprobar)';
+            } catch (revErr) {
+              console.error('submitPullRequestReview (APPROVE_ONLY) error:', revErr);
+              prActionStatus = 'approve_failed';
+              prActionSummary = `No se pudo aprobar: ${revErr?.message || 'error'}`;
+              const ghRes = await postCommentToGithub(
+                env,
+                mentionCtx.repo,
+                pr.number,
+                `${coreReply}\n\n**Acción verificada:** ❌ No se pudo aprobar el PR (\`${revErr?.message || 'error'}\`).\n\n---\n<sub>🤖 ${reviewFooter}</sub>\n${YVY_REPLY_MARKER}`
+              );
+              posted = ghRes.posted;
+              if (ghRes.commentUrl) commentUrl = ghRes.commentUrl;
+            }
           } else if (decision === 'APPROVE_AND_MERGE' && hardBlockers.length === 0) {
             const mergeOutcome = await executeVerifiedPrApproveAndMerge(env, scopedEnv, mentionCtx.repo, pr, {
               coreReply,
@@ -1285,17 +1457,29 @@ export async function handleGithubYvyMention(request, env, ctx) {
           prActionStatus =
             decision === 'APPROVE_AND_MERGE'
               ? 'would_merge'
-              : decision === 'COMMENT_ONLY'
-                ? 'would_comment'
-                : 'would_request_changes';
+              : decision === 'APPROVE_ONLY'
+                ? 'would_approve'
+                : decision === 'REVIEW_COMMENT'
+                  ? 'would_review_comment'
+                  : decision === 'COMMENT_ONLY'
+                    ? 'would_comment'
+                    : 'would_request_changes';
           prActionSummary =
             decision === 'APPROVE_AND_MERGE'
-              ? 'Aprobado (dry-run)'
-              : decision === 'COMMENT_ONLY'
-                ? 'Solo comentario (dry-run)'
-                : 'Cambios solicitados (dry-run)';
+              ? 'Aprobado y mergeado (dry-run)'
+              : decision === 'APPROVE_ONLY'
+                ? 'Solo aprobación (dry-run)'
+                : decision === 'REVIEW_COMMENT'
+                  ? 'Revisión sin merge (dry-run)'
+                  : decision === 'COMMENT_ONLY'
+                    ? 'Solo comentario (dry-run)'
+                    : 'Cambios solicitados (dry-run)';
         }
       }
+    } else if (wantsPrReviewAction && !prReviewCtx && prContextError) {
+      prActionStatus = 'context_error';
+      prActionSummary = `No se pudo leer el PR en GitHub: ${prContextError}`;
+      coreReply = `Hola @${mentionCtx.author}, intenté controlar el PR #${mentionCtx.issueNumber} en \`${mentionCtx.repo}\`, pero falló la consulta a la API de GitHub (\`${prContextError}\`). No ejecuté ninguna aprobación ni merge. Volvé a mencionarme en unos segundos para reintentar.`;
     } else {
       const systemPrompt = [
         superbotOverlay,
@@ -1421,7 +1605,19 @@ export async function handleGithubYvyMention(request, env, ctx) {
 
   // For native GitHub Webhooks, respond quickly if needed, or await synchronously for Actions bridge
   if (ghEvent && ctx?.waitUntil) {
-    ctx.waitUntil(processMention());
+    ctx.waitUntil(
+      processMention().catch((err) => {
+        console.error(
+          JSON.stringify({
+            msg: 'github_yvy_mention_failed',
+            event: ghEvent,
+            repo: mentionCtx.repo,
+            issueNumber: mentionCtx.issueNumber,
+            error: err?.message || String(err),
+          })
+        );
+      })
+    );
     return json({ ok: true, accepted: true, async: true });
   }
 
